@@ -370,6 +370,30 @@ pub fn to_jp2_bytes(buf: RasterBuffer) -> Vec<u8> fails { TerrioError } {
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv const MAX_DRIVER_SAMPLES: u64 = 16_777_216
+
+priv fn is_ascii_prefix(s: str, n: u64) -> bool {
+    if s.len() < n { return false }
+    for i in 0u64..n {
+        if s.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+priv fn validate_vrt_source_path(filename: str, relative_to_vrt: bool) fails { TerrioError } {
+    if !relative_to_vrt {
+        fail TerrioError.InvalidArgument { message: "VRT absolute/non-relative source paths (relativeToVRT=0) are rejected for security" }
+    }
+    if filename.is_empty() || filename.starts_with("/") || filename.starts_with("\\") || filename.contains(":") {
+        fail TerrioError.InvalidArgument { message: "VRT source path must be a safe relative path" }
+    }
+    for seg in filename.replace("\\", "/").split("/") {
+        if seg == ".." {
+            fail TerrioError.InvalidArgument { message: "VRT source path must not traverse parent directories (`..`)" }
+        }
+    }
+}
+
 /// Parse a JPEG2000 (`.jp2` / `.j2k`) file: extracts `ihdr`/SIZ dimensions, GeoJP2 UUID CRS &
 /// GeoTransform, and decodes embedded sample payloads when present.
 pub fn parse_jp2_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
@@ -390,9 +414,19 @@ pub fn parse_jp2_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
         if raw.len() < 46 || raw[2] != 0xFF || raw[3] != 0x51 {
             fail TerrioError.Format { message: "J2K codestream missing SIZ marker" }
         }
-        w = rd_u32_be(raw, 8).to_u64() - rd_u32_be(raw, 16).to_u64()
-        h = rd_u32_be(raw, 12).to_u64() - rd_u32_be(raw, 20).to_u64()
+        let xsiz = rd_u32_be(raw, 8).to_u64()
+        let ysiz = rd_u32_be(raw, 12).to_u64()
+        let xosiz = rd_u32_be(raw, 16).to_u64()
+        let yosiz = rd_u32_be(raw, 20).to_u64()
+        if xosiz >= xsiz || yosiz >= ysiz {
+            fail TerrioError.Format { message: "J2K SIZ origin exceeds image extent" }
+        }
+        w = xsiz - xosiz
+        h = ysiz - yosiz
         bands = rd_u16_be(raw, 40).to_u64()
+        if bands == 0 || w > MAX_DRIVER_SAMPLES / h || bands > MAX_DRIVER_SAMPLES / (w * h) {
+            fail TerrioError.Format { message: "J2K dimensions exceed safety limit" }
+        }
         let ssiz = raw[42]
         let bits = (ssiz & 0x7F) + 1
         let signed = (ssiz & 0x80) != 0
@@ -408,13 +442,13 @@ pub fn parse_jp2_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
         let hdr_len: u64 = 8
         let box_len = if lbox == 0 {
             raw.len() - pos
-        } else if lbox == 1 && pos + 16 <= raw.len() {
+        } else if lbox == 1 && raw.len() - pos >= 16 {
             hdr_len = 16
             rd_u64_be(raw, pos + 8)
         } else {
             lbox
         }
-        if box_len < hdr_len || pos + box_len > raw.len() { break }
+        if box_len < hdr_len || box_len > raw.len() - pos { break }
         let t0 = raw[pos + 4]; let t1 = raw[pos + 5]; let t2 = raw[pos + 6]; let t3 = raw[pos + 7]
         let p_start = pos + hdr_len
         let p_end = pos + box_len
@@ -424,7 +458,7 @@ pub fn parse_jp2_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
             let ip = p_start
             while ip + 8 <= p_end {
                 let ilen = rd_u32_be(raw, ip).to_u64()
-                if ilen < 8 || ip + ilen > p_end { break }
+                if ilen < 8 || ilen > p_end - ip { break }
                 if raw[ip + 4] == 'i' && raw[ip + 5] == 'h' && raw[ip + 6] == 'd' && raw[ip + 7] == 'r' && ilen >= 22 {
                     h = rd_u32_be(raw, ip + 8).to_u64()
                     w = rd_u32_be(raw, ip + 12).to_u64()
@@ -467,6 +501,9 @@ pub fn parse_jp2_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
 
     if w == 0 || h == 0 || bands == 0 {
         fail TerrioError.Format { message: "JP2 missing valid ihdr/SIZ dimensions" }
+    }
+    if w > MAX_DRIVER_SAMPLES / h || bands > MAX_DRIVER_SAMPLES / (w * h) {
+        fail TerrioError.Format { message: "JP2 dimensions exceed safety limit" }
     }
     let expected = w * h * bands
     if data.len() != expected {
@@ -553,8 +590,12 @@ pub fn parse_aaigrid(text: str) -> RasterBuffer fails { TerrioError } {
     if ncols == 0 || nrows == 0 {
         fail TerrioError.Format { message: "AAIGrid missing ncols/nrows" }
     }
-    if data.len() < ncols * nrows {
-        fail TerrioError.Format { message: "AAIGrid expected ${ncols * nrows} values, got ${data.len()}" }
+    if ncols > MAX_DRIVER_SAMPLES / nrows {
+        fail TerrioError.Format { message: "AAIGrid dimensions exceed safety limit" }
+    }
+    let expected = ncols * nrows
+    if data.len() < expected {
+        fail TerrioError.Format { message: "AAIGrid expected $expected values, got ${data.len()}" }
     }
     let ox = if is_center { xll - 0.5 * dx } else { xll }
     let oy_ll = if is_center { yll - 0.5 * dy } else { yll }
@@ -607,7 +648,7 @@ priv fn parse_hgt_filename_origin(path: str) -> Option<(f64, f64)> {
         base = v.to_owned()
     }
     let up = std.text.ascii_upper_str(base)
-    if up.len() < 7 { return .None }
+    if !is_ascii_prefix(up, 7) { return .None }
     let ns = up.byte(0)
     let ew = up.byte(3)
     if (ns != 'N' && ns != 'S') || (ew != 'E' && ew != 'W') { return .None }
@@ -666,7 +707,7 @@ pub fn to_hgt_bytes(buf: RasterBuffer) -> Vec<u8> fails { TerrioError } {
 
 priv fn dted_parse_dms(s: str) -> f64 {
     let t = s.trim()
-    if t.len() < 7 { return 0.0 }
+    if !is_ascii_prefix(t, t.len()) || t.len() < 7 { return 0.0 }
     let hemi = t.byte(t.len() - 1)
     let body_v: view str = t[0..(t.len() - 1)]
     let body = body_v.to_owned()
@@ -705,9 +746,15 @@ pub fn parse_dted_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
     if n_cols == 0 || n_rows == 0 {
         fail TerrioError.Format { message: "DTED UHL missing longitude/latitude line counts" }
     }
+    if n_cols > MAX_DRIVER_SAMPLES / n_rows {
+        fail TerrioError.Format { message: "DTED dimensions exceed safety limit" }
+    }
     let rec_len = 8 + n_rows * 2 + 4
-    let data: Vec<f64> = Vec.filled(n_cols * n_rows, -32767.0)
     let base: u64 = 3428
+    if n_cols > (raw.len() - base) / rec_len {
+        fail TerrioError.Format { message: "DTED buffer truncated for declared ${n_cols}x${n_rows} grid" }
+    }
+    let data: Vec<f64> = Vec.filled(n_cols * n_rows, -32767.0)
     for c in 0u64..n_cols {
         let rec_off = base + c * rec_len
         if rec_off + rec_len > raw.len() { break }
@@ -900,13 +947,20 @@ priv fn decode_interleaved_planes(
     interleave: str,
     le: bool,
 ) -> Vec<f64> fails { TerrioError } {
-    let sb = PixelType.byte_size(pt)
-    let need = header_off + w * h * bands * sb
-    if raw.len() < need {
-        fail TerrioError.Format { message: "binary raster buffer truncated (need $need bytes, have ${raw.len()})" }
+    if w == 0 || h == 0 || bands == 0 {
+        fail TerrioError.Format { message: "binary raster dimensions and band count must be positive" }
+    }
+    if w > MAX_DRIVER_SAMPLES / h || bands > MAX_DRIVER_SAMPLES / (w * h) {
+        fail TerrioError.Format { message: "binary raster sample count exceeds safety limit" }
     }
     let plane = w * h
-    let data: Vec<f64> = Vec.filled(plane * bands, 0.0)
+    let total_samples = plane * bands
+    let sb = PixelType.byte_size(pt)
+    let total_bytes = total_samples * sb
+    if header_off > raw.len() || total_bytes > raw.len() - header_off {
+        fail TerrioError.Format { message: "binary raster buffer truncated (need $total_bytes bytes at offset $header_off, have ${raw.len()})" }
+    }
+    let data: Vec<f64> = Vec.filled(total_samples, 0.0)
     let mode = std.text.ascii_lower_str(interleave)
     if mode == "bsq" {
         for b in 0u64..bands {
@@ -1218,16 +1272,19 @@ pub fn parse_hfa_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
         fail TerrioError.Format { message: "invalid HFA header (expected EHFA_HEADER_TAG)" }
     }
     let hdr_ptr = rd_u32_le(raw, 16).to_u64()
-    if hdr_ptr + 18 > raw.len() {
+    if hdr_ptr > raw.len() || raw.len() - hdr_ptr < 18 {
         fail TerrioError.Format { message: "HFA header pointer out of bounds" }
     }
     let root_off = rd_u32_le(raw, hdr_ptr + 8).to_u64()
-    if root_off + 84 <= raw.len()
+    if root_off <= raw.len() && raw.len() - root_off >= 84
         && raw[root_off] == 'E' && raw[root_off + 1] == 'I' && raw[root_off + 2] == 'M' && raw[root_off + 3] == 'G'
     {
         let w = rd_u32_le(raw, root_off + 8).to_u64()
         let h = rd_u32_le(raw, root_off + 12).to_u64()
         let bands = rd_u32_le(raw, root_off + 16).to_u64()
+        if w == 0 || h == 0 || bands == 0 {
+            fail TerrioError.Format { message: "HFA layer dimensions and band count must be positive" }
+        }
         let pt = hfa_to_pixel_type(rd_u32_le(raw, root_off + 20))
         let gt = GeoTransform {
             c: rd_f64_le(raw, root_off + 24)
@@ -1374,7 +1431,7 @@ pub fn parse_pcraster_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
     let nr_rows = rd_u32_le(raw, 88).to_u64()
     let nr_cols = rd_u32_le(raw, 92).to_u64()
     let cell_size = rd_f64_le(raw, 96)
-    if nr_cols == 0 || nr_rows == 0 || cell_size <= 0.0 {
+    if nr_cols == 0 || nr_rows == 0 || !std.f64.is_finite(cell_size) || cell_size <= 0.0 || !std.f64.is_finite(x_ul) || !std.f64.is_finite(y_ul) {
         fail TerrioError.Format { message: "invalid PCRaster grid dimensions or cell size" }
     }
     let data = decode_interleaved_planes(raw, 256, nr_cols, nr_rows, 1, pt, "bsq", true)?
@@ -1459,6 +1516,9 @@ pub fn parse_xyz_text(text: str) -> RasterBuffer fails { TerrioError } {
         let y_res: Option<f64> = try std.num.parse_f64(toks[1])
         let z_res: Option<f64> = try std.num.parse_f64(toks[2])
         if x_res is .Some(x) && y_res is .Some(y) && z_res is .Some(z) {
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+                fail TerrioError.Format { message: "XYZ contains non-finite coordinate or value" }
+            }
             pts.push((x, y, z))
             xs.push(x)
             ys.push(y)
@@ -1480,6 +1540,9 @@ pub fn parse_xyz_text(text: str) -> RasterBuffer fails { TerrioError } {
     }
     let w = ux.len()
     let h = uy.len()
+    if w > MAX_DRIVER_SAMPLES / h {
+        fail TerrioError.Format { message: "XYZ grid dimensions (${w}x${h}) exceed safety limit" }
+    }
     let dx = if w > 1 { (ux[w - 1] - ux[0]) / (w - 1).to_f64() } else { 1.0 }
     let dy = if h > 1 { (uy[h - 1] - uy[0]) / (h - 1).to_f64() } else { 1.0 }
     let ox = ux[0] - 0.5 * dx
@@ -1799,6 +1862,18 @@ priv fn try_attach_world_and_prj(path: str, move buf: RasterBuffer, world_exts: 
 /// Read any supported raster format from `path` (GeoTIFF, BigTIFF, PNG, JPEG, WebP, JP2,
 /// AAIGrid, SRTM HGT, DTED, ENVI, EHdr, HFA, SAGA, PCRaster, XYZ, or VRT).
 pub fn read_raster_file(path: str) -> RasterBuffer needs { std.sys.Fs } fails { TerrioError } {
+    read_raster_file_inner(path, 0, [])?
+}
+
+priv fn read_raster_file_inner(path: str, depth: u64, visited: Vec<str>) -> RasterBuffer needs { std.sys.Fs } fails { TerrioError } {
+    if depth > 8 {
+        fail TerrioError.Format { message: "VRT recursion depth exceeds limit (8)" }
+    }
+    for seen in visited {
+        if seen == path {
+            fail TerrioError.Format { message: "VRT source cycle detected: $path" }
+        }
+    }
     let raw = std.sys.Fs.read(path) catch {
         std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to read raster: $kind" }
     }
@@ -1879,27 +1954,56 @@ pub fn read_raster_file(path: str) -> RasterBuffer needs { std.sys.Fs } fails { 
                 fail TerrioError.Format { message: "VRT contains no bands" }
             }
             let nb = vrt.bands.len()
+            if vrt.width == 0 || vrt.height == 0 || vrt.width > MAX_DRIVER_SAMPLES / vrt.height || nb > MAX_DRIVER_SAMPLES / (vrt.width * vrt.height) {
+                fail TerrioError.Format { message: "VRT dimensions exceed safety limit" }
+            }
             let plane = vrt.width * vrt.height
             let nd = vrt.bands[0].nodata
             let out: Vec<f64> = Vec.filled(plane * nb, nd ?? 0.0)
             let dir = parent_dir_of(path)
+            let next_visited = visited.clone()
+            next_visited.push(path.clone())
+            let cache_paths: Vec<str> = []
+            let cache_bufs: Vec<RasterBuffer> = []
             for bi in 0u64..nb {
                 for src in vrt.bands[bi].sources {
-                    let spath = if src.relative_to_vrt { "$dir/${src.filename}" } else { src.filename.clone() }
-                    let sbuf = read_raster_file(spath)?
+                    validate_vrt_source_path(src.filename, src.relative_to_vrt)?
+                    let spath = "$dir/${src.filename}"
+                    let cached_idx: Option<u64> = .None
+                    for ci in 0u64..cache_paths.len() {
+                        if cache_paths[ci] == spath {
+                            cached_idx = .Some(ci)
+                            break
+                        }
+                    }
+                    let sbuf_idx = match cached_idx {
+                        .Some(ci) => ci
+                        .None => {
+                            let loaded = read_raster_file_inner(spath, depth + 1, next_visited)?
+                            let idx = cache_bufs.len()
+                            cache_paths.push(spath)
+                            cache_bufs.push(loaded)
+                            idx
+                        }
+                    }
+                    let sbuf = cache_bufs[sbuf_idx]
                     let sb_idx = if src.source_band > 0 { src.source_band - 1 } else { 0 }
                     if sb_idx >= sbuf.band_count { continue }
-                    let cw = std.num.min(src.src_rect.width, src.dst_rect.width)
-                    let ch = std.num.min(src.src_rect.height, src.dst_rect.height)
+                    if src.src_rect.row_off >= sbuf.height || src.dst_rect.row_off >= vrt.height || src.src_rect.col_off >= sbuf.width || src.dst_rect.col_off >= vrt.width {
+                        continue
+                    }
+                    let max_ch = std.num.min(sbuf.height - src.src_rect.row_off, vrt.height - src.dst_rect.row_off)
+                    let ch = std.num.min(std.num.min(src.src_rect.height, src.dst_rect.height), max_ch)
+                    let max_cw = std.num.min(sbuf.width - src.src_rect.col_off, vrt.width - src.dst_rect.col_off)
+                    let cw = std.num.min(std.num.min(src.src_rect.width, src.dst_rect.width), max_cw)
+                    let s_plane = sbuf.width * sbuf.height
                     for r in 0u64..ch {
                         let sr = src.src_rect.row_off + r
                         let dr = src.dst_rect.row_off + r
-                        if sr >= sbuf.height || dr >= vrt.height { continue }
                         for c in 0u64..cw {
                             let sc = src.src_rect.col_off + c
                             let dc = src.dst_rect.col_off + c
-                            if sc >= sbuf.width || dc >= vrt.width { continue }
-                            out[bi * plane + dr * vrt.width + dc] = sbuf.data[sb_idx * sbuf.width * sbuf.height + sr * sbuf.width + sc]
+                            out[bi * plane + dr * vrt.width + dc] = sbuf.data[sb_idx * s_plane + sr * sbuf.width + sc]
                         }
                     }
                 }

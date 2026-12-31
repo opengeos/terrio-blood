@@ -68,21 +68,62 @@ priv fn burn_pixel(mut data: Vec<f64>, w: u64, h: u64, c: i64, r: i64, val: f64)
     }
 }
 
+priv const MAX_ANALYSIS_PIXELS: u64 = 16_777_216
+priv const MAX_XYZ_TILES: u64 = 4_096
+
 priv fn burn_segment(mut data: Vec<f64>, w: u64, h: u64, gt: GeoTransform, a: Point2, b: Point2, val: f64) fails { TerrioError } {
+    if !std.f64.is_finite(a.x) || !std.f64.is_finite(a.y) || !std.f64.is_finite(b.x) || !std.f64.is_finite(b.y) {
+        return
+    }
     let pa = GeoTransform.world_to_pixel(gt, a.x, a.y)?
     let pb = GeoTransform.world_to_pixel(gt, b.x, b.y)?
     let dx = pb.x - pa.x
     let dy = pb.y - pa.y
-    let steps = std.f64.ceil(std.f64.max(std.f64.abs(dx), std.f64.abs(dy)) * 2.0).to_u64()
+    // Liang-Barsky clip to [-1, w + 1] x [-1, h + 1] so far-out endpoints cannot cause huge loops
+    let t0 = 0.0
+    let t1 = 1.0
+    let min_x = -1.0
+    let max_x = w.to_f64() + 1.0
+    let min_y = -1.0
+    let max_y = h.to_f64() + 1.0
+    let ps = [-dx, dx, -dy, dy]
+    let qs = [pa.x - min_x, max_x - pa.x, pa.y - min_y, max_y - pa.y]
+    for k in 0u64..4 {
+        let p = ps[k]
+        let q = qs[k]
+        if p == 0.0 {
+            if q < 0.0 { return }
+        } else {
+            let r = q / p
+            if p < 0.0 {
+                if r > t1 { return }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return }
+                if r < t1 { t1 = r }
+            }
+        }
+    }
+    let cx0 = pa.x + dx * t0
+    let cy0 = pa.y + dy * t0
+    let cdx = dx * (t1 - t0)
+    let cdy = dy * (t1 - t0)
+    let max_steps = std.num.max(w, h) * 4 + 16
+    let raw_steps = std.f64.ceil(std.f64.max(std.f64.abs(cdx), std.f64.abs(cdy)) * 2.0)
+    let steps = if !std.f64.is_finite(raw_steps) || raw_steps >= max_steps.to_f64() {
+        max_steps
+    } else {
+        raw_steps.to_u64()
+    }
     if steps == 0 {
-        burn_pixel(mut data, w, h, std.f64.floor(pa.x).to_i64(), std.f64.floor(pa.y).to_i64(), val)
+        burn_pixel(mut data, w, h, std.f64.floor(cx0).to_i64(), std.f64.floor(cy0).to_i64(), val)
         return
     }
     let sf = steps.to_f64()
     for s in 0u64..=steps {
         let t = s.to_f64() / sf
-        let px = pa.x + dx * t
-        let py = pa.y + dy * t
+        let px = cx0 + cdx * t
+        let py = cy0 + cdy * t
         burn_pixel(mut data, w, h, std.f64.floor(px).to_i64(), std.f64.floor(py).to_i64(), val)
     }
 }
@@ -231,6 +272,9 @@ priv fn feature_burn_value(feat: Feature, opts: RasterizeOptions) -> f64 {
 pub fn rasterize_layer(layer: VectorLayer, opts: RasterizeOptions) -> RasterBuffer fails { TerrioError } {
     if opts.width == 0 || opts.height == 0 {
         fail TerrioError.InvalidArgument { message: "rasterize width and height must be positive" }
+    }
+    if opts.width > MAX_ANALYSIS_PIXELS / opts.height {
+        fail TerrioError.InvalidArgument { message: "rasterize dimensions (${opts.width}x${opts.height}) exceed safety limit" }
     }
     let b = match opts.bounds {
         .Some(bb) => bb
@@ -716,6 +760,9 @@ pub fn sample_pixel_at_col_row(buf: RasterBuffer, col: u64, row: u64) -> PixelSa
 
 /// Sample all bands of `buf` at world coordinates `(x, y)`.
 pub fn sample_pixel_at_xy(buf: RasterBuffer, x: f64, y: f64) -> PixelSample fails { TerrioError } {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        fail TerrioError.InvalidArgument { message: "sample coordinates must be finite" }
+    }
     let pp = GeoTransform.world_to_pixel(buf.transform, x, y)?
     let ci = std.f64.floor(pp.x).to_i64()
     let ri = std.f64.floor(pp.y).to_i64()
@@ -1318,6 +1365,9 @@ pub fn viewshed_raster(buf: RasterBuffer, opts: ViewshedOptions) -> RasterBuffer
     if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
         fail TerrioError.InvalidArgument { message: "DEM raster is empty" }
     }
+    if !std.f64.is_finite(opts.observer_x) || !std.f64.is_finite(opts.observer_y) {
+        fail TerrioError.InvalidArgument { message: "observer coordinates must be finite" }
+    }
     let w = buf.width
     let h = buf.height
     let op = GeoTransform.world_to_pixel(buf.transform, opts.observer_x, opts.observer_y)?
@@ -1432,7 +1482,11 @@ pub fn pansharpen_brovey(
         fail TerrioError.InvalidArgument { message: "pansharpen weights length (${weights.len()}) must match multispectral band count ($nb)" }
     }
     let n = pan.width * pan.height
-    let out: Vec<f64> = Vec.filled(n * nb, pan.nodata ?? 0.0)
+    let out_nd: Option<f64> = match ms.nodata {
+        .Some(v) => .Some(v)
+        .None => pan.nodata
+    }
+    let out: Vec<f64> = Vec.filled(n * nb, out_nd ?? 0.0)
     for px in 0u64..n {
         if !ra_is_valid(pan, 0, px) { continue }
         let pval = pan.data[px]
@@ -1469,7 +1523,7 @@ pub fn pansharpen_brovey(
         overview_count: 0
         transform: pan.transform
         crs_spec: pan.crs_spec.clone()
-        nodata: ms.nodata
+        nodata: out_nd
         mask: .None
         data: out
     }
@@ -1505,6 +1559,9 @@ pub fn enhance_raster(
     }
     if gamma <= 0.0 || !std.f64.is_finite(gamma) {
         fail TerrioError.InvalidArgument { message: "gamma must be positive and finite" }
+    }
+    if !std.f64.is_finite(p_low) || !std.f64.is_finite(p_high) || p_low < 0.0 || p_high > 100.0 || p_low > p_high {
+        fail TerrioError.InvalidArgument { message: "enhance percentiles must satisfy 0 <= p_low <= p_high <= 100" }
     }
     let n = buf.width * buf.height
     let out: Vec<f64> = Vec.filled(n * buf.band_count, 0.0)
@@ -1644,6 +1701,11 @@ pub fn raster_xyz_tiles(
     let x_max = if x0 > x1 { x0 } else { x1 }
     let y_min = if y0 < y1 { y0 } else { y1 }
     let y_max = if y0 > y1 { y0 } else { y1 }
+    let nx = x_max - x_min + 1
+    let ny = y_max - y_min + 1
+    if nx > MAX_XYZ_TILES || ny > MAX_XYZ_TILES || nx > MAX_XYZ_TILES / ny {
+        fail TerrioError.InvalidArgument { message: "XYZ tile request (${nx}x${ny} tiles at z=$z) exceeds safety limit ($MAX_XYZ_TILES)" }
+    }
 
     let n_tiles = std.f64.pow(2.0, z.to_f64())
     let tile_span = 2.0 * WEB_MERCATOR_HALF / n_tiles

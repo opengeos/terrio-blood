@@ -263,3 +263,146 @@ test "Phase 6: Brovey pansharpen, enhance, retile, and tile-index" {
     let idx_layer = build_tile_index_layer(entries)
     assert(idx_layer.features.len() == 4)
 }
+
+test "Audit Batch 2: calc, raster analysis, and DEM correctness & safety" {
+    let dem = make_test_dem(4, 4, [
+        10.0, 10.0, 10.0, 10.0,
+        20.0, 20.0, 20.0, 20.0,
+        30.0, 30.0, 30.0, 30.0,
+        40.0, 40.0, 40.0, 40.0,
+    ], .Some(-9999.0))
+
+    // 1. Calc deep recursion must return Err instead of blowing the stack
+    let deep_expr = ""
+    for _ in 0u64..80 { deep_expr.push("(") }
+    deep_expr.push("A")
+    for _ in 0u64..80 { deep_expr.push(")") }
+    assert (try eval_raster_calc(deep_expr, [CalcInput { name: "A", raster: dem.clone(), band: 0 }])) is .Err(_)
+
+    // 2. Calc B2 when input B has 1 band (and A has 3 bands) must fail instead of falling back to A
+    let a3 = RasterBuffer {
+        width: 2
+        height: 2
+        band_count: 3
+        pixel_type: .F32
+        compression: 8
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: GeoTransform { c: 0.0, a: 1.0, b: 0.0, f: 2.0, d: 0.0, e: -1.0 }
+        crs_spec: .Some("EPSG:4326")
+        nodata: .None
+        mask: .None
+        data: Vec.filled(12, 5.0)
+    }
+    let b1 = make_test_dem(2, 2, [1.0, 2.0, 3.0, 4.0], .None)
+    assert (try eval_raster_calc("A + B2", [
+        CalcInput { name: "A", raster: a3.clone(), band: 0 },
+        CalcInput { name: "B", raster: b1.clone(), band: 0 },
+    ])) is .Err(_)
+
+    // 3. sample_pixel_at_xy and viewshed_raster reject NaN coordinates
+    assert (try sample_pixel_at_xy(dem, std.f64.NAN, 10.0)) is .Err(_)
+    assert (try viewshed_raster(dem, ViewshedOptions.at(std.f64.NAN, 10.0))) is .Err(_)
+
+    // 4. enhance_raster rejects inverted or NaN percentiles
+    assert (try enhance_raster(dem, .PercentileStretch, 95.0, 5.0, 1.0)) is .Err(_)
+    assert (try enhance_raster(dem, .PercentileStretch, std.f64.NAN, 98.0, 1.0)) is .Err(_)
+
+    // 5. rasterize_layer rejects oversized dimensions and handles extreme line endpoints
+    let empty_layer = VectorLayer { name: "t", crs_spec: .None, features: [] }
+    let big_opts = RasterizeOptions {
+        bounds: .Some(Bounds2.new(0.0, 0.0, 10.0, 10.0)?)
+        ..RasterizeOptions.default(100_000, 100_000)
+    }
+    assert (try rasterize_layer(empty_layer, big_opts)) is .Err(_)
+
+    let far_line = VectorLayer {
+        name: "far"
+        crs_spec: .None
+        features: [Feature {
+            id: .Some(1)
+            geometry: .Some(.LineString([Point2 { x: -1.0e9, y: 5.0 }, Point2 { x: 1.0e9, y: 5.0 }]))
+            properties: Map.new()
+        }]
+    }
+    let far_opts = RasterizeOptions {
+        bounds: .Some(Bounds2.new(0.0, 0.0, 10.0, 10.0)?)
+        ..RasterizeOptions.default(10, 10)
+    }
+    let far_ras = rasterize_layer(far_line, far_opts)?
+    assert far_ras.data[5 * 10 + 5] == 1.0
+
+    // 6. raster_xyz_tiles rejects huge tile explosions (global at z=12)
+    let world = RasterBuffer {
+        width: 2
+        height: 2
+        band_count: 1
+        pixel_type: .U8
+        compression: 8
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: GeoTransform.north_up(-180.0, 85.0, 180.0, 85.0)?
+        crs_spec: .Some("EPSG:4326")
+        nodata: .None
+        mask: .None
+        data: [1.0, 2.0, 3.0, 4.0]
+    }
+    assert (try raster_xyz_tiles(world, 12, 256, false, .Nearest)) is .Err(_)
+
+    // 7. pansharpen_brovey aligns nodata fill value with output nodata
+    let pan_nd = RasterBuffer {
+        width: 2
+        height: 2
+        band_count: 1
+        pixel_type: .F32
+        compression: 8
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: GeoTransform { c: 0.0, a: 10.0, b: 0.0, f: 20.0, d: 0.0, e: -10.0 }
+        crs_spec: .Some("EPSG:3857")
+        nodata: .Some(-1.0)
+        mask: .None
+        data: [-1.0, 100.0, 100.0, 100.0]
+    }
+    let ms_nd = RasterBuffer {
+        width: 2
+        height: 2
+        band_count: 1
+        pixel_type: .F32
+        compression: 8
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: pan_nd.transform
+        crs_spec: .Some("EPSG:3857")
+        nodata: .Some(-9999.0)
+        mask: .None
+        data: [50.0, 50.0, 50.0, 50.0]
+    }
+    let ps_nd = pansharpen_brovey(pan_nd, ms_nd)?
+    assert ps_nd.nodata == .Some(-9999.0)
+    assert ps_nd.data[0] == -9999.0
+
+    // 8. dem_hillshade multidirectional uses math azimuths consistently for weights
+    // North-facing ramp (row 0 = 10, row 3 = 40): aspect_rad = +pi/2 (North, math 90 deg).
+    // With altitude 45 deg, slope ~45 deg (cell=10, dz=10):
+    // True Mark (1992) weights: w360=sin(90-90)=0, w270=sin(90-180)^2=1, w225=sin(90-225)^2=0.5, w315=sin(90-135)^2=0.5.
+    // Buggy weights gave w360=1 (brightest North light), inflating shade well above the true weighted value.
+    let mh = dem_hillshade(dem, DemOptions { multidirectional: true, ..DemOptions.default() })?
+    // True weighted shade for 45-deg North-facing slope at alt=45 is ~0.50 -> byte ~128; buggy was ~0.85 -> byte ~217
+    assert mh.data[1 * 4 + 1] < 160.0
+
+    // 9. dem_contours with tiny interval must not overflow i64
+    assert (try dem_contours(dem, ContourOptions.with_interval(1.0e-300))) is .Err(_)
+}

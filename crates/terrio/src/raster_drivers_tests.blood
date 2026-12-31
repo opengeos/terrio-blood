@@ -298,3 +298,76 @@ test "Phase 7: bounded-memory streaming GeoTIFF stats, clip, convert, and warp" 
     assert warp_dec.width == 32 && warp_dec.height == 32
     assert warp_dec.crs_spec == .Some("EPSG:3857")
 }
+
+test "Audit Batch 2: raster drivers & streaming security hardening" {
+    // 1. VRT absolute path, parent traversal, and self-cycle must all fail cleanly
+    provide { std.sys.MemFs } {
+        let tmp = "/audit_b2_vrt"
+        std.sys.Fs.make_dir_all(tmp)?
+        let abs_vrt = "$tmp/abs.vrt"
+        let abs_xml = "<VRTDataset rasterXSize=\"2\" rasterYSize=\"2\"><VRTRasterBand dataType=\"Float32\" band=\"1\"><SimpleSource><SourceFilename relativeToVRT=\"0\">/etc/passwd</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>"
+        std.sys.Fs.write(abs_vrt, std.bytes.of_str(abs_xml))?
+        assert (try read_raster_file(abs_vrt)) is .Err(_)
+
+        let trav_vrt = "$tmp/trav.vrt"
+        let trav_xml = "<VRTDataset rasterXSize=\"2\" rasterYSize=\"2\"><VRTRasterBand dataType=\"Float32\" band=\"1\"><SimpleSource><SourceFilename relativeToVRT=\"1\">../../etc/passwd</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>"
+        std.sys.Fs.write(trav_vrt, std.bytes.of_str(trav_xml))?
+        assert (try read_raster_file(trav_vrt)) is .Err(_)
+
+        let cyc_vrt = "$tmp/cycle.vrt"
+        let cyc_xml = "<VRTDataset rasterXSize=\"2\" rasterYSize=\"2\"><VRTRasterBand dataType=\"Float32\" band=\"1\"><SimpleSource><SourceFilename relativeToVRT=\"1\">cycle.vrt</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>"
+        std.sys.Fs.write(cyc_vrt, std.bytes.of_str(cyc_xml))?
+        assert (try read_raster_file(cyc_vrt)) is .Err(_)
+    }
+
+    // 2. J2K XOsiz >= Xsiz must fail instead of underflowing
+    let bad_j2k: Vec<u8> = Vec.filled(48, 0)
+    bad_j2k[0] = 0xFF; bad_j2k[1] = 0x4F; bad_j2k[2] = 0xFF; bad_j2k[3] = 0x51
+    bad_j2k[11] = 10; bad_j2k[15] = 10 // Xsiz=10, Ysiz=10
+    bad_j2k[19] = 20; bad_j2k[23] = 20 // XOsiz=20, YOsiz=20 (> Xsiz)
+    bad_j2k[41] = 1 // bands=1
+    assert (try parse_jp2_bytes(bad_j2k.view_of())) is .Err(_)
+
+    // 3. JP2 64-bit XLBox overflow must not wrap/trap
+    let bad_jp2_box: Vec<u8> = [
+        0, 0, 0, 1, 'f', 't', 'y', 'p',
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ]
+    assert (try parse_jp2_bytes(bad_jp2_box.view_of())) is .Err(_)
+
+    // 4. DTED truncated buffer claiming 9999x9999 must fail without giant allocation
+    let bad_dted: Vec<u8> = Vec.filled(3428, 32)
+    bad_dted[0] = 'U'; bad_dted[1] = 'H'; bad_dted[2] = 'L'; bad_dted[3] = '1'
+    bad_dted[47] = '9'; bad_dted[48] = '9'; bad_dted[49] = '9'; bad_dted[50] = '9'
+    bad_dted[51] = '9'; bad_dted[52] = '9'; bad_dted[53] = '9'; bad_dted[54] = '9'
+    assert (try parse_dted_bytes(bad_dted.view_of())) is .Err(_)
+
+    // 5. Non-ASCII HGT filename must not trap on UTF-8 boundary slicing
+    let hgt_raw: Vec<u8> = [0, 10, 0, 20, 0, 30, 0, 40]
+    let hgt_ok = parse_hgt_bytes(hgt_raw.view_of(), "N\u{00E9}W084.hgt")?
+    assert hgt_ok.width == 2 && hgt_ok.height == 2
+
+    // 6. ENVI header offset overflow and AAIGrid overflow dims must fail cleanly
+    let bad_envi = "ENVI\nsamples = 2\nlines = 2\nbands = 1\nheader offset = 18446744073709551615\ndata type = 1\n"
+    assert (try parse_envi_bytes(bad_envi, [1, 2, 3, 4])) is .Err(_)
+    let bad_aai = "ncols 1000000000\nnrows 1000000000\nxllcorner 0\nyllcorner 0\ncellsize 1\n1\n"
+    assert (try parse_aaigrid(bad_aai)) is .Err(_)
+
+    // 7. XYZ non-finite value must fail cleanly
+    assert (try parse_xyz_text("0 0 1\n1 NaN 2\n")) is .Err(_)
+
+    // 8. PCRaster NaN cell size must fail cleanly
+    let bad_pcr: Vec<u8> = Vec.filled(264, 0)
+    bad_pcr[0] = 'C'; bad_pcr[1] = 'S'; bad_pcr[2] = 'F'; bad_pcr[3] = '2'
+    bad_pcr[88] = 1; bad_pcr[92] = 1 // 1x1
+    // Put IEEE-754 NaN at offset 96..104
+    for k in 96u64..104 { bad_pcr[k] = 0xFF }
+    assert (try parse_pcraster_bytes(bad_pcr.view_of())) is .Err(_)
+
+    // 9. StreamingGeoTiff.open rejects max_chunk_dim == 0, and streaming convert rejects F32 WebP
+    let tiny = make_driver_raster(4, 4, 1, .F32, GeoTransform.north_up(0.0, 4.0, 1.0, 1.0)?, .Some("EPSG:4326"), .None, Vec.filled(16, 1.0))
+    let tiny_tif = write_geotiff_bytes(tiny, GeoTiffWriteOptions.default())?
+    assert (try StreamingGeoTiff.open(tiny_tif.view_of(), 0)) is .Err(_)
+    assert (try stream_geotiff_convert_bytes(tiny_tif.view_of(), GeoTiffWriteOptions { tiled: true, tile_size: 16, compression: .Webp, ..GeoTiffWriteOptions.default() })) is .Err(_)
+    assert (try stream_geotiff_convert_bytes(tiny_tif.view_of(), GeoTiffWriteOptions { tiled: true, tile_size: 16, compression: .Jpeg, ..GeoTiffWriteOptions.default() })) is .Err(_)
+}
