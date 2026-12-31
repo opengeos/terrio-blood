@@ -620,12 +620,12 @@ pub fn mosaic_rasters(
         }
     }
 
-    let has_uncovered = false
-    for m in out_mask {
+    let has_uncovered = for m in out_mask {
         if m == 0 {
-            has_uncovered = true
-            break
+            break true
         }
+    } else {
+        false
     }
     let final_mask: Option<Vec<u8>> = if any_input_masked || (has_uncovered && nodata.is_none()) {
         .Some(out_mask)
