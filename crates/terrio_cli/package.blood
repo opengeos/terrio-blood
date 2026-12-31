@@ -10,5 +10,6 @@ Package {
             source: .Git { url: "https://github.com/opengeos/terrio-crs-blood.git", rev: "06a02ce4b4e82b21c13fe4cf91a95b651be87859" }
             caps: [.Env, .Fs, .Stdio]
         }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

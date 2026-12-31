@@ -1,0 +1,646 @@
+// Pure-Blood KML 2.2 and GML 3.2 readers and writers using the streaming `xml` package.
+
+namespace terrio
+
+priv fn xml_esc_text_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    xml.escape_text(mut b, s)
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move b)) catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn xml_esc_attr_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    xml.escape_attr(mut b, s)
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move b)) catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn xml_local_str(t: xml.Token, buf: [u8]) -> str fails { TerrioError } {
+    let raw = t.local(buf)
+    let v: Vec<u8> = Vec.with_capacity(raw.len())
+    v.push_bytes(raw)
+    std.text.from_utf8(v) catch {
+        std.Malformed { .. } => fail TerrioError.Format { message: "XML tag name is not valid UTF-8" }
+    }
+}
+
+priv fn parse_kml_coords(raw: str) -> Vec<Point2> fails { TerrioError } {
+    let pts: Vec<Point2> = []
+    // Split on ASCII whitespace
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let ch = raw.byte(i)
+            if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { i += 1 } else { break }
+        }
+        let start = i
+        while i < n {
+            let ch = raw.byte(i)
+            if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { break }
+            i += 1
+        }
+        if i > start {
+            let tok_v: view str = raw[start..i]
+            let tok = tok_v.to_owned()
+            let parts: Vec<str> = []
+            for p in tok.split(",") {
+                parts.push(p.trim())
+            }
+            if parts.len() < 2 {
+                fail TerrioError.Format { message: "KML coordinate tuple needs lon,lat: `$tok`" }
+            }
+            let x = std.num.parse_f64(parts[0]) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "invalid KML longitude `${parts[0]}`" }
+            }
+            let y = std.num.parse_f64(parts[1]) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "invalid KML latitude `${parts[1]}`" }
+            }
+            pts.push(Point2 { x, y })
+        }
+    }
+    pts
+}
+
+priv fn combine_geometries(geoms: Vec<Geometry>) -> Option<Geometry> {
+    if geoms.len() == 0 { return .None }
+    if geoms.len() == 1 { return .Some(geoms[0].clone()) }
+    let all_pts = true
+    let all_lines = true
+    let all_polys = true
+    for g in geoms {
+        if !(g is .Point(_)) { all_pts = false }
+        if !(g is .LineString(_)) { all_lines = false }
+        if !(g is .Polygon(_)) { all_polys = false }
+    }
+    if all_pts {
+        let pts: Vec<Point2> = []
+        for g in geoms {
+            if g is .Point(p) { pts.push(p) }
+        }
+        return .Some(.MultiPoint(pts))
+    }
+    if all_lines {
+        let ls: Vec<Vec<Point2>> = []
+        for g in geoms {
+            if g is .LineString(pts) { ls.push(pts.clone()) }
+        }
+        return .Some(.MultiLineString(ls))
+    }
+    if all_polys {
+        let ps: Vec<Vec<Vec<Point2>>> = []
+        for g in geoms {
+            if g is .Polygon(rings) { ps.push(rings.clone()) }
+        }
+        return .Some(.MultiPolygon(ps))
+    }
+    .Some(geoms[0].clone())
+}
+
+/// Parse a KML 2.2 document string into a `VectorLayer` (WGS 84 / `EPSG:4326`).
+pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { TerrioError } {
+    let sc = xml.Scanner.new()
+    sc.push(std.bytes.of_str(text).view_of())
+    sc.finish()
+
+    let features: Vec<Feature> = []
+    let in_placemark = false
+    let props: Map<str, FieldValue> = Map.new()
+    let pm_geoms: Vec<Geometry> = []
+    let cur_geom_kind = ""
+    let poly_rings: Vec<Vec<Point2>> = []
+    let in_outer = false
+    let in_inner = false
+    let cur_data_name = ""
+    let cur_text = ""
+    let capture_tag = ""
+    let next_fid: i64 = 1
+
+    loop {
+        let step = sc.next() catch {
+            e => fail TerrioError.Format { message: "invalid KML XML: $e" }
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let tag = xml_local_str(token, buf)?
+                        if tag == "Placemark" {
+                            in_placemark = true
+                            props = Map.new()
+                            pm_geoms = []
+                            cur_geom_kind = ""
+                            poly_rings = []
+                            cur_data_name = ""
+                            capture_tag = ""
+                            cur_text = ""
+                        } else if in_placemark {
+                            if tag == "name" || tag == "description" || tag == "coordinates" || tag == "value" {
+                                capture_tag = tag
+                                cur_text = ""
+                            } else if tag == "Data" || tag == "SimpleData" {
+                                cur_data_name = if token.attr(buf, "name") is .Some(a) { a.value(buf) } else { "" }
+                                if tag == "SimpleData" {
+                                    capture_tag = "SimpleData"
+                                    cur_text = ""
+                                }
+                            } else if tag == "Point" || tag == "LineString" {
+                                cur_geom_kind = tag
+                            } else if tag == "Polygon" {
+                                cur_geom_kind = "Polygon"
+                                poly_rings = []
+                            } else if tag == "outerBoundaryIs" {
+                                in_outer = true
+                            } else if tag == "innerBoundaryIs" {
+                                in_inner = true
+                            }
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if in_placemark && !capture_tag.is_empty() {
+                            cur_text.push(xml.decode(token.content(buf)))
+                        }
+                    }
+                    .EndTag => {
+                        let tag = xml_local_str(token, buf)?
+                        if in_placemark {
+                            if tag == "name" && capture_tag == "name" {
+                                let v = cur_text.trim()
+                                if !v.is_empty() { props.insert("name", .Text(v)) }
+                                capture_tag = ""
+                            } else if tag == "description" && capture_tag == "description" {
+                                let v = cur_text.trim()
+                                if !v.is_empty() { props.insert("description", .Text(v)) }
+                                capture_tag = ""
+                            } else if (tag == "value" && capture_tag == "value") || (tag == "SimpleData" && capture_tag == "SimpleData") {
+                                let v = cur_text.trim()
+                                if !cur_data_name.is_empty() {
+                                    let iv_opt: Option<i64> = try std.num.parse_i64(v)
+                                    let fv: FieldValue = if iv_opt is .Some(iv) {
+                                        .Int(iv)
+                                    } else if (try std.num.parse_f64(v)) is .Ok(nv) {
+                                        .Float(nv)
+                                    } else {
+                                        .Text(v)
+                                    }
+                                    props.insert(cur_data_name.clone(), move fv)
+                                }
+                                capture_tag = ""
+                            } else if tag == "coordinates" && capture_tag == "coordinates" {
+                                let pts = parse_kml_coords(cur_text)?
+                                if cur_geom_kind == "Point" && pts.len() >= 1 {
+                                    pm_geoms.push(.Point(pts[0]))
+                                } else if cur_geom_kind == "LineString" && pts.len() >= 2 {
+                                    pm_geoms.push(.LineString(pts))
+                                } else if cur_geom_kind == "Polygon" && pts.len() >= 4 {
+                                    if in_outer && poly_rings.len() > 0 {
+                                        // Place outer ring at index 0
+                                        let next_rings: Vec<Vec<Point2>> = [pts]
+                                        for r in poly_rings { next_rings.push(r.clone()) }
+                                        poly_rings = next_rings
+                                    } else {
+                                        poly_rings.push(pts)
+                                    }
+                                }
+                                capture_tag = ""
+                            } else if tag == "outerBoundaryIs" {
+                                in_outer = false
+                            } else if tag == "innerBoundaryIs" {
+                                in_inner = false
+                            } else if tag == "Polygon" {
+                                if poly_rings.len() > 0 {
+                                    pm_geoms.push(.Polygon(std.mem.take(mut poly_rings)))
+                                }
+                                cur_geom_kind = ""
+                            } else if tag == "Point" || tag == "LineString" {
+                                cur_geom_kind = ""
+                            } else if tag == "Placemark" {
+                                let geom = combine_geometries(std.mem.take(mut pm_geoms))
+                                features.push(Feature {
+                                    id: .Some(next_fid)
+                                    geometry: geom
+                                    properties: props
+                                })
+                                props = Map.new()
+                                next_fid += 1
+                                in_placemark = false
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = in_inner
+    VectorLayer {
+        name: layer_name.clone()
+        crs_spec: .Some("EPSG:4326")
+        features
+    }
+}
+
+priv fn push_kml_coords(mut out: str, pts: Vec<Point2>) {
+    out.push("<coordinates>")
+    for i in 0u64..pts.len() {
+        if i > 0 { out.push(" ") }
+        std.text.push_f64_trimmed(mut out, pts[i].x, 12)
+        out.push(",")
+        std.text.push_f64_trimmed(mut out, pts[i].y, 12)
+    }
+    out.push("</coordinates>")
+}
+
+priv fn push_kml_geom(mut out: str, g: Geometry) {
+    match g {
+        .Point(p) => {
+            out.push("<Point>")
+            push_kml_coords(mut out, [p])
+            out.push("</Point>")
+        }
+        .LineString(pts) => {
+            out.push("<LineString>")
+            push_kml_coords(mut out, pts)
+            out.push("</LineString>")
+        }
+        .Polygon(rings) => {
+            out.push("<Polygon>")
+            if rings.len() > 0 {
+                out.push("<outerBoundaryIs><LinearRing>")
+                push_kml_coords(mut out, rings[0])
+                out.push("</LinearRing></outerBoundaryIs>")
+                for i in 1u64..rings.len() {
+                    out.push("<innerBoundaryIs><LinearRing>")
+                    push_kml_coords(mut out, rings[i])
+                    out.push("</LinearRing></innerBoundaryIs>")
+                }
+            }
+            out.push("</Polygon>")
+        }
+        .MultiPoint(pts) => {
+            out.push("<MultiGeometry>")
+            for p in pts { push_kml_geom(mut out, .Point(p)) }
+            out.push("</MultiGeometry>")
+        }
+        .MultiLineString(lines) => {
+            out.push("<MultiGeometry>")
+            for l in lines { push_kml_geom(mut out, .LineString(l.clone())) }
+            out.push("</MultiGeometry>")
+        }
+        .MultiPolygon(polys) => {
+            out.push("<MultiGeometry>")
+            for rings in polys { push_kml_geom(mut out, .Polygon(rings.clone())) }
+            out.push("</MultiGeometry>")
+        }
+    }
+}
+
+/// Serialize a `VectorLayer` to KML 2.2 XML (requires WGS 84 / `EPSG:4326`).
+pub fn to_kml_layer(layer: VectorLayer) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<kml xmlns=\"http://www.opengis.net/kml/2.2\">\n<Document>\n<name>"
+    out.push(xml_esc_text_str(layer.name))
+    out.push("</name>\n")
+    for feat in layer.features {
+        out.push("<Placemark>")
+        if feat.properties.get_view("name") is .Some(nv) {
+            out.push("<name>")
+            out.push(xml_esc_text_str(FieldValue.to_text(nv.to_owned())))
+            out.push("</name>")
+        }
+        if feat.properties.get_view("description") is .Some(dv) {
+            out.push("<description>")
+            out.push(xml_esc_text_str(FieldValue.to_text(dv.to_owned())))
+            out.push("</description>")
+        }
+        let has_ext = for k in feat.properties.keys_view() {
+            if k != "name" && k != "description" {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_ext {
+            out.push("<ExtendedData>")
+            for k in feat.properties.keys_view() {
+                if k == "name" || k == "description" { continue }
+                if feat.properties.get_view(k) is .Some(vv) {
+                    let owned = vv.to_owned()
+                    if !(owned is .Null) {
+                        out.push("<Data name=\"")
+                        out.push(xml_esc_attr_str(k))
+                        out.push("\"><value>")
+                        out.push(xml_esc_text_str(FieldValue.to_text(owned)))
+                        out.push("</value></Data>")
+                    }
+                }
+            }
+            out.push("</ExtendedData>")
+        }
+        if feat.geometry is .Some(g) {
+            push_kml_geom(mut out, g)
+        }
+        out.push("</Placemark>\n")
+    }
+    out.push("</Document>\n</kml>\n")
+    out
+}
+
+// -----------------------------------------------------------------------------
+// GML 2 / 3.2 reader and writer
+// -----------------------------------------------------------------------------
+
+priv fn parse_gml_pos_list(raw: str) -> Vec<Point2> fails { TerrioError } {
+    let nums: Vec<f64> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let ch = raw.byte(i)
+            if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ',' { i += 1 } else { break }
+        }
+        let start = i
+        while i < n {
+            let ch = raw.byte(i)
+            if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ',' { break }
+            i += 1
+        }
+        if i > start {
+            let tv: view str = raw[start..i]
+            let v = std.num.parse_f64(tv.to_owned()) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "invalid GML coordinate `${tv.to_owned()}`" }
+            }
+            nums.push(v)
+        }
+    }
+    let pts: Vec<Point2> = []
+    let k: u64 = 0
+    while k + 1 < nums.len() {
+        pts.push(Point2 { x: nums[k], y: nums[k + 1] })
+        k += 2
+    }
+    pts
+}
+
+priv fn is_gml_geom_tag(tag: str) -> bool {
+    tag == "Point" || tag == "LineString" || tag == "Polygon"
+        || tag == "MultiPoint" || tag == "MultiLineString" || tag == "MultiCurve"
+        || tag == "MultiPolygon" || tag == "MultiSurface"
+        || tag == "LinearRing" || tag == "exterior" || tag == "interior"
+        || tag == "outerBoundaryIs" || tag == "innerBoundaryIs"
+        || tag == "pos" || tag == "posList" || tag == "coordinates"
+        || tag == "pointMember" || tag == "curveMember" || tag == "surfaceMember"
+        || tag == "polygonMember" || tag == "lineStringMember" || tag == "geometry"
+}
+
+/// Parse a GML 2/3 `FeatureCollection` XML string into a `VectorLayer`.
+pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { TerrioError } {
+    let sc = xml.Scanner.new()
+    sc.push(std.bytes.of_str(text).view_of())
+    sc.finish()
+
+    let features: Vec<Feature> = []
+    let crs_spec: Option<str> = .None
+    let in_member = false
+    let member_depth: u64 = 0
+    let props: Map<str, FieldValue> = Map.new()
+    let feat_geoms: Vec<Geometry> = []
+    let cur_geom_kind = ""
+    let poly_rings: Vec<Vec<Point2>> = []
+    let capture_coord = false
+    let capture_prop = ""
+    let cur_text = ""
+    let next_fid: i64 = 1
+
+    loop {
+        let step = sc.next() catch {
+            e => fail TerrioError.Format { message: "invalid GML XML: $e" }
+        }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let tag = xml_local_str(token, buf)?
+                        if crs_spec is .None {
+                            if token.attr(buf, "srsName") is .Some(sa) {
+                                let sv = sa.value(buf).trim()
+                                if !sv.is_empty() { crs_spec = .Some(sv) }
+                            }
+                        }
+                        if (tag == "featureMember" || tag == "member") && !in_member {
+                            in_member = true
+                            member_depth = 1
+                            props = Map.new()
+                            feat_geoms = []
+                            cur_geom_kind = ""
+                            poly_rings = []
+                            capture_coord = false
+                            capture_prop = ""
+                            cur_text = ""
+                        } else if in_member {
+                            member_depth += 1
+                            if tag == "Point" || tag == "LineString" {
+                                cur_geom_kind = tag
+                            } else if tag == "Polygon" {
+                                cur_geom_kind = "Polygon"
+                                poly_rings = []
+                            } else if tag == "pos" || tag == "posList" || tag == "coordinates" {
+                                capture_coord = true
+                                cur_text = ""
+                            } else if member_depth == 3 && !is_gml_geom_tag(tag) {
+                                capture_prop = tag
+                                cur_text = ""
+                            }
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if in_member && (capture_coord || !capture_prop.is_empty()) {
+                            cur_text.push(xml.decode(token.content(buf)))
+                        }
+                    }
+                    .EndTag => {
+                        let tag = xml_local_str(token, buf)?
+                        if in_member {
+                            if (tag == "pos" || tag == "posList" || tag == "coordinates") && capture_coord {
+                                let pts = if tag == "coordinates" {
+                                    parse_kml_coords(cur_text)?
+                                } else {
+                                    parse_gml_pos_list(cur_text)?
+                                }
+                                if cur_geom_kind == "Point" && pts.len() >= 1 {
+                                    feat_geoms.push(.Point(pts[0]))
+                                } else if cur_geom_kind == "LineString" && pts.len() >= 2 {
+                                    feat_geoms.push(.LineString(pts))
+                                } else if cur_geom_kind == "Polygon" && pts.len() >= 4 {
+                                    poly_rings.push(pts)
+                                }
+                                capture_coord = false
+                            } else if !capture_prop.is_empty() && tag == capture_prop {
+                                let v = cur_text.trim()
+                                let iv_opt: Option<i64> = try std.num.parse_i64(v)
+                                let fv: FieldValue = if v.is_empty() {
+                                    .Null
+                                } else if iv_opt is .Some(iv) {
+                                    .Int(iv)
+                                } else if (try std.num.parse_f64(v)) is .Ok(nv) {
+                                    .Float(nv)
+                                } else {
+                                    .Text(v)
+                                }
+                                props.insert(capture_prop.clone(), move fv)
+                                capture_prop = ""
+                            } else if tag == "Polygon" {
+                                if poly_rings.len() > 0 {
+                                    feat_geoms.push(.Polygon(std.mem.take(mut poly_rings)))
+                                }
+                                cur_geom_kind = ""
+                            } else if tag == "Point" || tag == "LineString" {
+                                cur_geom_kind = ""
+                            }
+                            if member_depth > 0 { member_depth -= 1 }
+                            if member_depth == 0 {
+                                let geom = combine_geometries(std.mem.take(mut feat_geoms))
+                                features.push(Feature {
+                                    id: .Some(next_fid)
+                                    geometry: geom
+                                    properties: props
+                                })
+                                props = Map.new()
+                                next_fid += 1
+                                in_member = false
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    VectorLayer {
+        name: layer_name.clone()
+        crs_spec: if crs_spec is .Some(_) { crs_spec } else { .Some("EPSG:4326") }
+        features
+    }
+}
+
+priv fn push_gml_pos_list(mut out: str, pts: Vec<Point2>) {
+    for i in 0u64..pts.len() {
+        if i > 0 { out.push(" ") }
+        std.text.push_f64_trimmed(mut out, pts[i].x, 12)
+        out.push(" ")
+        std.text.push_f64_trimmed(mut out, pts[i].y, 12)
+    }
+}
+
+priv fn push_gml_geom(mut out: str, g: Geometry, srs_attr: str) {
+    match g {
+        .Point(p) => {
+            out.push("<gml:Point$srs_attr><gml:pos>")
+            push_gml_pos_list(mut out, [p])
+            out.push("</gml:pos></gml:Point>")
+        }
+        .LineString(pts) => {
+            out.push("<gml:LineString$srs_attr><gml:posList>")
+            push_gml_pos_list(mut out, pts)
+            out.push("</gml:posList></gml:LineString>")
+        }
+        .Polygon(rings) => {
+            out.push("<gml:Polygon$srs_attr>")
+            if rings.len() > 0 {
+                out.push("<gml:exterior><gml:LinearRing><gml:posList>")
+                push_gml_pos_list(mut out, rings[0])
+                out.push("</gml:posList></gml:LinearRing></gml:exterior>")
+                for i in 1u64..rings.len() {
+                    out.push("<gml:interior><gml:LinearRing><gml:posList>")
+                    push_gml_pos_list(mut out, rings[i])
+                    out.push("</gml:posList></gml:LinearRing></gml:interior>")
+                }
+            }
+            out.push("</gml:Polygon>")
+        }
+        .MultiPoint(pts) => {
+            out.push("<gml:MultiPoint$srs_attr>")
+            for p in pts {
+                out.push("<gml:pointMember>")
+                push_gml_geom(mut out, .Point(p), "")
+                out.push("</gml:pointMember>")
+            }
+            out.push("</gml:MultiPoint>")
+        }
+        .MultiLineString(lines) => {
+            out.push("<gml:MultiCurve$srs_attr>")
+            for l in lines {
+                out.push("<gml:curveMember>")
+                push_gml_geom(mut out, .LineString(l.clone()), "")
+                out.push("</gml:curveMember>")
+            }
+            out.push("</gml:MultiCurve>")
+        }
+        .MultiPolygon(polys) => {
+            out.push("<gml:MultiSurface$srs_attr>")
+            for rings in polys {
+                out.push("<gml:surfaceMember>")
+                push_gml_geom(mut out, .Polygon(rings.clone()), "")
+                out.push("</gml:surfaceMember>")
+            }
+            out.push("</gml:MultiSurface>")
+        }
+    }
+}
+
+priv fn sanitize_xml_name(raw: str) -> str {
+    let out = ""
+    for i in 0u64..raw.len() {
+        let ch = raw.byte(i)
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+            || (i > 0 && ((ch >= '0' && ch <= '9') || ch == '-' || ch == '.'))
+        if ok {
+            let v: view str = raw[i..(i + 1)]
+            out.push(v.to_owned())
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "field" } else { out }
+}
+
+/// Serialize a `VectorLayer` to GML 3.2 `FeatureCollection` XML.
+pub fn to_gml_layer(layer: VectorLayer) -> str {
+    let srs_attr = if layer.crs_spec is .Some(cs) {
+        let esc = xml_esc_attr_str(cs)
+        " srsName=\"$esc\""
+    } else {
+        ""
+    }
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:terrio=\"https://blood.terrio.dev/ns\">\n"
+    let idx: u64 = 1
+    for feat in layer.features {
+        out.push("<gml:featureMember><terrio:Feature gml:id=\"f$idx\">")
+        if feat.geometry is .Some(g) {
+            out.push("<terrio:geometry>")
+            push_gml_geom(mut out, g, srs_attr)
+            out.push("</terrio:geometry>")
+        }
+        for k in feat.properties.keys_view() {
+            if feat.properties.get_view(k) is .Some(vv) {
+                let owned = vv.to_owned()
+                if !(owned is .Null) {
+                    let tag = sanitize_xml_name(k)
+                    out.push("<terrio:$tag>")
+                    out.push(xml_esc_text_str(FieldValue.to_text(owned)))
+                    out.push("</terrio:$tag>")
+                }
+            }
+        }
+        out.push("</terrio:Feature></gml:featureMember>\n")
+        idx += 1
+    }
+    out.push("</gml:FeatureCollection>\n")
+    out
+}

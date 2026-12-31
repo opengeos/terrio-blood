@@ -88,7 +88,7 @@ test "format detection by magic bytes, extension, and MemFs probe_dataset" {
     assert detect_format_bytes(parquet) == .GeoParquet
     assert detect_format("scan.copc.laz", las) == .Laz
     assert detect_format_path("data.zarr") == .Zarr
-    assert known_formats().len() == 12
+    assert known_formats().len() == 15
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/data")?
@@ -430,4 +430,148 @@ test "LAS 1.2 point cloud write/read, Zarr v3 ZSTD round-trip, and STAC Item par
     let .Some(ab) = anti[0].bbox else { assert false; return }
     assert_near(ab.min_x, 177.0, 1e-9)
     assert_near(ab.max_x, -178.0, 1e-9)
+}
+
+test "geometric clipping (Liang-Barsky + Sutherland-Hodgman) and planar buffer" {
+    let box = Bounds2.new(0.0, 0.0, 10.0, 10.0)?
+
+    // Line crossing [0, 10] x [0, 10] diagonally from (-5, -5) to (15, 15)
+    let line = Geometry.LineString([Point2 { x: -5.0, y: -5.0 }, Point2 { x: 15.0, y: 15.0 }])
+    let .Some(clipped_line) = Geometry.clip_bounds(line, box) else { assert false; return }
+    let .Some(lb) = Geometry.bounds(clipped_line) else { assert false; return }
+    assert_near(lb.min_x, 0.0, 1e-9)
+    assert_near(lb.max_x, 10.0, 1e-9)
+    assert_near(Geometry.length(clipped_line), std.f64.hypot(10.0, 10.0), 1e-9)
+
+    // Polygon [5..15, 5..15] clipped to [0..10, 0..10] -> [5..10, 5..10] (area = 25)
+    let sq = Geometry.Polygon([[
+        Point2 { x: 5.0, y: 5.0 },
+        Point2 { x: 15.0, y: 5.0 },
+        Point2 { x: 15.0, y: 15.0 },
+        Point2 { x: 5.0, y: 15.0 },
+        Point2 { x: 5.0, y: 5.0 },
+    ]])
+    let .Some(clipped_sq) = Geometry.clip_bounds(sq, box) else { assert false; return }
+    assert_near(Geometry.area(clipped_sq), 25.0, 1e-6)
+    let .Some(sb) = Geometry.bounds(clipped_sq) else { assert false; return }
+    assert_near(sb.max_x, 10.0, 1e-9)
+    assert_near(sb.max_y, 10.0, 1e-9)
+
+    // Point outside bounds clips to None
+    assert Geometry.clip_bounds(.Point(Point2 { x: 20.0, y: 5.0 }), box) is .None
+
+    // Point buffer of radius 2.0 -> circle area ~ pi * 4
+    let .Some(pbuf) = Geometry.buffer(.Point(Point2 { x: 3.0, y: 4.0 }), 2.0, 16)? else { assert false; return }
+    assert_near(Geometry.area(pbuf), std.f64.PI * 4.0, 0.1)
+
+    // LineString buffer of length 10, radius 1 -> area ~ 20 + pi
+    let seg = Geometry.LineString([Point2 { x: 0.0, y: 0.0 }, Point2 { x: 10.0, y: 0.0 }])
+    let .Some(lbuf) = Geometry.buffer(seg, 1.0, 8)? else { assert false; return }
+    assert_near(Geometry.area(lbuf), 20.0 + std.f64.PI, 0.2)
+
+    // Positive polygon buffer on 10x10 square by +1 -> area ~ 100 + 40 + pi
+    let .Some(p_exp) = Geometry.buffer(sq, 1.0, 8)? else { assert false; return }
+    assert_near(Geometry.area(p_exp), 140.0 + std.f64.PI, 0.2)
+
+    // Negative polygon erosion on 10x10 square by -2 -> 6x6 square (area = 36)
+    let .Some(p_shrunk) = Geometry.buffer(sq, -2.0, 8)? else { assert false; return }
+    assert_near(Geometry.area(p_shrunk), 36.0, 1e-4)
+
+    // Over-erosion collapses polygon to None
+    assert (Geometry.buffer(sq, -6.0, 8)?) is .None
+}
+
+test "GeoParquet, FlatGeobuf, KML, and GML round-trip with attributes and CRS" {
+    let p1: Map<str, FieldValue> = Map.new()
+    p1.insert("name", .Text("Alpha & Beta"))
+    p1.insert("count", .Int(42))
+    p1.insert("score", .Float(3.25))
+    p1.insert("active", .Bool(true))
+
+    let p2: Map<str, FieldValue> = Map.new()
+    p2.insert("name", .Text("Gamma"))
+    p2.insert("count", .Int(7))
+    p2.insert("score", .Float(9.5))
+    p2.insert("active", .Bool(false))
+
+    let poly = Geometry.Polygon([[
+        Point2 { x: -122.5, y: 37.7 },
+        Point2 { x: -122.4, y: 37.7 },
+        Point2 { x: -122.4, y: 37.8 },
+        Point2 { x: -122.5, y: 37.8 },
+        Point2 { x: -122.5, y: 37.7 },
+    ]])
+    let mp = Geometry.MultiPolygon([
+        [[
+            Point2 { x: 0.0, y: 0.0 },
+            Point2 { x: 1.0, y: 0.0 },
+            Point2 { x: 1.0, y: 1.0 },
+            Point2 { x: 0.0, y: 1.0 },
+            Point2 { x: 0.0, y: 0.0 },
+        ]],
+        [[
+            Point2 { x: 2.0, y: 2.0 },
+            Point2 { x: 3.0, y: 2.0 },
+            Point2 { x: 3.0, y: 3.0 },
+            Point2 { x: 2.0, y: 3.0 },
+            Point2 { x: 2.0, y: 2.0 },
+        ]],
+    ])
+    let layer = VectorLayer {
+        name: "places"
+        crs_spec: .Some("EPSG:4326")
+        features: [
+            Feature { id: .Some(1), geometry: .Some(poly), properties: p1 },
+            Feature { id: .Some(2), geometry: .Some(mp), properties: p2 },
+        ]
+    }
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v3")?
+
+        // GeoParquet round-trip
+        write_vector_file("/v3/places.parquet", layer)?
+        let pq_info = probe_dataset("/v3/places.parquet")?
+        assert pq_info.format == .GeoParquet
+        let pq_rt = read_vector_file("/v3/places.parquet")?
+        assert pq_rt.features.len() == 2
+        assert pq_rt.crs_spec == .Some("EPSG:4326")
+        if pq_rt.features[0].geometry is .Some(g0) {
+            assert_near(Geometry.area(g0), 0.01, 1e-9)
+        } else { assert false }
+        if pq_rt.features[1].geometry is .Some(g1) {
+            assert_near(Geometry.area(g1), 2.0, 1e-9)
+        } else { assert false }
+        assert pq_rt.features[0].properties.get_view("name") is .Some(nv) && FieldValue.to_text(nv.to_owned()) == "Alpha & Beta"
+        assert pq_rt.features[0].properties.get_view("count") is .Some(cv) && FieldValue.to_text(cv.to_owned()) == "42"
+
+        // FlatGeobuf round-trip (including MultiPolygon parts + projected CRS)
+        let merc = VectorLayer.reproject(layer, "EPSG:3857")?
+        write_vector_file("/v3/places.fgb", merc)?
+        let fgb_info = probe_dataset("/v3/places.fgb")?
+        assert fgb_info.format == .FlatGeobuf
+        let fgb_rt = read_vector_file("/v3/places.fgb")?
+        assert fgb_rt.features.len() == 2
+        assert fgb_rt.crs_spec == .Some("EPSG:3857")
+        assert fgb_rt.features[0].properties.get_view("name") is .Some(fnv) && FieldValue.to_text(fnv.to_owned()) == "Alpha & Beta"
+        assert fgb_rt.features[1].geometry is .Some(.MultiPolygon(_))
+
+        // KML round-trip (with XML escaping and WGS 84 guard)
+        write_vector_file("/v3/places.kml", layer)?
+        let kml_info = probe_dataset("/v3/places.kml")?
+        assert kml_info.format == .Kml
+        let kml_rt = read_vector_file("/v3/places.kml")?
+        assert kml_rt.features.len() == 2
+        assert kml_rt.features[0].properties.get_view("name") is .Some(knv) && FieldValue.to_text(knv.to_owned()) == "Alpha & Beta"
+        assert (try write_vector_file("/v3/bad.kml", merc)).is_err()
+
+        // GML round-trip (preserves projected CRS)
+        write_vector_file("/v3/places.gml", merc)?
+        let gml_info = probe_dataset("/v3/places.gml")?
+        assert gml_info.format == .Gml
+        let gml_rt = read_vector_file("/v3/places.gml")?
+        assert gml_rt.features.len() == 2
+        assert gml_rt.crs_spec == .Some("EPSG:3857")
+        assert gml_rt.features[0].properties.get_view("name") is .Some(gnv) && FieldValue.to_text(gnv.to_owned()) == "Alpha & Beta"
+    }
 }

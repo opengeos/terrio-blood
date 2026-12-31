@@ -7,9 +7,14 @@
 | Category | Format | Read | Write | Notes |
 | --- | --- | :---: | :---: | --- |
 | **Raster** | GeoTIFF (Classic 42 & BigTIFF 43) | Yes | Yes | Little/big endian, stripped and tiled, chunky and planar, Uncompressed/DEFLATE/LZW/ZSTD/PackBits, predictors 1/2/3, GeoKeys, nodata |
-| **Raster** | Cloud-Optimized GeoTIFF (COG) | Yes | Yes | Layout validator (`terrio cog validate`) and tiled COG writer |
+| **Raster** | Cloud-Optimized GeoTIFF (COG) | Yes | Yes | Layout validator (`terrio cog validate`), overview pyramids, internal masks, and tiled COG writer |
+| **Raster** | MBTiles (`.mbtiles`) | Yes | No | SQLite tile archive metadata, tile count, zoom range, and bounds via `bsqlite` |
 | **Vector** | GeoJSON & GeoJSONSeq (`.geojson`, `.geojsonl`) | Yes | Yes | Parsed via `std.json.Cursor` |
+| **Vector** | GeoParquet v1.1.0 (`.parquet`, `.geoparquet`) | Yes | Yes | WKB geometry column, `"geo"` metadata, Snappy/ZSTD/GZIP/Uncompressed codecs via `parquet` + `snappy` |
+| **Vector** | FlatGeobuf v3 (`.fgb`) | Yes | Yes | FlatBuffers Header and Features with CRS, typed properties, and R-tree index skip on read |
+| **Vector** | OGC GeoPackage (`.gpkg`) | Yes | Yes | Pure-Blood SQLite via `bsqlite` (`gpkg_spatial_ref_sys`, `gpkg_contents`, `gpkg_geometry_columns`, `GP` WKB blobs) |
 | **Vector** | ESRI Shapefile (`.shp`, `.shx`, `.dbf`, `.prj`) | Yes | Yes | Pure-Blood geometry, index, dBASE attributes, and WKT1 `.prj` |
+| **Vector** | KML 2.2 (`.kml`) & GML 3.2 (`.gml`) | Yes | Yes | Streaming XML parser and escaped serializer via `xml` |
 | **Vector** | CSV (WKT or `lon`/`lat` columns) | Yes | Yes | Automatic coordinate or WKT column detection |
 | **Geometry** | OGC WKT & ISO/EWKB WKB | Yes | Yes | Point, LineString, Polygon, MultiPoint, MultiLineString, MultiPolygon |
 | **Point Cloud** | LAS 1.2 to 1.4 | Yes | Yes | Header, VLR CRS (WKT 2112 & GeoKeys 34735-34737), uncompressed points, `LasCloud.to_vector_layer` |

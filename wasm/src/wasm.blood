@@ -17,6 +17,9 @@ pub fn format_code(fmt: terrio.FormatId) -> i32 {
         .Zarr => 10
         .NetCdf => 11
         .Csv => 12
+        .Kml => 13
+        .Gml => 14
+        .MbTiles => 15
         .Unknown => 0
     }
 }

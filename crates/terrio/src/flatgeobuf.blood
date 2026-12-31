@@ -1,0 +1,846 @@
+// Pure-Blood FlatGeobuf v3 (.fgb) reader and writer (zero host capabilities, FlatBuffers binary framing).
+
+namespace terrio
+
+priv const FGB_MAGIC: [u8; 8] = ['f', 'g', 'b', 3, 'f', 'g', 'b', 1]
+priv const FGB_MAX_ITEMS: u64 = 10_000_000
+
+// -----------------------------------------------------------------------------
+// Minimal FlatBuffers reader helpers
+// -----------------------------------------------------------------------------
+
+priv fn fb_u16(b: [u8], pos: u64) -> u16 fails { TerrioError } {
+    if pos + 2 > b.len() { fail TerrioError.Format { message: "FlatGeobuf truncated u16" } }
+    std.bytes.load_u16_le(b, pos)
+}
+
+priv fn fb_u32(b: [u8], pos: u64) -> u32 fails { TerrioError } {
+    if pos + 4 > b.len() { fail TerrioError.Format { message: "FlatGeobuf truncated u32" } }
+    std.bytes.load_u32_le(b, pos)
+}
+
+priv fn fb_i32(b: [u8], pos: u64) -> i32 fails { TerrioError } {
+    if pos + 4 > b.len() { fail TerrioError.Format { message: "FlatGeobuf truncated i32" } }
+    std.bytes.load_i32_le(b, pos)
+}
+
+priv fn fb_u64(b: [u8], pos: u64) -> u64 fails { TerrioError } {
+    if pos + 8 > b.len() { fail TerrioError.Format { message: "FlatGeobuf truncated u64" } }
+    std.bytes.load_u64_le(b, pos)
+}
+
+priv fn fb_f64(b: [u8], pos: u64) -> f64 fails { TerrioError } {
+    std.f64.from_bits(fb_u64(b, pos)?)
+}
+
+/// Resolve field `slot` (0-based) of FlatBuffers table at `table_pos` in `buf`.
+priv fn fb_field_pos(buf: [u8], table_pos: u64, slot: u64) -> Option<u64> fails { TerrioError } {
+    let voff = fb_i32(buf, table_pos)?
+    let vtable_i = table_pos.to_i64() - voff.to_i64()
+    if vtable_i < 0 { fail TerrioError.Format { message: "FlatGeobuf invalid vtable offset" } }
+    let vtable = vtable_i.to_u64()
+    let vlen = fb_u16(buf, vtable)?.to_u64()
+    let entry_off = 4 + slot * 2
+    if entry_off + 2 > vlen {
+        return .None
+    }
+    let foff = fb_u16(buf, vtable + entry_off)?.to_u64()
+    if foff == 0 {
+        return .None
+    }
+    let abs_pos = table_pos + foff
+    if abs_pos >= buf.len() {
+        fail TerrioError.Format { message: "FlatGeobuf field offset out of bounds" }
+    }
+    .Some(abs_pos)
+}
+
+priv fn fb_indirect(buf: [u8], pos: u64) -> u64 fails { TerrioError } {
+    let rel = fb_u32(buf, pos)?.to_u64()
+    if rel > buf.len() - pos {
+        fail TerrioError.Format { message: "FlatGeobuf indirect offset out of bounds" }
+    }
+    pos + rel
+}
+
+priv fn fb_read_string(buf: [u8], field_pos: u64) -> str fails { TerrioError } {
+    let p = fb_indirect(buf, field_pos)?
+    let slen = fb_u32(buf, p)?.to_u64()
+    if slen > buf.len() - (p + 4) {
+        fail TerrioError.Format { message: "FlatGeobuf string out of bounds" }
+    }
+    let v: Vec<u8> = Vec.with_capacity(slen)
+    v.push_bytes(buf[(p + 4)..(p + 4 + slen)])
+    std.text.from_utf8(v) catch {
+        std.Malformed { .. } => fail TerrioError.Format { message: "FlatGeobuf invalid UTF-8 string" }
+    }
+}
+
+priv struct FgbCol {
+    name: str
+    col_type: u8
+}
+
+priv fn fgb_parse_columns(buf: [u8], field_pos: u64) -> Vec<FgbCol> fails { TerrioError } {
+    let vec_pos = fb_indirect(buf, field_pos)?
+    let count = fb_u32(buf, vec_pos)?.to_u64()
+    if count > 65536 || count * 4 > buf.len() - (vec_pos + 4) {
+        fail TerrioError.Format { message: "FlatGeobuf column vector out of bounds" }
+    }
+    let cols: Vec<FgbCol> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let elem_ref = vec_pos + 4 + i * 4
+        let tbl = fb_indirect(buf, elem_ref)?
+        let nm = if fb_field_pos(buf, tbl, 0)? is .Some(np) { fb_read_string(buf, np)? } else { "" }
+        let ct: u8 = if fb_field_pos(buf, tbl, 1)? is .Some(tp) { buf[tp] } else { 11 }
+        cols.push(FgbCol { name: nm, col_type: ct })
+    }
+    cols
+}
+
+/// Compute Hilbert R-tree byte size (each node is 40 bytes: 4x f64 bbox + 1x u64 offset).
+priv fn fgb_tree_bytes(num_items: u64, node_size: u64) -> u64 fails { TerrioError } {
+    if node_size == 0 || num_items == 0 {
+        return 0
+    }
+    let ns = if node_size < 2 { 2 } else { node_size }
+    let n = num_items
+    let total_nodes = n
+    while n > 1 {
+        n = (n + ns - 1) / ns
+        if total_nodes > 100_000_000 {
+            fail TerrioError.Format { message: "FlatGeobuf index tree too large" }
+        }
+        total_nodes += n
+    }
+    total_nodes * 40
+}
+
+priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) -> Option<Geometry> fails { TerrioError } {
+    if depth > 8 {
+        fail TerrioError.Format { message: "FlatGeobuf geometry nesting too deep" }
+    }
+    let gtype: u8 = if fb_field_pos(buf, tbl, 6)? is .Some(tp) { buf[tp] } else { default_type }
+    if gtype == 0 {
+        gtype = default_type
+    }
+
+    // Parts (used by MultiPolygon or nested collections)
+    if fb_field_pos(buf, tbl, 7)? is .Some(pp) {
+        let vp = fb_indirect(buf, pp)?
+        let cnt = fb_u32(buf, vp)?.to_u64()
+        if cnt > FGB_MAX_ITEMS || cnt * 4 > buf.len() - (vp + 4) {
+            fail TerrioError.Format { message: "FlatGeobuf geometry parts out of bounds" }
+        }
+        if gtype == 6 {
+            let polys: Vec<Vec<Vec<Point2>>> = []
+            for i in 0u64..cnt {
+                let ptbl = fb_indirect(buf, vp + 4 + i * 4)?
+                if fgb_parse_geometry(buf, ptbl, 3, depth + 1)? is .Some(.Polygon(rings)) {
+                    polys.push(rings)
+                }
+            }
+            return .Some(.MultiPolygon(polys))
+        }
+    }
+
+    let xy: Vec<Point2> = []
+    if fb_field_pos(buf, tbl, 1)? is .Some(xyp) {
+        let vp = fb_indirect(buf, xyp)?
+        let ncoords = fb_u32(buf, vp)?.to_u64()
+        if ncoords > FGB_MAX_ITEMS || ncoords * 8 > buf.len() - (vp + 4) {
+            fail TerrioError.Format { message: "FlatGeobuf xy array out of bounds" }
+        }
+        let npts = ncoords / 2
+        xy = Vec.with_capacity(npts)
+        for i in 0u64..npts {
+            let x = fb_f64(buf, vp + 4 + i * 16)?
+            let y = fb_f64(buf, vp + 4 + i * 16 + 8)?
+            xy.push(Point2 { x, y })
+        }
+    }
+
+    let ends: Vec<u64> = []
+    if fb_field_pos(buf, tbl, 0)? is .Some(ep) {
+        let vp = fb_indirect(buf, ep)?
+        let nends = fb_u32(buf, vp)?.to_u64()
+        if nends > FGB_MAX_ITEMS || nends * 4 > buf.len() - (vp + 4) {
+            fail TerrioError.Format { message: "FlatGeobuf ends array out of bounds" }
+        }
+        for i in 0u64..nends {
+            ends.push(fb_u32(buf, vp + 4 + i * 4)?.to_u64())
+        }
+    }
+
+    match gtype {
+        1 => if xy.len() >= 1 { .Some(.Point(xy[0])) } else { .None }
+        2 => .Some(.LineString(xy))
+        3 => {
+            let rings: Vec<Vec<Point2>> = []
+            if ends.len() == 0 {
+                if xy.len() >= 4 { rings.push(xy) }
+            } else {
+                let prev: u64 = 0
+                for e in ends {
+                    if e < prev || e > xy.len() {
+                        fail TerrioError.Format { message: "FlatGeobuf invalid polygon ring end $e" }
+                    }
+                    let r: Vec<Point2> = Vec.with_capacity(e - prev)
+                    for k in prev..e { r.push(xy[k]) }
+                    rings.push(r)
+                    prev = e
+                }
+            }
+            if rings.len() == 0 { .None } else { .Some(.Polygon(rings)) }
+        }
+        4 => .Some(.MultiPoint(xy))
+        5 => {
+            let lines: Vec<Vec<Point2>> = []
+            if ends.len() == 0 {
+                if xy.len() > 0 { lines.push(xy) }
+            } else {
+                let prev: u64 = 0
+                for e in ends {
+                    if e < prev || e > xy.len() {
+                        fail TerrioError.Format { message: "FlatGeobuf invalid multilinestring end $e" }
+                    }
+                    let l: Vec<Point2> = Vec.with_capacity(e - prev)
+                    for k in prev..e { l.push(xy[k]) }
+                    lines.push(l)
+                    prev = e
+                }
+            }
+            .Some(.MultiLineString(lines))
+        }
+        _ => fail TerrioError.Unsupported { feature: "FlatGeobuf geometry type $gtype" }
+    }
+}
+
+priv fn fgb_parse_properties(buf: [u8], field_pos: u64, cols: Vec<FgbCol>) -> Map<str, FieldValue> fails { TerrioError } {
+    let props: Map<str, FieldValue> = Map.new()
+    let vp = fb_indirect(buf, field_pos)?
+    let plen = fb_u32(buf, vp)?.to_u64()
+    let start = vp + 4
+    if plen > buf.len() - start {
+        fail TerrioError.Format { message: "FlatGeobuf properties buffer out of bounds" }
+    }
+    let pb = buf[start..(start + plen)]
+    let pos: u64 = 0
+    while pos + 2 <= pb.len() {
+        let cidx = std.bytes.load_u16_le(pb, pos).to_u64()
+        pos += 2
+        if cidx >= cols.len() {
+            fail TerrioError.Format { message: "FlatGeobuf property column index $cidx out of bounds" }
+        }
+        let col = cols[cidx]
+        let fv: FieldValue = match col.col_type {
+            0 => { // Byte (i8)
+                if pos + 1 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated byte property" } }
+                let v = pb[pos].to_i8().to_i64()
+                pos += 1
+                .Int(v)
+            }
+            1 => { // UByte
+                if pos + 1 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated ubyte property" } }
+                let v = pb[pos].to_i64()
+                pos += 1
+                .Int(v)
+            }
+            2 => { // Bool
+                if pos + 1 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated bool property" } }
+                let v = pb[pos] != 0
+                pos += 1
+                .Bool(v)
+            }
+            3 => { // Short (i16)
+                if pos + 2 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated i16 property" } }
+                let v = std.bytes.load_i16_le(pb, pos).to_i64()
+                pos += 2
+                .Int(v)
+            }
+            4 => { // UShort
+                if pos + 2 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated u16 property" } }
+                let v = std.bytes.load_u16_le(pb, pos).to_i64()
+                pos += 2
+                .Int(v)
+            }
+            5 => { // Int (i32)
+                if pos + 4 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated i32 property" } }
+                let v = std.bytes.load_i32_le(pb, pos).to_i64()
+                pos += 4
+                .Int(v)
+            }
+            6 => { // UInt
+                if pos + 4 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated u32 property" } }
+                let v = std.bytes.load_u32_le(pb, pos).to_i64()
+                pos += 4
+                .Int(v)
+            }
+            7 => { // Long (i64)
+                if pos + 8 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated i64 property" } }
+                let v = std.bytes.load_i64_le(pb, pos)
+                pos += 8
+                .Int(v)
+            }
+            8 => { // ULong
+                if pos + 8 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated u64 property" } }
+                let v = std.bytes.load_u64_le(pb, pos).to_i64()
+                pos += 8
+                .Int(v)
+            }
+            9 => { // Float
+                if pos + 4 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated f32 property" } }
+                let v = std.f32.from_bits(std.bytes.load_u32_le(pb, pos)).to_f64()
+                pos += 4
+                .Float(v)
+            }
+            10 => { // Double
+                if pos + 8 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated f64 property" } }
+                let v = std.f64.from_bits(std.bytes.load_u64_le(pb, pos))
+                pos += 8
+                .Float(v)
+            }
+            11 | 12 | 13 => { // String / Json / DateTime
+                if pos + 4 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated string length" } }
+                let slen = std.bytes.load_u32_le(pb, pos).to_u64()
+                pos += 4
+                if slen > pb.len() - pos { fail TerrioError.Format { message: "FlatGeobuf truncated string property" } }
+                let sv: Vec<u8> = Vec.with_capacity(slen)
+                sv.push_bytes(pb[pos..(pos + slen)])
+                pos += slen
+                let s = std.text.from_utf8(sv) catch {
+                    std.Malformed { .. } => fail TerrioError.Format { message: "FlatGeobuf invalid UTF-8 property string" }
+                }
+                .Text(s)
+            }
+            14 => { // Binary
+                if pos + 4 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated binary length" } }
+                let blen = std.bytes.load_u32_le(pb, pos).to_u64()
+                pos += 4
+                if blen > pb.len() - pos { fail TerrioError.Format { message: "FlatGeobuf truncated binary property" } }
+                pos += blen
+                .Null
+            }
+            _ => fail TerrioError.Unsupported { feature: "FlatGeobuf property column type ${col.col_type}" }
+        }
+        props.insert(col.name.clone(), move fv)
+    }
+    props
+}
+
+/// Parse a FlatGeobuf v3 (`.fgb`) byte slice into a `VectorLayer`.
+pub fn parse_flatgeobuf_bytes(raw: [u8], layer_name: str) -> VectorLayer fails { TerrioError } {
+    if raw.len() < 12 {
+        fail TerrioError.Format { message: "FlatGeobuf file too short" }
+    }
+    if raw[0] != 'f' || raw[1] != 'g' || raw[2] != 'b' || raw[4] != 'f' || raw[5] != 'g' || raw[6] != 'b' {
+        fail TerrioError.Format { message: "invalid FlatGeobuf magic bytes" }
+    }
+    let pos: u64 = 8
+    let hdr_size = fb_u32(raw, pos)?.to_u64()
+    pos += 4
+    if hdr_size < 4 || hdr_size > raw.len() - pos {
+        fail TerrioError.Format { message: "FlatGeobuf header out of bounds" }
+    }
+    let hdr_buf = raw[pos..(pos + hdr_size)]
+    pos += hdr_size
+
+    let root = fb_u32(hdr_buf, 0)?.to_u64()
+    if root >= hdr_buf.len() {
+        fail TerrioError.Format { message: "FlatGeobuf invalid header root" }
+    }
+    let name = if fb_field_pos(hdr_buf, root, 0)? is .Some(np) { fb_read_string(hdr_buf, np)? } else { layer_name.clone() }
+    let hdr_gtype: u8 = if fb_field_pos(hdr_buf, root, 2)? is .Some(gp) { hdr_buf[gp] } else { 0 }
+    let cols: Vec<FgbCol> = if fb_field_pos(hdr_buf, root, 7)? is .Some(cp) { fgb_parse_columns(hdr_buf, cp)? } else { [] }
+    let feat_count = if fb_field_pos(hdr_buf, root, 8)? is .Some(fp) { fb_u64(hdr_buf, fp)? } else { 0 }
+    // Per FlatGeobuf header.fbs, `index_node_size: ushort = 16` is the FlatBuffers schema default when omitted.
+    let index_node_size = if fb_field_pos(hdr_buf, root, 9)? is .Some(ip) { fb_u16(hdr_buf, ip)?.to_u64() } else { 16 }
+
+    let crs_spec: Option<str> = .Some("EPSG:4326")
+    if fb_field_pos(hdr_buf, root, 10)? is .Some(crsp) {
+        let crs_tbl = fb_indirect(hdr_buf, crsp)?
+        let org = if fb_field_pos(hdr_buf, crs_tbl, 0)? is .Some(op) { fb_read_string(hdr_buf, op)? } else { "" }
+        let code = if fb_field_pos(hdr_buf, crs_tbl, 1)? is .Some(cp) { fb_i32(hdr_buf, cp)? } else { 0 }
+        let wkt = if fb_field_pos(hdr_buf, crs_tbl, 4)? is .Some(wp) { fb_read_string(hdr_buf, wp)? } else { "" }
+        if !org.is_empty() && code > 0 {
+            crs_spec = .Some("$org:$code")
+        } else if code > 0 {
+            crs_spec = .Some("EPSG:$code")
+        } else if !wkt.is_empty() {
+            crs_spec = .Some(wkt)
+        }
+    }
+
+    // Skip optional Hilbert R-tree spatial index
+    if index_node_size > 0 && feat_count > 0 {
+        let tree_sz = fgb_tree_bytes(feat_count, index_node_size)?
+        if tree_sz > raw.len() - pos {
+            fail TerrioError.Format { message: "FlatGeobuf spatial index truncated" }
+        }
+        pos += tree_sz
+    }
+
+    let features: Vec<Feature> = []
+    let next_fid: i64 = 1
+    while pos + 4 <= raw.len() {
+        let fsize = fb_u32(raw, pos)?.to_u64()
+        pos += 4
+        if fsize == 0 || fsize > raw.len() - pos {
+            fail TerrioError.Format { message: "FlatGeobuf feature size out of bounds" }
+        }
+        let fbuf = raw[pos..(pos + fsize)]
+        pos += fsize
+        let froot = fb_u32(fbuf, 0)?.to_u64()
+        if froot >= fbuf.len() {
+            fail TerrioError.Format { message: "FlatGeobuf invalid feature root" }
+        }
+        let geom: Option<Geometry> = if fb_field_pos(fbuf, froot, 0)? is .Some(gp) {
+            let gtbl = fb_indirect(fbuf, gp)?
+            fgb_parse_geometry(fbuf, gtbl, hdr_gtype, 0)?
+        } else {
+            .None
+        }
+        let props = if fb_field_pos(fbuf, froot, 1)? is .Some(pp) {
+            if fb_field_pos(fbuf, froot, 2)? is .Some(fcp) {
+                let fcols = fgb_parse_columns(fbuf, fcp)?
+                fgb_parse_properties(fbuf, pp, fcols)?
+            } else {
+                fgb_parse_properties(fbuf, pp, cols)?
+            }
+        } else {
+            Map.new()
+        }
+        features.push(Feature { id: .Some(next_fid), geometry: geom, properties: props })
+        next_fid += 1
+    }
+    VectorLayer { name, crs_spec, features }
+}
+
+// -----------------------------------------------------------------------------
+// Minimal forward FlatBuffers builder for FlatGeobuf v3 writing
+// -----------------------------------------------------------------------------
+
+priv fn fb_align(mut b: std.bytes.Bytes, align: u64) {
+    while b.len() % align != 0 {
+        b.push_byte(0)
+    }
+}
+
+priv fn fb_patch_u32(mut b: std.bytes.Bytes, pos: u64, v: u32) {
+    b.put_u32_le(pos, v)
+}
+
+priv fn fb_write_string(mut b: std.bytes.Bytes, s: str) -> u64 {
+    fb_align(mut b, 4)
+    let pos = b.len()
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+    b.push_byte(0) // NUL terminator per FlatBuffers spec
+    pos
+}
+
+priv fn fb_write_f64_vec(mut b: std.bytes.Bytes, vals: Vec<f64>) -> u64 {
+    // Buffer `b` starts with the 4-byte FlatBuffers size prefix at byte 0, so aligning
+    // the vector length u32 to `4 mod 8` puts the first f64 element at `0 mod 8`.
+    fb_align(mut b, 4)
+    if b.len() % 8 == 0 {
+        b.push_u32_le(0)
+    }
+    let pos = b.len()
+    b.push_u32_le(vals.len().to_u32())
+    for v in vals {
+        b.push_u64_le(std.f64.to_bits(v))
+    }
+    pos
+}
+
+priv fn fb_write_u32_vec(mut b: std.bytes.Bytes, vals: Vec<u32>) -> u64 {
+    fb_align(mut b, 4)
+    let pos = b.len()
+    b.push_u32_le(vals.len().to_u32())
+    for v in vals {
+        b.push_u32_le(v)
+    }
+    pos
+}
+
+priv fn fb_write_u8_vec(mut b: std.bytes.Bytes, vals: [u8]) -> u64 {
+    fb_align(mut b, 4)
+    let pos = b.len()
+    b.push_u32_le(vals.len().to_u32())
+    b.push_bytes(vals)
+    pos
+}
+
+// Forward-offset FlatBuffers serializer (tables written BEFORE their referenced strings/vectors/subtables
+// so every uoffset_t = target_pos - field_pos is strictly positive!).
+priv fn fgb_build_geometry_table(mut b: std.bytes.Bytes, g: Geometry) -> u64 {
+    let gtype: u8 = match g {
+        .Point(_) => 1
+        .LineString(_) => 2
+        .Polygon(_) => 3
+        .MultiPoint(_) => 4
+        .MultiLineString(_) => 5
+        .MultiPolygon(_) => 6
+    }
+    // Write vtable (8 slots: 0..=7 -> 4 + 8*2 = 20 bytes)
+    fb_align(mut b, 4)
+    let vtable_pos = b.len()
+    let has_ends = g is .Polygon(_) || g is .MultiLineString(_)
+    let has_xy = !(g is .MultiPolygon(_))
+    let has_parts = g is .MultiPolygon(_)
+
+    // Table layout (starting at table_pos):
+    //   +0: soffset_t vtable (i32 = table_pos - vtable_pos)
+    //   +4: type (u8) + 3 bytes pad
+    //   +8: ends uoffset (if has_ends)
+    //  +12: xy uoffset (if has_xy)
+    //  +16: parts uoffset (if has_parts)
+    let table_sz: u16 = 20
+    b.push_u16_le(20) // vtable size
+    b.push_u16_le(table_sz)
+    b.push_u16_le(if has_ends { 8 } else { 0 })  // slot 0: ends
+    b.push_u16_le(if has_xy { 12 } else { 0 })   // slot 1: xy
+    b.push_u16_le(0)                              // slot 2: z
+    b.push_u16_le(0)                              // slot 3: m
+    b.push_u16_le(0)                              // slot 4: t
+    b.push_u16_le(0)                              // slot 5: tm
+    b.push_u16_le(4)                              // slot 6: type
+    b.push_u16_le(if has_parts { 16 } else { 0 }) // slot 7: parts
+
+    let table_pos = b.len()
+    b.push_u32_le((table_pos - vtable_pos).to_u32())
+    b.push_byte(gtype)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    let ends_ref = b.len()
+    b.push_u32_le(0)
+    let xy_ref = b.len()
+    b.push_u32_le(0)
+    let parts_ref = b.len()
+    b.push_u32_le(0)
+
+    match g {
+        .Point(p) => {
+            let xy_pos = fb_write_f64_vec(mut b, [p.x, p.y])
+            fb_patch_u32(mut b, xy_ref, (xy_pos - xy_ref).to_u32())
+        }
+        .LineString(pts) | .MultiPoint(pts) => {
+            let coords: Vec<f64> = Vec.with_capacity(pts.len() * 2)
+            for p in pts { coords.push(p.x); coords.push(p.y) }
+            let xy_pos = fb_write_f64_vec(mut b, coords)
+            fb_patch_u32(mut b, xy_ref, (xy_pos - xy_ref).to_u32())
+        }
+        .Polygon(rings) | .MultiLineString(rings) => {
+            let coords: Vec<f64> = []
+            let ends: Vec<u32> = []
+            let acc: u32 = 0
+            for r in rings {
+                for p in r { coords.push(p.x); coords.push(p.y) }
+                acc += r.len().to_u32()
+                ends.push(acc)
+            }
+            let ends_pos = fb_write_u32_vec(mut b, ends)
+            fb_patch_u32(mut b, ends_ref, (ends_pos - ends_ref).to_u32())
+            let xy_pos = fb_write_f64_vec(mut b, coords)
+            fb_patch_u32(mut b, xy_ref, (xy_pos - xy_ref).to_u32())
+        }
+        .MultiPolygon(polys) => {
+            fb_align(mut b, 4)
+            let pvec_pos = b.len()
+            fb_patch_u32(mut b, parts_ref, (pvec_pos - parts_ref).to_u32())
+            b.push_u32_le(polys.len().to_u32())
+            let slot_refs: Vec<u64> = []
+            for _ in 0u64..polys.len() {
+                slot_refs.push(b.len())
+                b.push_u32_le(0)
+            }
+            for i in 0u64..polys.len() {
+                let child_pos = fgb_build_geometry_table(mut b, .Polygon(polys[i].clone()))
+                fb_patch_u32(mut b, slot_refs[i], (child_pos - slot_refs[i]).to_u32())
+            }
+        }
+    }
+    table_pos
+}
+
+priv fn fgb_build_column_table(mut b: std.bytes.Bytes, col: FgbCol) -> u64 {
+    fb_align(mut b, 4)
+    let vt = b.len()
+    b.push_u16_le(8)  // vtable size: 4 + 2*2
+    b.push_u16_le(12) // table size
+    b.push_u16_le(4)  // slot 0: name
+    b.push_u16_le(8)  // slot 1: type
+
+    let tbl = b.len()
+    b.push_u32_le((tbl - vt).to_u32())
+    let name_ref = b.len()
+    b.push_u32_le(0)
+    b.push_byte(col.col_type)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+
+    let name_pos = fb_write_string(mut b, col.name)
+    fb_patch_u32(mut b, name_ref, (name_pos - name_ref).to_u32())
+    tbl
+}
+
+priv fn fgb_build_crs_table(mut b: std.bytes.Bytes, org: str, code: i32, name: str) -> u64 {
+    fb_align(mut b, 4)
+    let vt = b.len()
+    // slots: 0:org, 1:code, 2:name
+    b.push_u16_le(10)
+    b.push_u16_le(16)
+    b.push_u16_le(4)  // org
+    b.push_u16_le(8)  // code
+    b.push_u16_le(12) // name
+    fb_align(mut b, 4)
+
+    let tbl = b.len()
+    b.push_u32_le((tbl - vt).to_u32())
+    let org_ref = b.len()
+    b.push_u32_le(0)
+    b.push_u32_le(code.to_u32())
+    let name_ref = b.len()
+    b.push_u32_le(0)
+
+    let org_pos = fb_write_string(mut b, org)
+    fb_patch_u32(mut b, org_ref, (org_pos - org_ref).to_u32())
+    let name_pos = fb_write_string(mut b, name)
+    fb_patch_u32(mut b, name_ref, (name_pos - name_ref).to_u32())
+    tbl
+}
+
+priv fn fgb_build_header_buf(layer: VectorLayer, cols: Vec<FgbCol>, hdr_gtype: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // Byte 0..4: FlatBuffers size prefix (patched at end); byte 4..8: root table offset (relative to byte 4).
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+
+    let bounds = VectorLayer.bounds(layer)
+    let has_env = bounds is .Some(_)
+    let has_cols = cols.len() > 0
+    let crs_info: Option<(str, i32, str)> = if layer.crs_spec is .Some(cspec) {
+        if (try parse_crs(cspec)) is .Ok(c) {
+            if c.epsg is .Some(code) { .Some(("EPSG", code.to_i32(), c.name)) } else { .None }
+        } else {
+            .None
+        }
+    } else {
+        .Some(("EPSG", 4326, "WGS 84"))
+    }
+    let has_crs = crs_info is .Some(_)
+
+    // Header vtable: 11 slots (0..=10) -> 4 + 22 = 26 bytes
+    let vt = b.len()
+    b.push_u16_le(26)
+    b.push_u16_le(40) // table size
+    b.push_u16_le(4)                              // 0: name (uoffset)
+    b.push_u16_le(if has_env { 8 } else { 0 })    // 1: envelope (uoffset)
+    b.push_u16_le(12)                             // 2: geometry_type (u8)
+    b.push_u16_le(0)                              // 3: has_z
+    b.push_u16_le(0)                              // 4: has_m
+    b.push_u16_le(0)                              // 5: has_t
+    b.push_u16_le(0)                              // 6: has_tm
+    b.push_u16_le(if has_cols { 16 } else { 0 })  // 7: columns (uoffset)
+    b.push_u16_le(24)                             // 8: features_count (u64)
+    b.push_u16_le(32)                             // 9: index_node_size (u16 = 0)
+    b.push_u16_le(if has_crs { 36 } else { 0 })   // 10: crs (uoffset)
+    // Align table start to 8 bytes so features_count at `tbl + 24` is 8-byte aligned
+    fb_align(mut b, 8)
+
+    let tbl = b.len()
+    fb_patch_u32(mut b, 4, (tbl - 4).to_u32())
+    b.push_u32_le((tbl - vt).to_u32())       // +0
+    let name_ref = b.len()
+    b.push_u32_le(0)                         // +4: name
+    let env_ref = b.len()
+    b.push_u32_le(0)                         // +8: envelope
+    b.push_byte(hdr_gtype)                   // +12: geometry_type
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    let cols_ref = b.len()
+    b.push_u32_le(0)                         // +16: columns
+    b.push_u32_le(0)                         // +20: pad for u64
+    b.push_u64_le(layer.features.len())      // +24: features_count
+    b.push_u16_le(0)                         // +32: index_node_size (0 = no spatial index)
+    b.push_u16_le(0)                         // +34: pad
+    let crs_ref = b.len()
+    b.push_u32_le(0)                         // +36: crs
+
+    let nm_pos = fb_write_string(mut b, layer.name)
+    fb_patch_u32(mut b, name_ref, (nm_pos - name_ref).to_u32())
+
+    if bounds is .Some(bb) {
+        let ep = fb_write_f64_vec(mut b, [bb.min_x, bb.min_y, bb.max_x, bb.max_y])
+        fb_patch_u32(mut b, env_ref, (ep - env_ref).to_u32())
+    }
+    if has_cols {
+        fb_align(mut b, 4)
+        let cvec = b.len()
+        fb_patch_u32(mut b, cols_ref, (cvec - cols_ref).to_u32())
+        b.push_u32_le(cols.len().to_u32())
+        let crefs: Vec<u64> = []
+        for _ in 0u64..cols.len() {
+            crefs.push(b.len())
+            b.push_u32_le(0)
+        }
+        for i in 0u64..cols.len() {
+            let cpos = fgb_build_column_table(mut b, cols[i])
+            fb_patch_u32(mut b, crefs[i], (cpos - crefs[i]).to_u32())
+        }
+    }
+    if crs_info is .Some((org, code, cname)) {
+        let cp = fgb_build_crs_table(mut b, org, code, cname)
+        fb_patch_u32(mut b, crs_ref, (cp - crs_ref).to_u32())
+    }
+    fb_align(mut b, 8)
+    fb_patch_u32(mut b, 0, (b.len() - 4).to_u32())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn fgb_build_feature_buf(feat: Feature, cols: Vec<FgbCol>) -> Vec<u8> {
+    let pb = std.bytes.Bytes.new()
+    for ci in 0u64..cols.len() {
+        let col = cols[ci]
+        if feat.properties.get_view(col.name) is .Some(vv) {
+            let owned = vv.to_owned()
+            if owned is .Null { continue }
+            pb.push_u16_le(ci.to_u16())
+            match col.col_type {
+                2 => {
+                    let bv: u8 = if owned is .Bool(true) { 1 } else { 0 }
+                    pb.push_byte(bv)
+                }
+                7 => {
+                    let iv: i64 = if owned is .Int(n) { n } else { 0 }
+                    pb.push_u64_le(iv.to_u64())
+                }
+                10 => {
+                    let fv: f64 = match owned {
+                        .Float(f) => f
+                        .Int(n) => n.to_f64()
+                        _ => 0.0
+                    }
+                    pb.push_u64_le(std.f64.to_bits(fv))
+                }
+                _ => {
+                    let s = FieldValue.to_text(owned)
+                    let sb = std.bytes.of_str(s)
+                    pb.push_u32_le(sb.len().to_u32())
+                    pb.push_bytes(sb.view_of())
+                }
+            }
+        }
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0) // size prefix (patched at end)
+    b.push_u32_le(0) // root offset (relative to byte 4)
+
+    let has_geom = feat.geometry is .Some(_)
+    let has_props = pb.len() > 0
+
+    let vt = b.len()
+    b.push_u16_le(8)  // vtable size: 4 + 2*2
+    b.push_u16_le(12) // table size
+    b.push_u16_le(if has_geom { 4 } else { 0 })  // slot 0: geometry
+    b.push_u16_le(if has_props { 8 } else { 0 }) // slot 1: properties
+
+    let tbl = b.len()
+    fb_patch_u32(mut b, 4, (tbl - 4).to_u32())
+    b.push_u32_le((tbl - vt).to_u32())
+    let geom_ref = b.len()
+    b.push_u32_le(0)
+    let props_ref = b.len()
+    b.push_u32_le(0)
+
+    if feat.geometry is .Some(g) {
+        let gpos = fgb_build_geometry_table(mut b, g)
+        fb_patch_u32(mut b, geom_ref, (gpos - geom_ref).to_u32())
+    }
+    if has_props {
+        let ppos = fb_write_u8_vec(mut b, pb.view_of())
+        fb_patch_u32(mut b, props_ref, (ppos - props_ref).to_u32())
+    }
+    fb_align(mut b, 8)
+    fb_patch_u32(mut b, 0, (b.len() - 4).to_u32())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encode a `VectorLayer` as a FlatGeobuf v3 (`.fgb`) binary file.
+pub fn to_flatgeobuf_bytes(layer: VectorLayer) -> Vec<u8> {
+    // Infer header geometry type (0 = Unknown if mixed or empty)
+    let hdr_gtype: u8 = 0
+    let mixed = false
+    for feat in layer.features {
+        if feat.geometry is .Some(g) {
+            let t: u8 = match g {
+                .Point(_) => 1
+                .LineString(_) => 2
+                .Polygon(_) => 3
+                .MultiPoint(_) => 4
+                .MultiLineString(_) => 5
+                .MultiPolygon(_) => 6
+            }
+            if hdr_gtype == 0 {
+                hdr_gtype = t
+            } else if hdr_gtype != t {
+                mixed = true
+            }
+        }
+    }
+    if mixed { hdr_gtype = 0 }
+
+    // Infer column schema
+    let cols: Vec<FgbCol> = []
+    let idx_map: Map<str, u64> = Map.new()
+    for feat in layer.features {
+        for k in feat.properties.keys_view() {
+            let val = match feat.properties.get_view(k) {
+                .Some(vv) => vv.to_owned()
+                .None => FieldValue.Null
+            }
+            if idx_map.get_view(k) is .Some(iv) {
+                let idx = iv
+                let cur = cols[idx].col_type
+                let next: u8 = match val {
+                    .Null => cur
+                    .Bool(_) => if cur == 2 { 2 } else { 11 }
+                    .Int(_) => if cur == 7 { 7 } else if cur == 10 { 10 } else { 11 }
+                    .Float(_) => if cur == 7 || cur == 10 { 10 } else { 11 }
+                    .Text(_) => 11
+                }
+                cols[idx] = FgbCol { name: cols[idx].name.clone(), col_type: next }
+            } else {
+                let idx = cols.len()
+                let ct: u8 = match val {
+                    .Bool(_) => 2
+                    .Int(_) => 7
+                    .Float(_) => 10
+                    .Null | .Text(_) => 11
+                }
+                let k_own = k.clone()
+                cols.push(FgbCol { name: k_own.clone(), col_type: ct })
+                idx_map.insert(k_own, idx)
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    for mb in FGB_MAGIC {
+        out.push_byte(mb)
+    }
+    let hbuf = fgb_build_header_buf(layer, cols, hdr_gtype)
+    out.push_bytes(hbuf.view_of())
+
+    for feat in layer.features {
+        let fbuf = fgb_build_feature_buf(feat, cols)
+        out.push_bytes(fbuf.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

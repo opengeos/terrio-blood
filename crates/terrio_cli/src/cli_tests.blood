@@ -25,3 +25,63 @@ test "run_benchmarks executes all workloads cleanly" {
         assert text.contains("las 1.2 round-trip")
     }
 }
+
+test "GeoPackage and MBTiles round-trip plus vector buffer and geometric clip via MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/gpkg_test")?
+        let props: Map<str, terrio.FieldValue> = Map.new()
+        props.insert("city", .Text("Knoxville"))
+        props.insert("pop", .Int(198000))
+        let layer = terrio.VectorLayer {
+            name: "cities"
+            crs_spec: .Some("EPSG:4326")
+            features: [
+                terrio.Feature {
+                    id: .Some(1)
+                    geometry: .Some(.Point(terrio.Point2 { x: -83.9207, y: 35.9606 }))
+                    properties: props
+                },
+            ]
+        }
+        write_any_vector_file("/gpkg_test/cities.gpkg", layer)?
+        let info = terrio.probe_dataset("/gpkg_test/cities.gpkg")?
+        assert info.format == .GeoPackage
+        let rt = read_any_vector_file("/gpkg_test/cities.gpkg")?
+        assert rt.features.len() == 1
+        assert rt.crs_spec == .Some("EPSG:4326")
+        assert rt.features[0].properties.get_view("city") is .Some(cv) && terrio.FieldValue.to_text(cv.to_owned()) == "Knoxville"
+        assert rt.features[0].properties.get_view("pop") is .Some(pv) && terrio.FieldValue.to_text(pv.to_owned()) == "198000"
+
+        // Buffer the GeoPackage point into GeoParquet
+        let buf_layer = terrio.VectorLayer.buffer(rt, 0.5, 8)?
+        write_any_vector_file("/gpkg_test/cities_buf.parquet", buf_layer)?
+        let buf_rt = read_any_vector_file("/gpkg_test/cities_buf.parquet")?
+        assert buf_rt.features.len() == 1
+        if buf_rt.features[0].geometry is .Some(bg) {
+            assert terrio.Geometry.area(bg) > 0.7
+        } else {
+            assert false
+        }
+
+        // MBTiles build & inspect
+        let mbt_bytes = build_mbtiles_bytes(
+            "demo_tiles",
+            "png",
+            "-180,-85,180,85",
+            [(0, 0, 0, [137u8, 80u8, 78u8, 71u8]), (1, 0, 0, [137u8, 80u8, 78u8, 71u8])],
+        )?
+        std.sys.Fs.write("/gpkg_test/demo.mbtiles", mbt_bytes)?
+        let mbt_probe = terrio.probe_dataset("/gpkg_test/demo.mbtiles")?
+        assert mbt_probe.format == .MbTiles
+        let mbt_raw = std.sys.Fs.read("/gpkg_test/demo.mbtiles")?
+        let mbt_info = read_mbtiles_info_bytes(mbt_raw.view_of())?
+        assert mbt_info.name == "demo_tiles"
+        assert mbt_info.tile_format == "png"
+        assert mbt_info.tile_count == 2
+        assert mbt_info.min_zoom == .Some(0)
+        assert mbt_info.max_zoom == .Some(1)
+        let rendered = format_mbtiles_info("/gpkg_test/demo.mbtiles", mbt_raw.len(), mbt_info)
+        assert rendered.contains("Format:      MBTiles")
+        assert rendered.contains("Tiles:       2")
+    }
+}

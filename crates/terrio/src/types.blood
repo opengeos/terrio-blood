@@ -173,6 +173,9 @@ pub enum FormatId {
     GeoParquet
     Shapefile
     FlatGeobuf
+    Kml
+    Gml
+    MbTiles
     Las
     Laz
     Zarr
@@ -190,6 +193,9 @@ pub fn FormatId.name(fmt: FormatId) -> str {
         .GeoParquet => "GeoParquet"
         .Shapefile => "Shapefile"
         .FlatGeobuf => "FlatGeobuf"
+        .Kml => "KML"
+        .Gml => "GML"
+        .MbTiles => "MBTiles"
         .Las => "LAS"
         .Laz => "LAZ"
         .Zarr => "Zarr"
@@ -201,8 +207,8 @@ pub fn FormatId.name(fmt: FormatId) -> str {
 
 pub fn FormatId.driver_kind(fmt: FormatId) -> DriverKind {
     match fmt {
-        .GeoTiff | .BigTiff => .Raster
-        .GeoJson | .GeoPackage | .GeoParquet | .Shapefile | .FlatGeobuf | .Csv => .Vector
+        .GeoTiff | .BigTiff | .MbTiles => .Raster
+        .GeoJson | .GeoPackage | .GeoParquet | .Shapefile | .FlatGeobuf | .Kml | .Gml | .Csv => .Vector
         .Las | .Laz => .PointCloud
         .Zarr | .NetCdf => .Multidim
         .Unknown => .Unknown

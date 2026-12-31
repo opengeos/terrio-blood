@@ -9,10 +9,11 @@ terrio <COMMAND> [ARGS...]
 
 Commands:
   crs ...                     Transform coordinates/bounds, inspect, identify, or export CRS
-  info <PATH>                 Inspect raster, vector, LAS, or Zarr metadata, CRS, bounds, and COG status
+  info <PATH>                 Inspect raster, vector, MBTiles, LAS, or Zarr metadata, CRS, bounds, and COG status
   stats <PATH>                Compute per-band raster statistics
-  convert <SRC> <DST>         Convert raster (GeoTIFF/COG, `--overviews N`) or vector (GeoJSON/Shapefile/CSV)
-  clip <SRC> <DST>            Clip raster or bbox-filter vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
+  convert <SRC> <DST>         Convert raster (GeoTIFF/COG, `--overviews N`) or vector (GeoJSON/Shapefile/CSV/GeoParquet/FlatGeobuf/KML/GML/GeoPackage)
+  clip <SRC> <DST>            Geometrically clip raster or vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
+  buffer <SRC> <DST>          Buffer vector geometries (`--distance <D> [--segments N]`)
   warp <SRC> <DST>            Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`, `--cog`)
   mosaic <IN...> -o <OUT>     Mosaic multiple GeoTIFFs (`--to <CRS>`, `--resampling`, `--cog`)
   reproject <SRC> <DST>       Reproject vector layer (`--to <CRS>`)
@@ -47,13 +48,16 @@ terrio warp dem.tif dem_3857.tif --to EPSG:3857 --resampling bilinear
 terrio cog validate dem_cog.tif
 ```
 
-### Vector (GeoJSON, Shapefile, CSV)
+### Vector (GeoJSON, Shapefile, CSV, GeoParquet, FlatGeobuf, KML, GML, GeoPackage)
 
 ```sh
-terrio info parcels.geojson
-terrio convert parcels.geojson parcels.shp
-terrio reproject parcels.geojson parcels_3857.geojson --to EPSG:3857
+terrio info parcels.gpkg
+terrio convert parcels.geojson parcels.parquet
+terrio convert parcels.parquet parcels.fgb
+terrio convert parcels.fgb parcels.gpkg
+terrio reproject parcels.geojson parcels_3857.fgb --to EPSG:3857
 terrio clip parcels.geojson sub.geojson --bounds -122.5 37.5 -122.0 38.0
+terrio buffer points.geojson zones.gpkg --distance 0.1 --segments 8
 terrio filter parcels.geojson residential.geojson --where zone=R1
 ```
 

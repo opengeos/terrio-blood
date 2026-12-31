@@ -10,8 +10,9 @@ priv fn usage_text() -> str {
       terrio crs ...              Transform coordinates/bounds, inspect, identify, or export CRS
       terrio info <PATH>          Inspect raster or vector metadata, CRS, bounds, and COG status
       terrio stats <PATH>         Compute per-band raster statistics
-      terrio convert <SRC> <DST>  Convert raster (GeoTIFF/COG) or vector (GeoJSON/Shapefile/CSV)
-      terrio clip <SRC> <DST>     Clip raster or bbox-filter vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
+      terrio convert <SRC> <DST>  Convert raster (GeoTIFF/COG) or vector (GeoJSON/Shapefile/CSV/GeoParquet/FlatGeobuf/KML/GML/GeoPackage)
+      terrio clip <SRC> <DST>     Geometrically clip raster or vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
+      terrio buffer <SRC> <DST>   Buffer vector geometries (`--distance <D> [--segments N]`)
       terrio warp <SRC> <DST>     Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`, `--cog`)
       terrio mosaic <IN...> -o D  Mosaic multiple GeoTIFFs (`--to <CRS>`, `--resampling`, `--cog`)
       terrio reproject <S> <D>    Reproject vector layer (`--to <CRS>`)
@@ -108,6 +109,9 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     if cmd == "filter" {
         return run_filter_cmd(sub_args)
+    }
+    if cmd == "buffer" {
+        return run_buffer_cmd(sub_args)
     }
     if cmd == "cog" {
         return run_cog_cmd(sub_args)

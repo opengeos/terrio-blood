@@ -473,6 +473,534 @@ pub fn VectorLayer.clip_bounds(layer: VectorLayer, b: Bounds2) -> VectorLayer {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Geometric clipping against Bounds2 (Liang-Barsky + Sutherland-Hodgman)
+// -----------------------------------------------------------------------------
+
+priv fn pts_close(a: Point2, b: Point2) -> bool {
+    std.f64.abs(a.x - b.x) <= 1e-12 && std.f64.abs(a.y - b.y) <= 1e-12
+}
+
+/// Liang-Barsky segment clipping against axis-aligned `b`.
+priv fn clip_segment_bounds(p0: Point2, p1: Point2, b: Bounds2) -> Option<(Point2, Point2)> {
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let t0 = 0.0
+    let t1 = 1.0
+    let ps: [f64; 4] = [-dx, dx, -dy, dy]
+    let qs: [f64; 4] = [p0.x - b.min_x, b.max_x - p0.x, p0.y - b.min_y, b.max_y - p0.y]
+    for i in 0u64..4 {
+        let p = ps[i]
+        let q = qs[i]
+        if std.f64.abs(p) <= 1e-18 {
+            if q < 0.0 { return .None }
+        } else {
+            let r = q / p
+            if p < 0.0 {
+                if r > t1 { return .None }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return .None }
+                if r < t1 { t1 = r }
+            }
+        }
+    }
+    if t0 > t1 { return .None }
+    .Some((
+        Point2 { x: p0.x + t0 * dx, y: p0.y + t0 * dy },
+        Point2 { x: p0.x + t1 * dx, y: p0.y + t1 * dy },
+    ))
+}
+
+priv fn clip_polyline_bounds(pts: Vec<Point2>, b: Bounds2) -> Vec<Vec<Point2>> {
+    let pieces: Vec<Vec<Point2>> = []
+    if pts.len() < 2 { return pieces }
+    let cur: Vec<Point2> = []
+    for i in 1u64..pts.len() {
+        if clip_segment_bounds(pts[i - 1], pts[i], b) is .Some((a, c)) {
+            if cur.len() == 0 {
+                cur.push(a)
+                if !pts_close(a, c) { cur.push(c) }
+            } else if pts_close(cur[cur.len() - 1], a) {
+                if !pts_close(a, c) { cur.push(c) }
+            } else {
+                if cur.len() >= 2 {
+                    pieces.push(std.mem.take(mut cur))
+                } else {
+                    cur.clear()
+                }
+                cur.push(a)
+                if !pts_close(a, c) { cur.push(c) }
+            }
+        } else if cur.len() >= 2 {
+            pieces.push(std.mem.take(mut cur))
+        } else {
+            cur.clear()
+        }
+    }
+    if cur.len() >= 2 {
+        pieces.push(cur)
+    }
+    pieces
+}
+
+priv fn clip_ring_edge(pts: Vec<Point2>, edge: u8, b: Bounds2) -> Vec<Point2> {
+    let n = pts.len()
+    if n == 0 { return [] }
+    let out: Vec<Point2> = []
+    let prev = pts[n - 1]
+    let prev_in = match edge {
+        0 => prev.x >= b.min_x
+        1 => prev.x <= b.max_x
+        2 => prev.y >= b.min_y
+        _ => prev.y <= b.max_y
+    }
+    for i in 0u64..n {
+        let cur = pts[i]
+        let cur_in = match edge {
+            0 => cur.x >= b.min_x
+            1 => cur.x <= b.max_x
+            2 => cur.y >= b.min_y
+            _ => cur.y <= b.max_y
+        }
+        if cur_in != prev_in {
+            let inter = match edge {
+                0 => {
+                    let denom = cur.x - prev.x
+                    let t = if std.f64.abs(denom) > 1e-18 { (b.min_x - prev.x) / denom } else { 0.0 }
+                    Point2 { x: b.min_x, y: prev.y + t * (cur.y - prev.y) }
+                }
+                1 => {
+                    let denom = cur.x - prev.x
+                    let t = if std.f64.abs(denom) > 1e-18 { (b.max_x - prev.x) / denom } else { 0.0 }
+                    Point2 { x: b.max_x, y: prev.y + t * (cur.y - prev.y) }
+                }
+                2 => {
+                    let denom = cur.y - prev.y
+                    let t = if std.f64.abs(denom) > 1e-18 { (b.min_y - prev.y) / denom } else { 0.0 }
+                    Point2 { x: prev.x + t * (cur.x - prev.x), y: b.min_y }
+                }
+                _ => {
+                    let denom = cur.y - prev.y
+                    let t = if std.f64.abs(denom) > 1e-18 { (b.max_y - prev.y) / denom } else { 0.0 }
+                    Point2 { x: prev.x + t * (cur.x - prev.x), y: b.max_y }
+                }
+            }
+            if out.len() == 0 || !pts_close(out[out.len() - 1], inter) {
+                out.push(inter)
+            }
+        }
+        if cur_in {
+            if out.len() == 0 || !pts_close(out[out.len() - 1], cur) {
+                out.push(cur)
+            }
+        }
+        prev = cur
+        prev_in = cur_in
+    }
+    if out.len() > 1 && pts_close(out[0], out[out.len() - 1]) {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+priv fn clip_ring_bounds(ring: Vec<Point2>, b: Bounds2) -> Option<Vec<Point2>> {
+    if ring.len() < 4 { return .None }
+    let open: Vec<Point2> = []
+    let end = if pts_close(ring[0], ring[ring.len() - 1]) { ring.len() - 1 } else { ring.len() }
+    for i in 0u64..end {
+        open.push(ring[i])
+    }
+    let clipped = clip_ring_edge(open, 0, b)
+    clipped = clip_ring_edge(clipped, 1, b)
+    clipped = clip_ring_edge(clipped, 2, b)
+    clipped = clip_ring_edge(clipped, 3, b)
+    if clipped.len() < 3 { return .None }
+    clipped.push(clipped[0])
+    if std.f64.abs(ring_signed_area(clipped)) <= 1e-15 {
+        return .None
+    }
+    .Some(clipped)
+}
+
+priv fn clip_polygon_bounds(rings: Vec<Vec<Point2>>, b: Bounds2) -> Option<Vec<Vec<Point2>>> {
+    if rings.len() == 0 { return .None }
+    let .Some(ext) = clip_ring_bounds(rings[0], b) else { return .None }
+    let out: Vec<Vec<Point2>> = [ext]
+    for i in 1u64..rings.len() {
+        if clip_ring_bounds(rings[i], b) is .Some(hole) {
+            out.push(hole)
+        }
+    }
+    .Some(out)
+}
+
+/// Geometrically clip a geometry to axis-aligned `Bounds2` `b` (Liang-Barsky for lines,
+/// Sutherland-Hodgman for polygons). Returns `.None` if clipped away completely.
+pub fn Geometry.clip_bounds(g: Geometry, b: Bounds2) -> Option<Geometry> {
+    match g {
+        .Point(p) => if Bounds2.contains(b, p) { .Some(.Point(p)) } else { .None }
+        .MultiPoint(pts) => {
+            let out: Vec<Point2> = []
+            for p in pts {
+                if Bounds2.contains(b, p) { out.push(p) }
+            }
+            if out.len() == 0 { .None } else { .Some(.MultiPoint(out)) }
+        }
+        .LineString(pts) => {
+            let pieces = clip_polyline_bounds(pts, b)
+            if pieces.len() == 0 {
+                .None
+            } else if pieces.len() == 1 {
+                .Some(.LineString(pieces[0].clone()))
+            } else {
+                .Some(.MultiLineString(pieces))
+            }
+        }
+        .MultiLineString(lines) => {
+            let pieces: Vec<Vec<Point2>> = []
+            for l in lines {
+                for p in clip_polyline_bounds(l, b) {
+                    pieces.push(p.clone())
+                }
+            }
+            if pieces.len() == 0 { .None } else { .Some(.MultiLineString(pieces)) }
+        }
+        .Polygon(rings) => {
+            if clip_polygon_bounds(rings, b) is .Some(cr) { .Some(.Polygon(cr)) } else { .None }
+        }
+        .MultiPolygon(polys) => {
+            let out: Vec<Vec<Vec<Point2>>> = []
+            for rings in polys {
+                if clip_polygon_bounds(rings, b) is .Some(cr) {
+                    out.push(cr)
+                }
+            }
+            if out.len() == 0 { .None } else { .Some(.MultiPolygon(out)) }
+        }
+    }
+}
+
+/// Geometrically clip every feature in `layer` against `b`, dropping features outside `b`.
+pub fn VectorLayer.clip_geometry_bounds(layer: VectorLayer, b: Bounds2) -> VectorLayer {
+    let out: Vec<Feature> = []
+    for feat in layer.features {
+        if feat.geometry is .Some(g) {
+            if Geometry.clip_bounds(g, b) is .Some(cg) {
+                out.push(Feature {
+                    id: feat.id
+                    geometry: .Some(cg)
+                    properties: feat.properties.clone()
+                })
+            }
+        }
+    }
+    VectorLayer {
+        name: layer.name.clone()
+        crs_spec: layer.crs_spec.clone()
+        features: out
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Planar Buffer (Point, LineString, Polygon, and Multi-* variants)
+// -----------------------------------------------------------------------------
+
+priv const TAU: f64 = 6.283185307179586476925286766559
+
+priv fn make_circle_ring(center: Point2, radius: f64, quad_segs: u64) -> Vec<Point2> {
+    let n = quad_segs * 4
+    let ring: Vec<Point2> = Vec.with_capacity(n + 1)
+    for i in 0u64..n {
+        let ang = TAU * i.to_f64() / n.to_f64()
+        ring.push(Point2 {
+            x: center.x + radius * std.f64.cos(ang)
+            y: center.y + radius * std.f64.sin(ang)
+        })
+    }
+    ring.push(ring[0])
+    ring
+}
+
+priv fn push_arc(mut ring: Vec<Point2>, center: Point2, radius: f64, a0: f64, a1: f64, steps: u64) {
+    let da = a1 - a0
+    while da > std.f64.PI { da -= TAU }
+    while da < -std.f64.PI { da += TAU }
+    let s = if steps < 1 { 1 } else { steps }
+    for i in 0u64..(s + 1) {
+        let ang = a0 + da * (i.to_f64() / s.to_f64())
+        let pt = Point2 {
+            x: center.x + radius * std.f64.cos(ang)
+            y: center.y + radius * std.f64.sin(ang)
+        }
+        if ring.len() == 0 || !pts_close(ring[ring.len() - 1], pt) {
+            ring.push(pt)
+        }
+    }
+}
+
+priv fn buffer_polyline(pts: Vec<Point2>, dist: f64, quad_segs: u64) -> Option<Vec<Vec<Point2>>> {
+    if dist <= 0.0 || pts.len() == 0 { return .None }
+    // Deduplicate consecutive identical points
+    let clean: Vec<Point2> = [pts[0]]
+    for i in 1u64..pts.len() {
+        if !pts_close(pts[i], clean[clean.len() - 1]) {
+            clean.push(pts[i])
+        }
+    }
+    if clean.len() == 1 {
+        return .Some([make_circle_ring(clean[0], dist, quad_segs)])
+    }
+    let m = clean.len() - 1
+    let nx: Vec<f64> = Vec.with_capacity(m)
+    let ny: Vec<f64> = Vec.with_capacity(m)
+    for i in 0u64..m {
+        let dx = clean[i + 1].x - clean[i].x
+        let dy = clean[i + 1].y - clean[i].y
+        let len = std.f64.hypot(dx, dy)
+        // Left-hand unit normal (-dy/len, dx/len)
+        nx.push(-dy / len)
+        ny.push(dx / len)
+    }
+    let ring: Vec<Point2> = []
+    let cap_steps = quad_segs * 2
+    // Forward left side
+    for i in 0u64..m {
+        let a = Point2 { x: clean[i].x + dist * nx[i], y: clean[i].y + dist * ny[i] }
+        let b = Point2 { x: clean[i + 1].x + dist * nx[i], y: clean[i + 1].y + dist * ny[i] }
+        if ring.len() == 0 || !pts_close(ring[ring.len() - 1], a) { ring.push(a) }
+        if !pts_close(ring[ring.len() - 1], b) { ring.push(b) }
+    }
+    // End semicircle cap from left normal to right normal (-n)
+    let end_a0 = std.f64.atan2(ny[m - 1], nx[m - 1])
+    let end_a1 = end_a0 - std.f64.PI
+    for k in 1u64..cap_steps {
+        let ang = end_a0 + (end_a1 - end_a0) * (k.to_f64() / cap_steps.to_f64())
+        ring.push(Point2 {
+            x: clean[m].x + dist * std.f64.cos(ang)
+            y: clean[m].y + dist * std.f64.sin(ang)
+        })
+    }
+    // Backward right side
+    let ri = m
+    while ri > 0 {
+        ri -= 1
+        let a = Point2 { x: clean[ri + 1].x - dist * nx[ri], y: clean[ri + 1].y - dist * ny[ri] }
+        let b = Point2 { x: clean[ri].x - dist * nx[ri], y: clean[ri].y - dist * ny[ri] }
+        if !pts_close(ring[ring.len() - 1], a) { ring.push(a) }
+        if !pts_close(ring[ring.len() - 1], b) { ring.push(b) }
+    }
+    // Start semicircle cap from right normal (-n0) back to left normal (+n0)
+    let st_a0 = std.f64.atan2(-ny[0], -nx[0])
+    let st_a1 = st_a0 - std.f64.PI
+    for k in 1u64..cap_steps {
+        let ang = st_a0 + (st_a1 - st_a0) * (k.to_f64() / cap_steps.to_f64())
+        ring.push(Point2 {
+            x: clean[0].x + dist * std.f64.cos(ang)
+            y: clean[0].y + dist * std.f64.sin(ang)
+        })
+    }
+    if ring.len() < 3 { return .None }
+    ring.push(ring[0])
+    .Some([ring])
+}
+
+/// Offset a closed ring outward by `dist` (positive expands CCW/CW ring outward, negative shrinks).
+priv fn offset_ring(ring: Vec<Point2>, dist: f64, quad_segs: u64) -> Option<Vec<Point2>> {
+    if ring.len() < 4 { return .None }
+    let sa = ring_signed_area(ring)
+    if std.f64.abs(sa) <= 1e-18 { return .None }
+    // Ensure CCW orientation so outward normal for edge (dx, dy) is (dy, -dx) / len
+    let ccw: Vec<Point2> = []
+    let end = if pts_close(ring[0], ring[ring.len() - 1]) { ring.len() - 1 } else { ring.len() }
+    if sa > 0.0 {
+        for i in 0u64..end {
+            if ccw.len() == 0 || !pts_close(ccw[ccw.len() - 1], ring[i]) { ccw.push(ring[i]) }
+        }
+    } else {
+        let idx = end
+        while idx > 0 {
+            idx -= 1
+            if ccw.len() == 0 || !pts_close(ccw[ccw.len() - 1], ring[idx]) { ccw.push(ring[idx]) }
+        }
+    }
+    if ccw.len() > 1 && pts_close(ccw[0], ccw[ccw.len() - 1]) {
+        ccw.truncate(ccw.len() - 1)
+    }
+    let n = ccw.len()
+    if n < 3 { return .None }
+
+    let out: Vec<Point2> = []
+    for i in 0u64..n {
+        let p_prev = ccw[(i + n - 1) % n]
+        let p_cur = ccw[i]
+        let p_next = ccw[(i + 1) % n]
+        let dx1 = p_cur.x - p_prev.x
+        let dy1 = p_cur.y - p_prev.y
+        let l1 = std.f64.hypot(dx1, dy1)
+        let dx2 = p_next.x - p_cur.x
+        let dy2 = p_next.y - p_cur.y
+        let l2 = std.f64.hypot(dx2, dy2)
+        if l1 <= 1e-15 || l2 <= 1e-15 { continue }
+        let n1x = dy1 / l1
+        let n1y = -dx1 / l1
+        let n2x = dy2 / l2
+        let n2y = -dx2 / l2
+        let cross = dx1 * dy2 - dy1 * dx2
+        // For positive expansion at convex corners (cross > 0 in CCW), insert rounded arc
+        if dist > 0.0 && cross > 1e-12 {
+            let a0 = std.f64.atan2(n1y, n1x)
+            let a1 = std.f64.atan2(n2y, n2x)
+            push_arc(mut out, p_cur, dist, a0, a1, quad_segs)
+        } else {
+            let bx = n1x + n2x
+            let by = n1y + n2y
+            let blen = std.f64.hypot(bx, by)
+            if blen <= 1e-12 {
+                out.push(Point2 { x: p_cur.x + dist * n1x, y: p_cur.y + dist * n1y })
+            } else {
+                let ux = bx / blen
+                let uy = by / blen
+                let denom = ux * n1x + uy * n1y
+                let miter = if std.f64.abs(denom) > 0.25 { dist / denom } else { dist * 2.0 }
+                let clamped = std.f64.clamp(miter, -2.0 * std.f64.abs(dist), 2.0 * std.f64.abs(dist))
+                out.push(Point2 { x: p_cur.x + clamped * ux, y: p_cur.y + clamped * uy })
+            }
+        }
+    }
+    if out.len() < 3 { return .None }
+    if dist < 0.0 && out.len() == n {
+        // Detect double-axis inversion where all edges flip direction yet keep positive signed area
+        let any_forward = for i in 0u64..n {
+            let odx = ccw[(i + 1) % n].x - ccw[i].x
+            let ody = ccw[(i + 1) % n].y - ccw[i].y
+            let ndx = out[(i + 1) % n].x - out[i].x
+            let ndy = out[(i + 1) % n].y - out[i].y
+            if odx * ndx + ody * ndy > 1e-15 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any_forward { return .None }
+    }
+    out.push(out[0])
+    let new_sa = ring_signed_area(out)
+    // If negative erosion inverted, collapsed, or failed to shrink the ring, drop it
+    if new_sa <= 1e-15 || (dist < 0.0 && new_sa >= std.f64.abs(sa)) { return .None }
+    .Some(out)
+}
+
+priv fn buffer_polygon(rings: Vec<Vec<Point2>>, dist: f64, quad_segs: u64) -> Option<Vec<Vec<Point2>>> {
+    if rings.len() == 0 { return .None }
+    let .Some(ext) = offset_ring(rings[0], dist, quad_segs) else { return .None }
+    let out: Vec<Vec<Point2>> = [ext]
+    for i in 1u64..rings.len() {
+        // Holes expand inward when outer polygon shrinks, and shrink when outer polygon expands
+        if offset_ring(rings[i], -dist, quad_segs) is .Some(hole_ccw) {
+            // Reverse to CW for hole convention
+            let hole: Vec<Point2> = Vec.with_capacity(hole_ccw.len())
+            let k = hole_ccw.len()
+            while k > 0 {
+                k -= 1
+                hole.push(hole_ccw[k])
+            }
+            out.push(hole)
+        }
+    }
+    .Some(out)
+}
+
+/// Compute a planar buffer of `g` by `distance` using `quad_segs` segments per quadrant.
+/// Positive distances expand points, lines, and polygons; negative distances erode polygons.
+pub fn Geometry.buffer(g: Geometry, distance: f64, quad_segs: u64) -> Option<Geometry> fails { TerrioError } {
+    if !std.f64.is_finite(distance) {
+        fail TerrioError.InvalidArgument { message: "buffer distance must be finite" }
+    }
+    if quad_segs == 0 || quad_segs > 64 {
+        fail TerrioError.InvalidArgument { message: "buffer quad_segs must be between 1 and 64, got $quad_segs" }
+    }
+    if distance == 0.0 {
+        return .Some(g.clone())
+    }
+    match g {
+        .Point(p) => {
+            if distance < 0.0 { .None } else { .Some(.Polygon([make_circle_ring(p, distance, quad_segs)])) }
+        }
+        .MultiPoint(pts) => {
+            if distance < 0.0 || pts.len() == 0 { return .None }
+            let polys: Vec<Vec<Vec<Point2>>> = []
+            for p in pts {
+                polys.push([make_circle_ring(p, distance, quad_segs)])
+            }
+            if polys.len() == 1 { .Some(.Polygon(polys[0].clone())) } else { .Some(.MultiPolygon(polys)) }
+        }
+        .LineString(pts) => {
+            if buffer_polyline(pts, distance, quad_segs) is .Some(rings) { .Some(.Polygon(rings)) } else { .None }
+        }
+        .MultiLineString(lines) => {
+            let polys: Vec<Vec<Vec<Point2>>> = []
+            for l in lines {
+                if buffer_polyline(l, distance, quad_segs) is .Some(rings) {
+                    polys.push(rings)
+                }
+            }
+            if polys.len() == 0 {
+                .None
+            } else if polys.len() == 1 {
+                .Some(.Polygon(polys[0].clone()))
+            } else {
+                .Some(.MultiPolygon(polys))
+            }
+        }
+        .Polygon(rings) => {
+            if buffer_polygon(rings, distance, quad_segs) is .Some(out) { .Some(.Polygon(out)) } else { .None }
+        }
+        .MultiPolygon(polys) => {
+            let out: Vec<Vec<Vec<Point2>>> = []
+            for rings in polys {
+                if buffer_polygon(rings, distance, quad_segs) is .Some(b) {
+                    out.push(b)
+                }
+            }
+            if out.len() == 0 {
+                .None
+            } else if out.len() == 1 {
+                .Some(.Polygon(out[0].clone()))
+            } else {
+                .Some(.MultiPolygon(out))
+            }
+        }
+    }
+}
+
+/// Buffer every feature in `layer` by `distance`, dropping features that erode to empty.
+pub fn VectorLayer.buffer(layer: VectorLayer, distance: f64, quad_segs: u64) -> VectorLayer fails { TerrioError } {
+    if !std.f64.is_finite(distance) {
+        fail TerrioError.InvalidArgument { message: "buffer distance must be finite" }
+    }
+    if quad_segs == 0 || quad_segs > 64 {
+        fail TerrioError.InvalidArgument { message: "buffer quad_segs must be between 1 and 64, got $quad_segs" }
+    }
+    let out: Vec<Feature> = []
+    for feat in layer.features {
+        if feat.geometry is .Some(g) {
+            if Geometry.buffer(g, distance, quad_segs)? is .Some(bg) {
+                out.push(Feature {
+                    id: feat.id
+                    geometry: .Some(bg)
+                    properties: feat.properties.clone()
+                })
+            }
+        }
+    }
+    VectorLayer {
+        name: layer.name.clone()
+        crs_spec: layer.crs_spec.clone()
+        features: out
+    }
+}
+
 /// Filter features in `layer` where property `key` equals `expected` (string representation).
 pub fn VectorLayer.filter_eq(layer: VectorLayer, key: str, expected: str) -> VectorLayer {
     let out: Vec<Feature> = []

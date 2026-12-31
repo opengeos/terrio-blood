@@ -23,15 +23,18 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 - [x] Cloud-Optimized GeoTIFF (COG) layout validation, windowed/bounds clipping, resampling (`nearest`, `bilinear`, `cubic`, `average`), multi-IFD COG writing, and mosaicking
 - [x] `terrio info`, `terrio stats`, `terrio convert`, `terrio clip`, `terrio warp`, `terrio mosaic`, and `terrio cog validate` cross-verified against `terrio` v0.16.1
 
-## Phase 3: Vector Drivers & Geometry Ops (In Progress)
+## Phase 3: Vector Drivers & Geometry Ops (Done)
 
 - [x] OGC Well-Known Text (WKT) and Well-Known Binary (WKB/EWKB) 2D geometry codecs
 - [x] GeoJSON and GeoJSONSeq (`.geojson`, `.geojsonl`) reader and writer via `std.json.Cursor`
 - [x] ESRI Shapefile (`.shp`/`.shx`/`.dbf`/`.prj`) pure-Blood reader and writer
 - [x] CSV geospatial reader and writer (WKT geometry or `lon`/`lat` columns)
-- [x] Planar geometry operations: bounding box, area, length, centroid, Ramer-Douglas-Peucker simplify, structural validity, spatial clip, attribute filter, and CRS reprojection
-- [x] Vector CLI operations: `terrio info`, `terrio convert`, `terrio reproject`, `terrio clip`, `terrio filter`
-- [ ] GeoParquet (`parquet`/`arrow`), GeoPackage (`bsqlite`), FlatGeobuf, and KML/GML (`xml`) drivers
+- [x] GeoParquet v1.1.0 (`.parquet`, `.geoparquet`) pure-Blood reader and writer via `parquet` + `snappy` (zero host imports)
+- [x] FlatGeobuf v3 (`.fgb`) pure-Blood reader and writer (including Hilbert R-tree index skip on read)
+- [x] KML 2.2 (`.kml`) and GML 3.2 (`.gml`) pure-Blood readers and writers via `xml`
+- [x] OGC GeoPackage (`.gpkg`) and MBTiles (`.mbtiles`) pure-Blood SQLite drivers via `bsqlite`
+- [x] Planar geometry operations: bounding box, area, length, centroid, Ramer-Douglas-Peucker simplify, structural validity, true geometric clipping (Liang-Barsky + Sutherland-Hodgman), planar buffer (point, line, positive/negative polygon), attribute filter, and CRS reprojection
+- [x] Vector CLI operations: `terrio info`, `terrio convert`, `terrio reproject`, `terrio clip`, `terrio buffer`, `terrio filter`
 
 ## Phase 4: Point Clouds, Multidimensional & STAC (In Progress)
 

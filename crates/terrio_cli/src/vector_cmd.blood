@@ -57,9 +57,9 @@ pub fn run_reproject_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs
         return 2
     }
     let res = try {
-        let layer = terrio.read_vector_file(args[0])?
+        let layer = read_any_vector_file(args[0])?
         let out_layer = terrio.VectorLayer.reproject(layer, args[3])?
-        terrio.write_vector_file(args[1], out_layer)?
+        write_any_vector_file(args[1], out_layer)?
         "Reprojected ${out_layer.features.len()} features to ${args[1]} (${args[3]})\n"
     } catch {
         e => {
@@ -88,10 +88,61 @@ pub fn run_filter_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } 
     let key = kv.to_owned().trim()
     let val = vv.to_owned().trim()
     let res = try {
-        let layer = terrio.read_vector_file(args[0])?
+        let layer = read_any_vector_file(args[0])?
         let filtered = terrio.VectorLayer.filter_eq(layer, key, val)
-        terrio.write_vector_file(args[1], filtered)?
+        write_any_vector_file(args[1], filtered)?
         "Filtered ${filtered.features.len()} / ${layer.features.len()} features to ${args[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+pub fn run_buffer_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let dist_opt: Option<f64> = .None
+    let segs: u64 = 8
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--distance" || a == "-d") && i + 1 < args.len() {
+            let dv = std.num.parse_f64(args[i + 1]) catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("error: invalid buffer distance `${args[i + 1]}`")
+                    return 2
+                }
+            }
+            dist_opt = .Some(dv)
+            i += 2
+        } else if a == "--segments" && i + 1 < args.len() {
+            segs = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("error: invalid --segments value `${args[i + 1]}`")
+                    return 2
+                }
+            }
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    let .Some(dist) = dist_opt else {
+        std.sys.Stdio.eprintln("error: usage `terrio buffer <SRC> <DST> --distance <D> [--segments N]`")
+        return 2
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("error: `terrio buffer` requires <SRC> and <DST> paths")
+        return 2
+    }
+    let res = try {
+        let layer = read_any_vector_file(pos[0])?
+        let buffered = terrio.VectorLayer.buffer(layer, dist, segs)?
+        write_any_vector_file(pos[1], buffered)?
+        "Buffered ${buffered.features.len()} features (distance=$dist) to ${pos[1]}\n"
     } catch {
         e => {
             std.sys.Stdio.eprintln("error: $e")

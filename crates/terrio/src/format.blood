@@ -66,6 +66,23 @@ pub fn detect_format_bytes(buf: [u8]) -> FormatId {
     if idx < buf.len() && buf[idx] == '{' {
         return .GeoJson
     }
+    // XML-based KML / GML heuristic
+    if idx < buf.len() && buf[idx] == '<' {
+        let head_len = if buf.len() - idx < 512 { buf.len() - idx } else { 512 }
+        let sample_vec: Vec<u8> = Vec.with_capacity(head_len)
+        for j in 0u64..head_len {
+            sample_vec.push(buf[idx + j])
+        }
+        if (try std.text.from_utf8(sample_vec)) is .Ok(head_str) {
+            let lo = std.text.ascii_lower_str(head_str)
+            if lo.contains("<kml") || lo.contains("opengis.net/kml") {
+                return .Kml
+            }
+            if lo.contains("opengis.net/gml") || lo.contains("<gml:") || lo.contains("<wfs:featurecollection") {
+                return .Gml
+            }
+        }
+    }
     .Unknown
 }
 
@@ -78,12 +95,18 @@ pub fn detect_format_path(path: str) -> FormatId {
         .GeoJson
     } else if lower.ends_with(".gpkg") {
         .GeoPackage
+    } else if lower.ends_with(".mbtiles") {
+        .MbTiles
     } else if lower.ends_with(".parquet") || lower.ends_with(".geoparquet") {
         .GeoParquet
     } else if lower.ends_with(".shp") {
         .Shapefile
     } else if lower.ends_with(".fgb") {
         .FlatGeobuf
+    } else if lower.ends_with(".kml") {
+        .Kml
+    } else if lower.ends_with(".gml") {
+        .Gml
     } else if lower.ends_with(".laz") || lower.ends_with(".copc.laz") {
         .Laz
     } else if lower.ends_with(".las") {
@@ -99,12 +122,15 @@ pub fn detect_format_path(path: str) -> FormatId {
     }
 }
 
-/// Detect format combining leading bytes (preferred) and path extension (fallback, plus LAZ disambiguation).
+/// Detect format combining leading bytes (preferred) and path extension (fallback, plus LAZ/MBTiles disambiguation).
 pub fn detect_format(path: str, head: [u8]) -> FormatId {
     let by_magic = detect_format_bytes(head)
     let by_ext = detect_format_path(path)
     if by_magic is .Las && by_ext is .Laz {
         return .Laz
+    }
+    if by_magic is .GeoPackage && by_ext is .MbTiles {
+        return .MbTiles
     }
     if !(by_magic is .Unknown) {
         return by_magic
@@ -136,6 +162,9 @@ pub fn known_formats() -> Vec<FormatId> {
         .GeoParquet,
         .Shapefile,
         .FlatGeobuf,
+        .Kml,
+        .Gml,
+        .MbTiles,
         .Las,
         .Laz,
         .Zarr,

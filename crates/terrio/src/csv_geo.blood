@@ -185,7 +185,7 @@ pub fn to_csv_layer(layer: VectorLayer) -> str {
     out
 }
 
-/// Read a vector dataset (`GeoJSON`, `GeoJSONSeq`, `Shapefile`, or `CSV`) via `std.sys.Fs`.
+/// Read a pure-Blood vector dataset (`GeoJSON`, `GeoJSONSeq`, `Shapefile`, `CSV`, `GeoParquet`, `FlatGeobuf`, `KML`, or `GML`) via `std.sys.Fs`.
 pub fn read_vector_file(path: str) -> VectorLayer needs { std.sys.Fs } fails { TerrioError } {
     let raw = std.sys.Fs.read(path) catch {
         std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to read vector file: $kind" }
@@ -193,6 +193,8 @@ pub fn read_vector_file(path: str) -> VectorLayer needs { std.sys.Fs } fails { T
     let fmt = detect_format(path, raw.view_of())
     match fmt {
         .Shapefile => read_shapefile(path)?
+        .GeoParquet => parse_geoparquet_bytes(raw.view_of(), path)?
+        .FlatGeobuf => parse_flatgeobuf_bytes(raw.view_of(), path)?
         .GeoJson => {
             let txt = std.text.from_utf8(raw) catch {
                 std.Malformed { .. } => fail TerrioError.Format { message: "GeoJSON file is not valid UTF-8" }
@@ -204,6 +206,18 @@ pub fn read_vector_file(path: str) -> VectorLayer needs { std.sys.Fs } fails { T
                 std.Malformed { .. } => fail TerrioError.Format { message: "CSV file is not valid UTF-8" }
             }
             parse_csv_layer(txt, path)?
+        }
+        .Kml => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "KML file is not valid UTF-8" }
+            }
+            parse_kml_layer(txt, path)?
+        }
+        .Gml => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "GML file is not valid UTF-8" }
+            }
+            parse_gml_layer(txt, path)?
         }
         _ => fail TerrioError.Unsupported { feature: "vector driver for ${FormatId.name(fmt)}" }
     }
@@ -220,18 +234,39 @@ priv fn is_wgs84_crs(spec: str) -> bool {
     false
 }
 
-/// Write a `VectorLayer` based on destination file extension (`.geojson`, `.geojsonl`, `.shp`, `.csv`).
-/// GeoJSON (RFC 7946) and CSV require WGS 84 (`EPSG:4326`); non-WGS84 layers must be reprojected or written to Shapefile.
+/// Write a `VectorLayer` based on destination file extension (`.geojson`, `.geojsonl`, `.shp`, `.csv`, `.parquet`, `.geoparquet`, `.fgb`, `.kml`, `.gml`).
+/// GeoJSON (RFC 7946), CSV, and KML require WGS 84 (`EPSG:4326`); non-WGS84 layers must be reprojected or written to Shapefile, GeoParquet, FlatGeobuf, or GML.
 pub fn write_vector_file(path: str, layer: VectorLayer) needs { std.sys.Fs } fails { TerrioError } {
     let lower = std.text.ascii_lower_str(path)
     if lower.ends_with(".shp") {
         write_shapefile(path, layer)?
         return
     }
+    if lower.ends_with(".parquet") || lower.ends_with(".geoparquet") {
+        let bytes = to_geoparquet_bytes(layer)?
+        std.sys.Fs.write(path, bytes) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write GeoParquet file: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".fgb") {
+        let bytes = to_flatgeobuf_bytes(layer)
+        std.sys.Fs.write(path, bytes) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write FlatGeobuf file: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".gml") {
+        let text = to_gml_layer(layer)
+        std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write GML file: $kind" }
+        }
+        return
+    }
     if layer.crs_spec is .Some(cspec) {
         if !is_wgs84_crs(cspec) {
             fail TerrioError.InvalidArgument {
-                message: "cannot write CRS `$cspec` to `$path`: GeoJSON/CSV require WGS 84 (EPSG:4326); reproject first or write to .shp"
+                message: "cannot write CRS `$cspec` to `$path`: GeoJSON/CSV/KML require WGS 84 (EPSG:4326); reproject first or write to .shp/.parquet/.fgb/.gml"
             }
         }
     }
@@ -239,6 +274,8 @@ pub fn write_vector_file(path: str, layer: VectorLayer) needs { std.sys.Fs } fai
         to_geojsonseq(layer)
     } else if lower.ends_with(".csv") {
         to_csv_layer(layer)
+    } else if lower.ends_with(".kml") {
+        to_kml_layer(layer)
     } else if lower.ends_with(".geojson") || lower.ends_with(".json") {
         to_geojson(layer)
     } else {
