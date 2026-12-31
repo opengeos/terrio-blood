@@ -60,7 +60,11 @@ priv fn t_field(data: [u8], mut c: TCur, mut last_id: i16) -> (i16, u8) fails { 
     let delta = ((b >> 4) & 0x0F).to_i16()
     let wt = b & 0x0F
     let fid = if delta != 0 {
-        last_id + delta
+        let nid = last_id.to_i64() + delta.to_i64()
+        if nid > 32767 {
+            fail TerrioError.Format { message: "GeoParquet Thrift field id overflow" }
+        }
+        nid.to_i16()
     } else {
         let v = t_zigzag_i64(t_varint(data, mut c)?)
         if v < -32768 || v > 32767 {
@@ -711,18 +715,27 @@ pub fn parse_geoparquet_bytes(raw: [u8], layer_name: str) -> VectorLayer fails {
 
     let features: Vec<Feature> = []
     let next_fid: i64 = 1
+    let total_rows: u64 = 0
+    let total_cells: u64 = 0
+    let max_cells: u64 = 64_000_000
     for rg in meta.row_groups {
         if rg.num_rows < 0 {
             fail TerrioError.Format { message: "GeoParquet negative row group count" }
         }
         let nrows = rg.num_rows.to_u64()
-        if nrows > GPQ_MAX_VALUES {
-            fail TerrioError.Format { message: "GeoParquet row group row count $nrows exceeds limit" }
+        if nrows > GPQ_MAX_VALUES || nrows > GPQ_MAX_VALUES - total_rows {
+            fail TerrioError.Format { message: "GeoParquet cumulative row count exceeds limit" }
         }
         if nrows == 0 { continue }
         if rg.columns.len() != meta.leaves.len() {
             fail TerrioError.Format { message: "GeoParquet column count mismatch in row group" }
         }
+        let ncols = meta.leaves.len()
+        if ncols > 0 && nrows > (max_cells - total_cells) / ncols {
+            fail TerrioError.Format { message: "GeoParquet cumulative decoded cell budget exceeded" }
+        }
+        total_rows += nrows
+        total_cells += nrows * ncols
         let cols_data: Vec<Vec<PqCell>> = Vec.with_capacity(meta.leaves.len())
         for ci in 0u64..meta.leaves.len() {
             let .Some(cm) = rg.columns[ci].meta_data else {
@@ -748,10 +761,7 @@ pub fn parse_geoparquet_bytes(raw: [u8], layer_name: str) -> VectorLayer fails {
                     .Int(n) => .Int(n)
                     .Float(f) => .Float(f)
                     .Bytes(bs) => {
-                        let s = std.text.from_utf8(bs) catch {
-                            std.Malformed { .. } => fail TerrioError.Format { message: "GeoParquet string column is not valid UTF-8" }
-                        }
-                        .Text(s)
+                        if (try std.text.from_utf8(bs)) is .Ok(s) { .Text(s) } else { .Null }
                     }
                 }
                 props.insert(meta.leaves[ci].name.clone(), move fv)

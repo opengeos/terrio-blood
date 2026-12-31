@@ -681,7 +681,8 @@ pub fn Geometry.clip_bounds(g: Geometry, b: Bounds2) -> Option<Geometry> {
     }
 }
 
-/// Geometrically clip every feature in `layer` against `b`, dropping features outside `b`.
+/// Geometrically clip every feature in `layer` against `b`, dropping features outside `b`
+/// (and features without geometry).
 pub fn VectorLayer.clip_geometry_bounds(layer: VectorLayer, b: Bounds2) -> VectorLayer {
     let out: Vec<Feature> = []
     for feat in layer.features {

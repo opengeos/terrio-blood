@@ -288,9 +288,15 @@ priv fn fgb_parse_properties(buf: [u8], field_pos: u64, cols: Vec<FgbCol>) -> Ma
             }
             8 => { // ULong
                 if pos + 8 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated u64 property" } }
-                let v = std.bytes.load_u64_le(pb, pos).to_i64()
+                let u = std.bytes.load_u64_le(pb, pos)
                 pos += 8
-                .Int(v)
+                if u <= 9223372036854775807u64 {
+                    .Int(u.to_i64())
+                } else {
+                    let s = ""
+                    std.text.push_u64(mut s, u)
+                    .Text(s)
+                }
             }
             9 => { // Float
                 if pos + 4 > pb.len() { fail TerrioError.Format { message: "FlatGeobuf truncated f32 property" } }

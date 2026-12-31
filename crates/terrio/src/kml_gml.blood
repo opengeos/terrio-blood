@@ -359,7 +359,21 @@ pub fn to_kml_layer(layer: VectorLayer) -> str {
 // GML 2 / 3.2 reader and writer
 // -----------------------------------------------------------------------------
 
-priv fn parse_gml_pos_list(raw: str) -> Vec<Point2> fails { TerrioError } {
+priv fn gml_srs_is_lat_lon(srs: Option<str>) -> bool {
+    let .Some(raw) = srs else { return false }
+    let up = std.text.ascii_upper_str(raw.trim())
+    if up.contains("CRS84") || up.contains("CRS:84") {
+        return false
+    }
+    up == "URN:OGC:DEF:CRS:EPSG::4326"
+        || up == "HTTP://WWW.OPENGIS.NET/DEF/CRS/EPSG/0/4326"
+        || up == "EPSG:4326"
+}
+
+priv fn parse_gml_pos_list(raw: str, dim: u64, swap_xy: bool) -> Vec<Point2> fails { TerrioError } {
+    if dim < 2 || dim > 4 {
+        fail TerrioError.Unsupported { feature: "GML srsDimension=$dim" }
+    }
     let nums: Vec<f64> = []
     let n = raw.len()
     let i: u64 = 0
@@ -384,9 +398,11 @@ priv fn parse_gml_pos_list(raw: str) -> Vec<Point2> fails { TerrioError } {
     }
     let pts: Vec<Point2> = []
     let k: u64 = 0
-    while k + 1 < nums.len() {
-        pts.push(Point2 { x: nums[k], y: nums[k + 1] })
-        k += 2
+    while k + dim <= nums.len() {
+        let x = if swap_xy { nums[k + 1] } else { nums[k] }
+        let y = if swap_xy { nums[k] } else { nums[k + 1] }
+        pts.push(Point2 { x, y })
+        k += dim
     }
     pts
 }
@@ -415,6 +431,9 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
     let props: Map<str, FieldValue> = Map.new()
     let feat_geoms: Vec<Geometry> = []
     let cur_geom_kind = ""
+    let cur_geom_dim: u64 = 2
+    let cur_coord_dim: u64 = 2
+    let cur_geom_srs: Option<str> = .None
     let poly_rings: Vec<Vec<Point2>> = []
     let capture_coord = false
     let capture_prop = ""
@@ -452,11 +471,28 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             member_depth += 1
                             if tag == "Point" || tag == "LineString" {
                                 cur_geom_kind = tag
+                                cur_geom_dim = 2
+                                cur_geom_srs = if token.attr(buf, "srsName") is .Some(sa) { .Some(sa.value(buf).trim()) } else { crs_spec.clone() }
+                                if token.attr(buf, "srsDimension") is .Some(da) {
+                                    let dv: Option<u64> = try std.num.parse_u64(da.value(buf).trim())
+                                    if dv is .Some(d) { cur_geom_dim = d }
+                                }
                             } else if tag == "Polygon" {
                                 cur_geom_kind = "Polygon"
+                                cur_geom_dim = 2
+                                cur_geom_srs = if token.attr(buf, "srsName") is .Some(sa) { .Some(sa.value(buf).trim()) } else { crs_spec.clone() }
+                                if token.attr(buf, "srsDimension") is .Some(da) {
+                                    let dv: Option<u64> = try std.num.parse_u64(da.value(buf).trim())
+                                    if dv is .Some(d) { cur_geom_dim = d }
+                                }
                                 poly_rings = []
                             } else if !cur_geom_kind.is_empty() && (tag == "pos" || tag == "posList" || tag == "coordinates") {
                                 capture_coord = true
+                                cur_coord_dim = cur_geom_dim
+                                if token.attr(buf, "srsDimension") is .Some(da) {
+                                    let dv: Option<u64> = try std.num.parse_u64(da.value(buf).trim())
+                                    if dv is .Some(d) { cur_coord_dim = d }
+                                }
                                 cur_text = ""
                             } else if member_depth == 3 && !is_gml_geom_tag(tag) {
                                 capture_prop = tag
@@ -487,10 +523,11 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                         let tag = xml_local_str(token, buf)?
                         if in_member {
                             if (tag == "pos" || tag == "posList" || tag == "coordinates") && capture_coord {
+                                let swap_xy = gml_srs_is_lat_lon(cur_geom_srs)
                                 let pts = if tag == "coordinates" {
                                     parse_kml_coords(cur_text)?
                                 } else {
-                                    parse_gml_pos_list(cur_text)?
+                                    parse_gml_pos_list(cur_text, cur_coord_dim, swap_xy)?
                                 }
                                 if cur_geom_kind == "Point" && pts.len() >= 1 {
                                     feat_geoms.push(.Point(pts[0]))

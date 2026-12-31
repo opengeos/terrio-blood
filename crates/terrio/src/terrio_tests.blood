@@ -614,4 +614,29 @@ test "GeoParquet, FlatGeobuf, KML, and GML round-trip with attributes and CRS" {
     let gp = parse_gml_layer(gml_prop, "p")?
     assert gp.features.len() == 1
     assert gp.features[0].properties.get_view("coordinates") is .Some(pc) && FieldValue.to_text(pc.to_owned()) == "note_val"
+
+    // 3D GML posList (srsDimension="3") + GML 3.2 lat/lon srsName normalization
+    let gml_3d_latlon = "<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:t=\"http://t\"><gml:featureMember><t:F><t:geometry><gml:LineString srsName=\"urn:ogc:def:crs:EPSG::4326\" srsDimension=\"3\"><gml:posList>37.5 -122.5 100.0 38.0 -122.0 200.0</gml:posList></gml:LineString></t:geometry></t:F></gml:featureMember></gml:FeatureCollection>"
+    let g3 = parse_gml_layer(gml_3d_latlon, "g3")?
+    assert g3.features.len() == 1
+    if g3.features[0].geometry is .Some(.LineString(pts)) {
+        assert pts.len() == 2
+        assert_near(pts[0].x, -122.5, 1e-9)
+        assert_near(pts[0].y, 37.5, 1e-9)
+        assert_near(pts[1].x, -122.0, 1e-9)
+        assert_near(pts[1].y, 38.0, 1e-9)
+    } else {
+        assert false
+    }
+
+    // KML attribute name with `&` round-trips cleanly (xml.Attribute.value decodes entities)
+    let amp_props: Map<str, FieldValue> = Map.new()
+    amp_props.insert("A&B", .Text("v1"))
+    let amp_layer = VectorLayer {
+        name: "amp"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(.Point(Point2 { x: 1.0, y: 2.0 })), properties: amp_props }]
+    }
+    let amp_rt = parse_kml_layer(to_kml_layer(amp_layer), "amp")?
+    assert amp_rt.features[0].properties.get_view("A&B") is .Some(av) && FieldValue.to_text(av.to_owned()) == "v1"
 }
