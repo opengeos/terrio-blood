@@ -115,6 +115,15 @@ priv fn mcp_inspect_path(path: str) -> str needs { std.sys.Fs, http.Client } fai
             (head, tot)
         }
     } else {
+        let st = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: path.clone(), message: "failed to stat $path: $kind" }
+        }
+        if !(st.kind is .File) {
+            fail terrio.TerrioError.InvalidArgument { message: "refusing to read non-regular file `$path`" }
+        }
+        if st.size > 67_108_864 {
+            fail terrio.TerrioError.InvalidArgument { message: "file `$path` (${st.size} bytes) exceeds 64 MiB MCP inspection cap" }
+        }
         let local = std.sys.Fs.read(path) catch {
             std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: path.clone(), message: "failed to read $path: $kind" }
         }
@@ -323,8 +332,10 @@ pub fn handle_mcp_request(line: str) -> Option<str> needs { std.sys.Fs, http.Cli
     }
     let bytes = std.bytes.of_str(trimmed)
     let root = std.json.Cursor.new(bytes.view_of())
-    if !((try root.kind()) is .Ok(.Object)) {
-        return .Some(mcp_err_resp("null", -32700, "Parse error: expected JSON object"))
+    match (try root.kind()) {
+        .Err(_) => return .Some(mcp_err_resp("null", -32700, "Parse error: invalid JSON"))
+        .Ok(.Object) => {}
+        .Ok(_) => return .Some(mcp_err_resp("null", -32600, "Invalid Request: expected JSON object"))
     }
     let has_id = false
     let id_raw = "null"
