@@ -1,0 +1,899 @@
+// Full 2D/3D/M geometry model (PointZ/PointM/PointZM), curved geometries
+// (CircularString, CompoundCurve, CurvePolygon), ISO WKT/WKB 3D/M/curved codecs,
+// and streaming VectorCursor with spatial-index & attribute predicate pushdown.
+
+namespace terrio
+
+/// Coordinate dimension flags matching OGC Simple Features 1.2.1.
+@derive(Copy, Show, Eq)
+pub enum CoordDim {
+    XY
+    XYZ
+    XYM
+    XYZM
+}
+
+/// 2D/3D/M coordinate with optional elevation `z` and linear measure `m`.
+@derive(Copy, Show)
+pub struct Coord4 {
+    pub x: f64
+    pub y: f64
+    pub z: Option<f64> = .None
+    pub m: Option<f64> = .None
+}
+
+pub fn Coord4.xy(x: f64, y: f64) -> Coord4 {
+    Coord4 { x, y, z: .None, m: .None }
+}
+
+pub fn Coord4.xyz(x: f64, y: f64, z: f64) -> Coord4 {
+    Coord4 { x, y, z: .Some(z), m: .None }
+}
+
+pub fn Coord4.xym(x: f64, y: f64, m: f64) -> Coord4 {
+    Coord4 { x, y, z: .None, m: .Some(m) }
+}
+
+pub fn Coord4.xyzm(x: f64, y: f64, z: f64, m: f64) -> Coord4 {
+    Coord4 { x, y, z: .Some(z), m: .Some(m) }
+}
+
+pub fn Coord4.dim(c: Coord4) -> CoordDim {
+    match (c.z.is_some(), c.m.is_some()) {
+        (true, true) => .XYZM
+        (true, false) => .XYZ
+        (false, true) => .XYM
+        (false, false) => .XY
+    }
+}
+
+pub fn Coord4.to_point2(c: Coord4) -> Point2 {
+    Point2 { x: c.x, y: c.y }
+}
+
+/// Extended OGC Simple Features 1.2.1 geometry supporting Z/M dimensions and circular curves.
+pub enum GeomExt {
+    Point(Coord4)
+    LineString(Vec<Coord4>)
+    Polygon(Vec<Vec<Coord4>>)
+    MultiPoint(Vec<Coord4>)
+    MultiLineString(Vec<Vec<Coord4>>)
+    MultiPolygon(Vec<Vec<Vec<Coord4>>>)
+    /// Sequence of 3-point circular arc triplets `(p0, p1, p2), (p2, p3, p4), ...` (odd count >= 3).
+    CircularString(Vec<Coord4>)
+    /// Connected sequence of linear (`is_arc = false`) and circular (`is_arc = true`) curve segments.
+    CompoundCurve(Vec<(bool, Vec<Coord4>)>)
+    /// Curved polygon: outer boundary + interior holes, each a `CompoundCurve` segment list.
+    CurvePolygon(Vec<Vec<(bool, Vec<Coord4>)>>)
+}
+
+/// Stroke a single 3-point circular arc `(p0, p1, p2)` into linear segments (interpolating Z and M).
+pub fn stroke_circular_arc(p0: Coord4, p1: Coord4, p2: Coord4, segs_per_quadrant: u64 = 8) -> Vec<Coord4> {
+    // Check collinearity via determinant
+    let ax = p0.x; let ay = p0.y
+    let bx = p1.x; let by = p1.y
+    let cx = p2.x; let cy = p2.y
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if std.f64.abs(d) < 1e-12 {
+        return [p0, p1, p2]
+    }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    let r = std.f64.hypot(ax - ux, ay - uy)
+
+    let a0 = std.f64.atan2(ay - uy, ax - ux)
+    let a1 = std.f64.atan2(by - uy, bx - ux)
+    let a2_ang = std.f64.atan2(cy - uy, cx - ux)
+
+    // Determine sweep direction (CCW if cross((p1-p0),(p2-p0)) > 0 else CW)
+    let orient = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    let tau = std.f64.TAU
+    let sweep = if orient > 0.0 {
+        // CCW from a0 through a1 to a2_ang
+        let s1 = a1 - a0
+        while s1 < 0.0 { s1 += tau }
+        let s2 = a2_ang - a0
+        while s2 < 0.0 { s2 += tau }
+        if s2 < s1 { s2 += tau }
+        s2
+    } else {
+        // CW from a0 through a1 to a2_ang
+        let s1 = a1 - a0
+        while s1 > 0.0 { s1 -= tau }
+        let s2 = a2_ang - a0
+        while s2 > 0.0 { s2 -= tau }
+        if s2 > s1 { s2 -= tau }
+        s2
+    }
+    let n_segs_f = std.f64.ceil(std.f64.abs(sweep) / (std.f64.HALF_PI) * segs_per_quadrant.to_f64())
+    let n_segs = std.f64.max(2.0, n_segs_f).to_u64()
+    let out: Vec<Coord4> = Vec.with_capacity(n_segs + 1)
+    for i in 0u64..=n_segs {
+        let t = i.to_f64() / n_segs.to_f64()
+        let ang = a0 + sweep * t
+        let x = ux + r * std.f64.cos(ang)
+        let y = uy + r * std.f64.sin(ang)
+        let z: Option<f64> = if p0.z is .Some(z0) && p2.z is .Some(z2) { .Some(z0 + (z2 - z0) * t) } else { .None }
+        let m: Option<f64> = if p0.m is .Some(m0) && p2.m is .Some(m2) { .Some(m0 + (m2 - m0) * t) } else { .None }
+        out.push(Coord4 { x, y, z, m })
+    }
+    out
+}
+
+/// Stroke an entire `CircularString` (odd length >= 3) into a linear sequence of `Coord4`.
+pub fn stroke_circular_string(pts: Vec<Coord4>, segs_per_quadrant: u64 = 8) -> Vec<Coord4> {
+    if pts.len() < 3 {
+        return pts.clone()
+    }
+    let out: Vec<Coord4> = []
+    let i: u64 = 0
+    while i + 2 < pts.len() {
+        let arc = stroke_circular_arc(pts[i], pts[i + 1], pts[i + 2], segs_per_quadrant)
+        let start: u64 = if out.len() > 0 { 1 } else { 0 }
+        for k in start..arc.len() {
+            out.push(arc[k])
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn stroke_compound_coords(parts: Vec<(bool, Vec<Coord4>)>, segs_per_quadrant: u64) -> Vec<Coord4> {
+    let out: Vec<Coord4> = []
+    for (is_arc, seg) in parts {
+        let expanded = if is_arc { stroke_circular_string(seg, segs_per_quadrant) } else { seg.clone() }
+        let start: u64 = if out.len() > 0 && expanded.len() > 0 { 1 } else { 0 }
+        for k in start..expanded.len() {
+            out.push(expanded[k])
+        }
+    }
+    out
+}
+
+/// Linearize any 2D/3D/M or curved `GeomExt` into a standard 2D `Geometry`.
+pub fn GeomExt.linearize_2d(g: GeomExt, segs_per_quadrant: u64 = 8) -> Geometry {
+    match g {
+        .Point(c) => .Point(Coord4.to_point2(c))
+        .LineString(cs) => {
+            let pts: Vec<Point2> = Vec.with_capacity(cs.len())
+            for c in cs { pts.push(Coord4.to_point2(c)) }
+            .LineString(pts)
+        }
+        .Polygon(rings) => {
+            let out: Vec<Vec<Point2>> = Vec.with_capacity(rings.len())
+            for r in rings {
+                let pr: Vec<Point2> = Vec.with_capacity(r.len())
+                for c in r { pr.push(Coord4.to_point2(c)) }
+                out.push(pr)
+            }
+            .Polygon(out)
+        }
+        .MultiPoint(cs) => {
+            let pts: Vec<Point2> = Vec.with_capacity(cs.len())
+            for c in cs { pts.push(Coord4.to_point2(c)) }
+            .MultiPoint(pts)
+        }
+        .MultiLineString(ls) => {
+            let out: Vec<Vec<Point2>> = Vec.with_capacity(ls.len())
+            for l in ls {
+                let pl: Vec<Point2> = Vec.with_capacity(l.len())
+                for c in l { pl.push(Coord4.to_point2(c)) }
+                out.push(pl)
+            }
+            .MultiLineString(out)
+        }
+        .MultiPolygon(ps) => {
+            let out: Vec<Vec<Vec<Point2>>> = Vec.with_capacity(ps.len())
+            for rings in ps {
+                let prings: Vec<Vec<Point2>> = Vec.with_capacity(rings.len())
+                for r in rings {
+                    let pr: Vec<Point2> = Vec.with_capacity(r.len())
+                    for c in r { pr.push(Coord4.to_point2(c)) }
+                    prings.push(pr)
+                }
+                out.push(prings)
+            }
+            .MultiPolygon(out)
+        }
+        .CircularString(cs) => {
+            let lin = stroke_circular_string(cs, segs_per_quadrant)
+            let pts: Vec<Point2> = Vec.with_capacity(lin.len())
+            for c in lin { pts.push(Coord4.to_point2(c)) }
+            .LineString(pts)
+        }
+        .CompoundCurve(parts) => {
+            let lin = stroke_compound_coords(parts, segs_per_quadrant)
+            let pts: Vec<Point2> = Vec.with_capacity(lin.len())
+            for c in lin { pts.push(Coord4.to_point2(c)) }
+            .LineString(pts)
+        }
+        .CurvePolygon(rings) => {
+            let out: Vec<Vec<Point2>> = Vec.with_capacity(rings.len())
+            for ring_parts in rings {
+                let lin = stroke_compound_coords(ring_parts, segs_per_quadrant)
+                let pts: Vec<Point2> = Vec.with_capacity(lin.len() + 1)
+                for c in lin { pts.push(Coord4.to_point2(c)) }
+                if pts.len() >= 3 {
+                    let f = pts[0]
+                    let l = pts[pts.len() - 1]
+                    if std.f64.abs(f.x - l.x) > 1e-12 || std.f64.abs(f.y - l.y) > 1e-12 {
+                        pts.push(f)
+                    }
+                }
+                out.push(pts)
+            }
+            .Polygon(out)
+        }
+    }
+}
+
+// ============================================================================
+// ISO WKT (Z / M / ZM / CircularString / CompoundCurve / CurvePolygon)
+// ============================================================================
+
+priv fn fmt_coord4(mut out: str, c: Coord4, dim: CoordDim) {
+    std.text.push_f64_trimmed(mut out, c.x, 12)
+    out.push(" ")
+    std.text.push_f64_trimmed(mut out, c.y, 12)
+    if dim is .XYZ | .XYZM {
+        out.push(" ")
+        std.text.push_f64_trimmed(mut out, c.z ?? 0.0, 12)
+    }
+    if dim is .XYM | .XYZM {
+        out.push(" ")
+        std.text.push_f64_trimmed(mut out, c.m ?? 0.0, 12)
+    }
+}
+
+priv fn dim_suffix(dim: CoordDim) -> str {
+    match dim {
+        .XY => ""
+        .XYZ => " Z"
+        .XYM => " M"
+        .XYZM => " ZM"
+    }
+}
+
+priv fn fmt_coord_seq(mut out: str, cs: Vec<Coord4>, dim: CoordDim) {
+    out.push("(")
+    for i in 0u64..cs.len() {
+        if i > 0 { out.push(", ") }
+        fmt_coord4(mut out, cs[i], dim)
+    }
+    out.push(")")
+}
+
+priv fn first_coord_dim(g: GeomExt) -> CoordDim {
+    match g {
+        .Point(c) => Coord4.dim(c)
+        .LineString(cs) | .MultiPoint(cs) | .CircularString(cs) => if cs.len() > 0 { Coord4.dim(cs[0]) } else { .XY }
+        .Polygon(rs) | .MultiLineString(rs) => if rs.len() > 0 && rs[0].len() > 0 { Coord4.dim(rs[0][0]) } else { .XY }
+        .MultiPolygon(ps) => if ps.len() > 0 && ps[0].len() > 0 && ps[0][0].len() > 0 { Coord4.dim(ps[0][0][0]) } else { .XY }
+        .CompoundCurve(parts) => if parts.len() > 0 && parts[0].1.len() > 0 { Coord4.dim(parts[0].1[0]) } else { .XY }
+        .CurvePolygon(rs) => if rs.len() > 0 && rs[0].len() > 0 && rs[0][0].1.len() > 0 { Coord4.dim(rs[0][0].1[0]) } else { .XY }
+    }
+}
+
+/// Serialize a `GeomExt` as ISO WKT (`POINT Z (...)`, `POINT ZM (...)`, `CIRCULARSTRING (...)`, etc.).
+pub fn to_wkt_ext(g: GeomExt) -> str {
+    let dim = first_coord_dim(g)
+    let suf = dim_suffix(dim)
+    let out = ""
+    match g {
+        .Point(c) => {
+            out.push("POINT$suf (")
+            fmt_coord4(mut out, c, dim)
+            out.push(")")
+        }
+        .LineString(cs) => {
+            out.push("LINESTRING$suf ")
+            fmt_coord_seq(mut out, cs, dim)
+        }
+        .CircularString(cs) => {
+            out.push("CIRCULARSTRING$suf ")
+            fmt_coord_seq(mut out, cs, dim)
+        }
+        .Polygon(rings) => {
+            out.push("POLYGON$suf (")
+            for i in 0u64..rings.len() {
+                if i > 0 { out.push(", ") }
+                fmt_coord_seq(mut out, rings[i], dim)
+            }
+            out.push(")")
+        }
+        .MultiPoint(cs) => {
+            out.push("MULTIPOINT$suf ")
+            fmt_coord_seq(mut out, cs, dim)
+        }
+        .MultiLineString(ls) => {
+            out.push("MULTILINESTRING$suf (")
+            for i in 0u64..ls.len() {
+                if i > 0 { out.push(", ") }
+                fmt_coord_seq(mut out, ls[i], dim)
+            }
+            out.push(")")
+        }
+        .MultiPolygon(ps) => {
+            out.push("MULTIPOLYGON$suf (")
+            for pi in 0u64..ps.len() {
+                if pi > 0 { out.push(", ") }
+                out.push("(")
+                for ri in 0u64..ps[pi].len() {
+                    if ri > 0 { out.push(", ") }
+                    fmt_coord_seq(mut out, ps[pi][ri], dim)
+                }
+                out.push(")")
+            }
+            out.push(")")
+        }
+        .CompoundCurve(parts) => {
+            out.push("COMPOUNDCURVE$suf (")
+            for i in 0u64..parts.len() {
+                if i > 0 { out.push(", ") }
+                if parts[i].0 { out.push("CIRCULARSTRING ") }
+                fmt_coord_seq(mut out, parts[i].1, dim)
+            }
+            out.push(")")
+        }
+        .CurvePolygon(rings) => {
+            out.push("CURVEPOLYGON$suf (")
+            for r_i in 0u64..rings.len() {
+                if r_i > 0 { out.push(", ") }
+                let parts = rings[r_i]
+                if parts.len() == 1 && !parts[0].0 {
+                    fmt_coord_seq(mut out, parts[0].1, dim)
+                } else if parts.len() == 1 && parts[0].0 {
+                    out.push("CIRCULARSTRING ")
+                    fmt_coord_seq(mut out, parts[0].1, dim)
+                } else {
+                    out.push("COMPOUNDCURVE (")
+                    for p_i in 0u64..parts.len() {
+                        if p_i > 0 { out.push(", ") }
+                        if parts[p_i].0 { out.push("CIRCULARSTRING ") }
+                        fmt_coord_seq(mut out, parts[p_i].1, dim)
+                    }
+                    out.push(")")
+                }
+            }
+            out.push(")")
+        }
+    }
+    out
+}
+
+priv fn parse_coord4_tuple(s: str, dim: CoordDim) -> Coord4 fails { TerrioError } {
+    let toks: Vec<f64> = []
+    for t in s.trim().replace("\t", " ").split(" ") {
+        let tt = t.trim()
+        if tt.is_empty() { continue }
+        let v = std.num.parse_f64(tt) catch { _ => fail TerrioError.Format { message: "invalid WKT coordinate `$tt`" } }
+        toks.push(v)
+    }
+    if toks.len() < 2 {
+        fail TerrioError.Format { message: "WKT coordinate requires at least 2 numbers" }
+    }
+    match dim {
+        .XY => {
+            if toks.len() >= 4 { Coord4.xyzm(toks[0], toks[1], toks[2], toks[3]) }
+            else if toks.len() == 3 { Coord4.xyz(toks[0], toks[1], toks[2]) }
+            else { Coord4.xy(toks[0], toks[1]) }
+        }
+        .XYZ => Coord4.xyz(toks[0], toks[1], if toks.len() >= 3 { toks[2] } else { 0.0 })
+        .XYM => Coord4.xym(toks[0], toks[1], if toks.len() >= 3 { toks[2] } else { 0.0 })
+        .XYZM => Coord4.xyzm(toks[0], toks[1], if toks.len() >= 3 { toks[2] } else { 0.0 }, if toks.len() >= 4 { toks[3] } else { 0.0 })
+    }
+}
+
+priv fn parse_coord4_list(inner: str, dim: CoordDim) -> Vec<Coord4> fails { TerrioError } {
+    let out: Vec<Coord4> = []
+    for part in inner.split(",") {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let cleaned = t.replace("(", "").replace(")", "")
+        out.push(parse_coord4_tuple(cleaned, dim)?)
+    }
+    out
+}
+
+priv fn split_top_level_groups(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == '(' { depth += 1 }
+        else if ch == ')' { depth -= 1 }
+        else if ch == ',' && depth == 0 {
+            let v: view str = s[start..i]
+            out.push(v.to_owned().trim())
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        let v: view str = s[start..s.len()]
+        let tail = v.to_owned().trim()
+        if !tail.is_empty() { out.push(tail) }
+    }
+    out
+}
+
+priv fn g3d_strip_outer_parens(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("(") && t.ends_with(")") && t.len() >= 2 {
+        let v: view str = t[1..(t.len() - 1)]
+        return v.to_owned().trim()
+    }
+    t
+}
+
+/// Parse ISO WKT supporting 2D, Z, M, ZM, CircularString, CompoundCurve, and CurvePolygon.
+pub fn parse_wkt_ext(wkt: str) -> GeomExt fails { TerrioError } {
+    let s = wkt.trim()
+    let lp = s.find("(") catch { NotFound => fail TerrioError.Format { message: "WKT missing `(`" } }
+    let head_v: view str = s[0..lp]
+    let body_v: view str = s[lp..s.len()]
+    let head = std.text.ascii_upper_str(head_v.to_owned().trim())
+    let body = g3d_strip_outer_parens(body_v.to_owned())
+
+    // Extract dimension modifier (ZM, Z, M)
+    let dim: CoordDim = if head.ends_with(" ZM") || head.ends_with("ZM") {
+        .XYZM
+    } else if head.ends_with(" Z") || head.ends_with("Z") {
+        .XYZ
+    } else if head.ends_with(" M") || head.ends_with("M") {
+        .XYM
+    } else {
+        .XY
+    }
+    let kind = head.replace(" ZM", "").replace(" Z", "").replace(" M", "").trim()
+    if kind.ends_with("ZM") {
+        let kv: view str = kind[0..(kind.len() - 2)]
+        kind = kv.to_owned()
+    } else if (kind.ends_with("Z") || kind.ends_with("M")) && kind != "MULTIPOLYGON" && kind != "MULTIPOINT" && kind != "MULTILINESTRING" {
+        let kv: view str = kind[0..(kind.len() - 1)]
+        kind = kv.to_owned()
+    }
+
+    match kind {
+        "POINT" => .Point(parse_coord4_tuple(body, dim)?)
+        "LINESTRING" => .LineString(parse_coord4_list(body, dim)?)
+        "CIRCULARSTRING" => .CircularString(parse_coord4_list(body, dim)?)
+        "MULTIPOINT" => .MultiPoint(parse_coord4_list(body, dim)?)
+        "POLYGON" => {
+            let rings: Vec<Vec<Coord4>> = []
+            for grp in split_top_level_groups(body) {
+                rings.push(parse_coord4_list(g3d_strip_outer_parens(grp), dim)?)
+            }
+            .Polygon(rings)
+        }
+        "MULTILINESTRING" => {
+            let ls: Vec<Vec<Coord4>> = []
+            for grp in split_top_level_groups(body) {
+                ls.push(parse_coord4_list(g3d_strip_outer_parens(grp), dim)?)
+            }
+            .MultiLineString(ls)
+        }
+        "MULTIPOLYGON" => {
+            let ps: Vec<Vec<Vec<Coord4>>> = []
+            for pgrp in split_top_level_groups(body) {
+                let p_inner = g3d_strip_outer_parens(pgrp)
+                let rings: Vec<Vec<Coord4>> = []
+                for rgrp in split_top_level_groups(p_inner) {
+                    rings.push(parse_coord4_list(g3d_strip_outer_parens(rgrp), dim)?)
+                }
+                ps.push(rings)
+            }
+            .MultiPolygon(ps)
+        }
+        "COMPOUNDCURVE" => {
+            let parts: Vec<(bool, Vec<Coord4>)> = []
+            for grp in split_top_level_groups(body) {
+                let ug = std.text.ascii_upper_str(grp)
+                if ug.starts_with("CIRCULARSTRING") {
+                    let p0 = grp.find("(") catch { NotFound => 0 }
+                    let sub_v: view str = grp[p0..grp.len()]
+                    parts.push((true, parse_coord4_list(g3d_strip_outer_parens(sub_v.to_owned()), dim)?))
+                } else {
+                    let p0 = grp.find("(") catch { NotFound => 0 }
+                    let sub_v: view str = grp[p0..grp.len()]
+                    parts.push((false, parse_coord4_list(g3d_strip_outer_parens(sub_v.to_owned()), dim)?))
+                }
+            }
+            .CompoundCurve(parts)
+        }
+        "CURVEPOLYGON" => {
+            let rings: Vec<Vec<(bool, Vec<Coord4>)>> = []
+            for grp in split_top_level_groups(body) {
+                let ug = std.text.ascii_upper_str(grp)
+                if ug.starts_with("COMPOUNDCURVE") {
+                    let sub = parse_wkt_ext(grp)?
+                    if sub is .CompoundCurve(parts) { rings.push(parts) }
+                } else if ug.starts_with("CIRCULARSTRING") {
+                    let sub = parse_wkt_ext(grp)?
+                    if sub is .CircularString(cs) { rings.push([(true, cs)]) }
+                } else {
+                    let p0 = grp.find("(") catch { NotFound => 0 }
+                    let sub_v: view str = grp[p0..grp.len()]
+                    rings.push([(false, parse_coord4_list(g3d_strip_outer_parens(sub_v.to_owned()), dim)?)])
+                }
+            }
+            .CurvePolygon(rings)
+        }
+        _ => fail TerrioError.Unsupported { feature: "WKT geometry type `$kind`" }
+    }
+}
+
+// ============================================================================
+// ISO WKB (Z=+1000, M=+2000, ZM=+3000, CircularString=8, CompoundCurve=9, CurvePolygon=10)
+// ============================================================================
+
+priv fn dim_wkb_offset(dim: CoordDim) -> u32 {
+    match dim {
+        .XY => 0
+        .XYZ => 1000
+        .XYM => 2000
+        .XYZM => 3000
+    }
+}
+
+priv fn push_wkb_coord4(mut b: std.bytes.Bytes, c: Coord4, dim: CoordDim) {
+    b.push_u64_le(std.f64.to_bits(c.x))
+    b.push_u64_le(std.f64.to_bits(c.y))
+    if dim is .XYZ | .XYZM { b.push_u64_le(std.f64.to_bits(c.z ?? 0.0)) }
+    if dim is .XYM | .XYZM { b.push_u64_le(std.f64.to_bits(c.m ?? 0.0)) }
+}
+
+/// Encode a `GeomExt` as ISO WKB (little-endian) preserving Z, M, ZM, and curved types.
+pub fn to_wkb_ext(g: GeomExt) -> Vec<u8> {
+    let dim = first_coord_dim(g)
+    let doff = dim_wkb_offset(dim)
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1) // NDR little-endian
+    match g {
+        .Point(c) => {
+            b.push_u32_le(1 + doff)
+            push_wkb_coord4(mut b, c, dim)
+        }
+        .LineString(cs) => {
+            b.push_u32_le(2 + doff)
+            b.push_u32_le(cs.len().to_u32())
+            for c in cs { push_wkb_coord4(mut b, c, dim) }
+        }
+        .Polygon(rings) => {
+            b.push_u32_le(3 + doff)
+            b.push_u32_le(rings.len().to_u32())
+            for r in rings {
+                b.push_u32_le(r.len().to_u32())
+                for c in r { push_wkb_coord4(mut b, c, dim) }
+            }
+        }
+        .MultiPoint(cs) => {
+            b.push_u32_le(4 + doff)
+            b.push_u32_le(cs.len().to_u32())
+            for c in cs {
+                let sub = to_wkb_ext(.Point(c))
+                b.push_bytes(sub.view_of())
+            }
+        }
+        .MultiLineString(ls) => {
+            b.push_u32_le(5 + doff)
+            b.push_u32_le(ls.len().to_u32())
+            for l in ls {
+                let sub = to_wkb_ext(.LineString(l.clone()))
+                b.push_bytes(sub.view_of())
+            }
+        }
+        .MultiPolygon(ps) => {
+            b.push_u32_le(6 + doff)
+            b.push_u32_le(ps.len().to_u32())
+            for p in ps {
+                let sub = to_wkb_ext(.Polygon(p.clone()))
+                b.push_bytes(sub.view_of())
+            }
+        }
+        .CircularString(cs) => {
+            b.push_u32_le(8 + doff)
+            b.push_u32_le(cs.len().to_u32())
+            for c in cs { push_wkb_coord4(mut b, c, dim) }
+        }
+        .CompoundCurve(parts) => {
+            b.push_u32_le(9 + doff)
+            b.push_u32_le(parts.len().to_u32())
+            for (is_arc, seg) in parts {
+                let sub = if is_arc { to_wkb_ext(.CircularString(seg.clone())) } else { to_wkb_ext(.LineString(seg.clone())) }
+                b.push_bytes(sub.view_of())
+            }
+        }
+        .CurvePolygon(rings) => {
+            b.push_u32_le(10 + doff)
+            b.push_u32_le(rings.len().to_u32())
+            for parts in rings {
+                let sub = to_wkb_ext(.CompoundCurve(parts.clone()))
+                b.push_bytes(sub.view_of())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wkb_rd_u32(b: [u8], pos: u64, le: bool) -> u32 {
+    if le {
+        b[pos].to_u32() | (b[pos + 1].to_u32() << 8) | (b[pos + 2].to_u32() << 16) | (b[pos + 3].to_u32() << 24)
+    } else {
+        (b[pos].to_u32() << 24) | (b[pos + 1].to_u32() << 16) | (b[pos + 2].to_u32() << 8) | b[pos + 3].to_u32()
+    }
+}
+
+priv fn wkb_rd_f64(b: [u8], pos: u64, le: bool) -> f64 {
+    let a = wkb_rd_u32(b, pos, le).to_u64()
+    let c = wkb_rd_u32(b, pos + 4, le).to_u64()
+    let bits = if le { a | (c << 32) } else { (a << 32) | c }
+    std.f64.from_bits(bits)
+}
+
+priv fn parse_wkb_coord4(b: [u8], mut pos: u64, le: bool, dim: CoordDim) -> Coord4 fails { TerrioError } {
+    let need: u64 = match dim { .XY => 16, .XYZ | .XYM => 24, .XYZM => 32 }
+    if pos + need > b.len() {
+        fail TerrioError.Format { message: "ISO WKB truncated while reading coordinate" }
+    }
+    let x = wkb_rd_f64(b, pos, le); pos += 8
+    let y = wkb_rd_f64(b, pos, le); pos += 8
+    let z: Option<f64> = if dim is .XYZ | .XYZM { let v = wkb_rd_f64(b, pos, le); pos += 8; .Some(v) } else { .None }
+    let m: Option<f64> = if dim is .XYM | .XYZM { let v = wkb_rd_f64(b, pos, le); pos += 8; .Some(v) } else { .None }
+    Coord4 { x, y, z, m }
+}
+
+priv fn parse_wkb_ext_at(b: [u8], mut pos: u64) -> GeomExt fails { TerrioError } {
+    if pos + 5 > b.len() {
+        fail TerrioError.Format { message: "ISO WKB header truncated" }
+    }
+    let le = b[pos] == 1
+    pos += 1
+    let raw_type = wkb_rd_u32(b, pos, le)
+    pos += 4
+    // Handle EWKB flags (0x80000000 Z, 0x40000000 M, 0x20000000 SRID) as well as ISO +1000/+2000/+3000
+    let has_srid = (raw_type & 0x2000_0000) != 0
+    if has_srid {
+        if pos + 4 > b.len() { fail TerrioError.Format { message: "EWKB SRID truncated" } }
+        pos += 4
+    }
+    let has_ewkb_z = (raw_type & 0x8000_0000) != 0
+    let has_ewkb_m = (raw_type & 0x4000_0000) != 0
+    let clean = raw_type & 0x0FFF_FFFF
+    let iso_band = clean / 1000
+    let base_type = clean % 1000
+    let has_z = has_ewkb_z || iso_band == 1 || iso_band == 3
+    let has_m = has_ewkb_m || iso_band == 2 || iso_band == 3
+    let dim: CoordDim = match (has_z, has_m) {
+        (true, true) => .XYZM
+        (true, false) => .XYZ
+        (false, true) => .XYM
+        (false, false) => .XY
+    }
+
+    match base_type {
+        1 => .Point(parse_wkb_coord4(b, mut pos, le, dim)?)
+        2 | 8 => {
+            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB linestring count truncated" } }
+            let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            let cs: Vec<Coord4> = Vec.with_capacity(n)
+            for _ in 0u64..n { cs.push(parse_wkb_coord4(b, mut pos, le, dim)?) }
+            if base_type == 8 { .CircularString(cs) } else { .LineString(cs) }
+        }
+        3 => {
+            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB polygon ring count truncated" } }
+            let nr = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            let rings: Vec<Vec<Coord4>> = Vec.with_capacity(nr)
+            for _ in 0u64..nr {
+                if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB ring count truncated" } }
+                let np = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+                let ring: Vec<Coord4> = Vec.with_capacity(np)
+                for _k in 0u64..np { ring.push(parse_wkb_coord4(b, mut pos, le, dim)?) }
+                rings.push(ring)
+            }
+            .Polygon(rings)
+        }
+        4 => {
+            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB multipoint count truncated" } }
+            let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            let pts: Vec<Coord4> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let sub = parse_wkb_ext_at(b, mut pos)?
+                if sub is .Point(c) { pts.push(c) }
+            }
+            .MultiPoint(pts)
+        }
+        5 => {
+            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB multilinestring count truncated" } }
+            let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            let ls: Vec<Vec<Coord4>> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let sub = parse_wkb_ext_at(b, mut pos)?
+                if sub is .LineString(cs) { ls.push(cs) }
+            }
+            .MultiLineString(ls)
+        }
+        6 => {
+            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB multipolygon count truncated" } }
+            let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            let ps: Vec<Vec<Vec<Coord4>>> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let sub = parse_wkb_ext_at(b, mut pos)?
+                if sub is .Polygon(rs) { ps.push(rs) }
+            }
+            .MultiPolygon(ps)
+        }
+        9 => {
+            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB compoundcurve count truncated" } }
+            let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            let parts: Vec<(bool, Vec<Coord4>)> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let sub = parse_wkb_ext_at(b, mut pos)?
+                match sub {
+                    .CircularString(cs) => parts.push((true, cs))
+                    .LineString(cs) => parts.push((false, cs))
+                    _ => {}
+                }
+            }
+            .CompoundCurve(parts)
+        }
+        10 => {
+            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB curvepolygon count truncated" } }
+            let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            let rings: Vec<Vec<(bool, Vec<Coord4>)>> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let sub = parse_wkb_ext_at(b, mut pos)?
+                match sub {
+                    .CompoundCurve(parts) => rings.push(parts)
+                    .CircularString(cs) => rings.push([(true, cs)])
+                    .LineString(cs) => rings.push([(false, cs)])
+                    _ => {}
+                }
+            }
+            .CurvePolygon(rings)
+        }
+        _ => fail TerrioError.Unsupported { feature: "ISO WKB geometry type $base_type" }
+    }
+}
+
+/// Decode ISO/EWKB bytes into a full 2D/3D/M/curved `GeomExt`.
+pub fn parse_wkb_ext(b: [u8]) -> GeomExt fails { TerrioError } {
+    let pos: u64 = 0
+    parse_wkb_ext_at(b, mut pos)?
+}
+
+// ============================================================================
+// Streaming Vector Cursor with Spatial-Index & Attribute Predicate Pushdown
+// ============================================================================
+
+/// Pushdown filter descriptor for `VectorCursor`.
+pub struct CursorFilter {
+    /// Optional spatial bounding box pushdown (uses FlatGeobuf R-tree index directly on `.fgb`).
+    pub bbox: Option<Bounds2> = .None
+    /// Optional attribute equality predicate (`field == value`).
+    pub where_field: Option<str> = .None
+    pub where_value: Option<str> = .None
+    /// Optional maximum number of features yielded.
+    pub limit: Option<u64> = .None
+    /// Optional leading feature offset to skip.
+    pub offset: u64 = 0
+}
+
+pub fn CursorFilter.none() -> CursorFilter {
+    CursorFilter {}
+}
+
+/// Pull-based streaming cursor yielding filtered `Feature` batches with pushdown metadata.
+pub struct VectorCursor {
+    pub layer_name: str
+    pub crs_spec: Option<str>
+    /// True when the underlying format's spatial index (e.g. FlatGeobuf Hilbert R-tree) was used.
+    pub used_spatial_index: bool
+    priv items: Vec<Feature>
+    priv pos: u64
+}
+
+priv fn feature_matches_filter(feat: Feature, f: CursorFilter) -> bool {
+    if f.bbox is .Some(bb) {
+        let ok = if feat.geometry is .Some(g) {
+            if Geometry.bounds(g) is .Some(gb) { Bounds2.intersects(gb, bb) } else { false }
+        } else {
+            false
+        }
+        if !ok { return false }
+    }
+    if f.where_field is .Some(key) && f.where_value is .Some(want) {
+        let got = match feat.properties.lookup(key) {
+            .Some(v) => FieldValue.to_text(v)
+            .None => return false
+        }
+        if got != want { return false }
+    }
+    true
+}
+
+/// Open a `VectorCursor` over raw bytes with spatial-index pushdown (FlatGeobuf R-tree) and attribute pushdown.
+pub fn VectorCursor.open_bytes(
+    raw: [u8],
+    path_hint: str,
+    filter: CursorFilter = CursorFilter.none(),
+) -> VectorCursor fails { TerrioError } {
+    let fmt = detect_format(path_hint, raw)
+    let used_idx = false
+    let layer = if fmt is .FlatGeobuf {
+        if filter.bbox is .Some(bb) {
+            used_idx = true
+            parse_flatgeobuf_bbox_bytes(raw, path_hint, bb)?
+        } else {
+            parse_flatgeobuf_bytes(raw, path_hint)?
+        }
+    } else if fmt is .GeoParquet {
+        parse_geoparquet_bytes(raw, path_hint)?
+    } else if fmt is .GeoJson {
+        let txt = std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => fail TerrioError.Format { message: "GeoJSON is not valid UTF-8" }
+        }
+        parse_geojson(txt, path_hint)?
+    } else if fmt is .Csv {
+        let txt = std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => fail TerrioError.Format { message: "CSV is not valid UTF-8" }
+        }
+        parse_csv_layer(txt, path_hint)?
+    } else {
+        fail TerrioError.Unsupported { feature: "streaming cursor for ${FormatId.name(fmt)}" }
+    }
+
+    let kept: Vec<Feature> = []
+    let skipped: u64 = 0
+    for feat in layer.features {
+        if !feature_matches_filter(feat, filter) { continue }
+        if skipped < filter.offset {
+            skipped += 1
+            continue
+        }
+        if filter.limit is .Some(lim) && kept.len() >= lim {
+            break
+        }
+        kept.push(feat.clone())
+    }
+    VectorCursor {
+        layer_name: layer.name
+        crs_spec: layer.crs_spec
+        used_spatial_index: used_idx
+        items: kept
+        pos: 0
+    }
+}
+
+/// Pull the next feature from the cursor, or `.None` at end-of-stream.
+pub fn VectorCursor.next(mut c: VectorCursor) -> Option<Feature> {
+    if c.pos >= c.items.len() {
+        return .None
+    }
+    let f = c.items[c.pos].clone()
+    c.pos += 1
+    .Some(f)
+}
+
+/// Pull up to `batch_size` features from the cursor.
+pub fn VectorCursor.next_batch(mut c: VectorCursor, batch_size: u64) -> Vec<Feature> {
+    let out: Vec<Feature> = []
+    while out.len() < batch_size && c.pos < c.items.len() {
+        out.push(c.items[c.pos].clone())
+        c.pos += 1
+    }
+    out
+}
+
+/// Drain all remaining cursor features into a `VectorLayer`.
+pub fn VectorCursor.collect(mut c: VectorCursor) -> VectorLayer {
+    let out: Vec<Feature> = []
+    while c.pos < c.items.len() {
+        out.push(c.items[c.pos].clone())
+        c.pos += 1
+    }
+    VectorLayer { name: c.layer_name.clone(), crs_spec: c.crs_spec.clone(), features: out }
+}

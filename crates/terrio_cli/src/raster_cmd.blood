@@ -156,7 +156,7 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Cli
         }
         return write_out(out)
     }
-    if fmt is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .GeoPackage {
+    if fmt is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .Gpx | .TopoJson | .EsriJson | .EsriPbf | .Osm | .OsmPbf | .MapInfo | .CityJson | .CityGml | .Dxf | .Xlsx | .GeoPackage {
         let out = try {
             let layer = if is_remote_uri(path) {
                 match fmt {
@@ -348,7 +348,7 @@ pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs }
     }
     let res = try {
         let src_info = terrio.probe_dataset(pos[0])?
-        if src_info.format is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .GeoPackage {
+        if src_info.format is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .Gpx | .TopoJson | .EsriJson | .EsriPbf | .Osm | .OsmPbf | .MapInfo | .CityJson | .CityGml | .Dxf | .Xlsx | .GeoPackage {
             let layer = read_any_vector_file(pos[0])?
             write_any_vector_file(pos[1], layer)?
             "Wrote ${pos[1]} (${layer.features.len()} features)\n"
@@ -387,7 +387,7 @@ pub fn run_clip_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         let max_y = std.num.parse_f64(args[6]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid max_y" } }
         let b = terrio.Bounds2.new(min_x, min_y, max_x, max_y)?
         let src_info = terrio.probe_dataset(args[0])?
-        if src_info.format is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .GeoPackage {
+        if src_info.format is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .Gpx | .TopoJson | .EsriJson | .EsriPbf | .Osm | .OsmPbf | .MapInfo | .CityJson | .CityGml | .Dxf | .Xlsx | .GeoPackage {
             let layer = read_any_vector_file(args[0])?
             let clipped = terrio.VectorLayer.clip_geometry_bounds(layer, b)
             write_any_vector_file(args[1], clipped)?

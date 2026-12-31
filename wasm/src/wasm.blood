@@ -34,6 +34,17 @@ pub fn format_code(fmt: terrio.FormatId) -> i32 {
         .PcRaster => 27
         .Xyz => 28
         .Vrt => 29
+        .Gpx => 30
+        .TopoJson => 31
+        .EsriJson => 32
+        .EsriPbf => 33
+        .Osm => 34
+        .OsmPbf => 35
+        .MapInfo => 36
+        .CityJson => 37
+        .CityGml => 38
+        .Dxf => 39
+        .Xlsx => 40
         .Unknown => 0
     }
 }

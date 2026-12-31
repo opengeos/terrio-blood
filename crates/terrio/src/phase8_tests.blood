@@ -1,0 +1,230 @@
+// Phase 8 tests: 11 new vector drivers (GPX, TopoJSON, EsriJSON, EsriPBF, OSM XML,
+// OSM PBF, MapInfo MIF/MID, CityJSON, CityGML, DXF, XLSX), 3D/M/curved geometries +
+// ISO WKT/WKB, streaming VectorCursor with R-tree & attribute pushdown, and planar
+// polygon overlay (clip, intersection, union, difference, dissolve, clean buffer,
+// spatial-join, singlepart, vertices, lineref).
+
+namespace terrio
+
+priv fn make_p8_square(x0: f64, y0: f64, x1: f64, y1: f64) -> Geometry {
+    .Polygon([[
+        Point2 { x: x0, y: y0 },
+        Point2 { x: x1, y: y0 },
+        Point2 { x: x1, y: y1 },
+        Point2 { x: x0, y: y1 },
+        Point2 { x: x0, y: y0 },
+    ]])
+}
+
+test "Phase 8: all 11 additional vector drivers round-trip cleanly" {
+    let props1: Map<str, FieldValue> = Map.new()
+    props1.insert("name", .Text("Knoxville"))
+    props1.insert("layer", .Text("cities"))
+    let props2: Map<str, FieldValue> = Map.new()
+    props2.insert("name", .Text("ParcelA"))
+    props2.insert("layer", .Text("parcels"))
+    let pt_layer = VectorLayer {
+        name: "points"
+        crs_spec: .Some("EPSG:4326")
+        features: [
+            Feature { id: .Some(1), geometry: .Some(.Point(Point2 { x: -83.92, y: 35.96 })), properties: props1.clone() },
+            Feature { id: .Some(2), geometry: .Some(.LineString([Point2 { x: -84.0, y: 35.9 }, Point2 { x: -83.9, y: 36.0 }])), properties: props1.clone() },
+        ]
+    }
+    let poly_layer = VectorLayer {
+        name: "polys"
+        crs_spec: .Some("EPSG:4326")
+        features: [
+            Feature { id: .Some(1), geometry: .Some(make_p8_square(0.0, 0.0, 10.0, 10.0)), properties: props2.clone() },
+        ]
+    }
+
+    // 1. GPX
+    let gpx = to_gpx_layer(pt_layer)
+    assert detect_format_bytes(std.bytes.of_str(gpx).view_of()) == .Gpx
+    let gpx_back = parse_gpx_layer(gpx)
+    assert gpx_back.features.len() == 2
+
+    // 2. TopoJSON
+    let topo = to_topojson_layer(poly_layer)
+    let topo_back = parse_topojson_layer(topo)?
+    assert topo_back.features.len() == 1
+    assert std.f64.abs(Geometry.area(topo_back.features[0].geometry ?? .Point(Point2 { x: 0.0, y: 0.0 })) - 100.0) < 1e-6
+
+    // 3. EsriJSON
+    let ej = to_esrijson_layer(poly_layer)
+    let ej_back = parse_esrijson_layer(ej)?
+    assert ej_back.features.len() == 1 && ej_back.crs_spec == .Some("EPSG:4326")
+
+    // 4. EsriPBF
+    let epbf = to_esripbf_bytes(pt_layer)
+    let epbf_back = parse_esripbf_bytes(epbf.view_of())?
+    assert epbf_back.features.len() == 2
+
+    // 5. OSM XML
+    let osm = to_osm_xml_layer(pt_layer)
+    assert detect_format_bytes(std.bytes.of_str(osm).view_of()) == .Osm
+    let osm_back = parse_osm_xml_layer(osm)
+    assert osm_back.features.len() == 2
+
+    // 6. OSM PBF
+    let opbf = to_osm_pbf_bytes(pt_layer)
+    let opbf_back = parse_osm_pbf_bytes(opbf.view_of())?
+    assert opbf_back.features.len() == 2
+
+    // 7. MapInfo MIF/MID
+    let (mif, mid) = to_mapinfo_mif_mid(pt_layer)
+    let mi_back = parse_mapinfo_mif_mid(mif, mid)
+    assert mi_back.features.len() == 2
+
+    // 8. CityJSON & 9. CityGML
+    let cj = to_cityjson_layer(poly_layer)
+    let cj_back = parse_cityjson_layer(cj)?
+    assert cj_back.features.len() == 1
+    let cg = to_citygml_layer(poly_layer)
+    assert detect_format_bytes(std.bytes.of_str(cg).view_of()) == .CityGml
+    let cg_back = parse_citygml_layer(cg)
+    assert cg_back.features.len() == 1
+
+    // 10. DXF
+    let dxf = to_dxf_layer(poly_layer)
+    let dxf_back = parse_dxf_layer(dxf)
+    assert dxf_back.features.len() == 1
+
+    // 11. XLSX (OOXML ZIP)
+    let xlsx = to_xlsx_bytes(pt_layer)?
+    assert detect_format_bytes(xlsx.view_of()) == .Xlsx
+    let xlsx_back = parse_xlsx_bytes(xlsx.view_of())?
+    assert xlsx_back.features.len() == 2
+}
+
+test "Phase 8: 3D/M geometries, CircularString/CurvePolygon stroking, ISO WKT/WKB, and VectorCursor pushdown" {
+    // PointZM ISO WKT + ISO WKB round-trip
+    let pzm = parse_wkt_ext("POINT ZM (10.5 20.25 300.5 42.0)")?
+    let wkt_out = to_wkt_ext(pzm)
+    assert wkt_out.contains("POINT ZM")
+    let wkb = to_wkb_ext(pzm)
+    let pzm2 = parse_wkb_ext(wkb.view_of())?
+    if pzm2 is .Point(c) {
+        assert std.f64.abs(c.x - 10.5) < 1e-9
+        assert c.z is .Some(z) && std.f64.abs(z - 300.5) < 1e-9
+        assert c.m is .Some(m) && std.f64.abs(m - 42.0) < 1e-9
+    } else {
+        assert false
+    }
+
+    // Semicircle CircularString: (0,0) -> (1,1) -> (2,0) has radius 1, arc length = pi
+    let cs = parse_wkt_ext("CIRCULARSTRING (0 0, 1 1, 2 0)")?
+    let cs_wkb = to_wkb_ext(cs)
+    let cs2 = parse_wkb_ext(cs_wkb.view_of())?
+    let lin = GeomExt.linearize_2d(cs2, 16)
+    let arc_len = Geometry.length(lin)
+    assert std.f64.abs(arc_len - std.f64.PI) < 0.02
+
+    // CurvePolygon WKT + linearize
+    let cp = parse_wkt_ext("CURVEPOLYGON (CIRCULARSTRING (0 0, 1 1, 2 0, 1 -1, 0 0))")?
+    let cp_2d = GeomExt.linearize_2d(cp, 16)
+    assert std.f64.abs(Geometry.area(cp_2d) - std.f64.PI) < 0.05
+
+    // Streaming VectorCursor with FlatGeobuf R-tree spatial-index pushdown + attribute pushdown
+    let feats: Vec<Feature> = []
+    for k in 0i64..10 {
+        let p: Map<str, FieldValue> = Map.new()
+        p.insert("group", .Text(if k % 2 == 0 { "even" } else { "odd" }))
+        feats.push(Feature {
+            id: .Some(k + 1)
+            geometry: .Some(.Point(Point2 { x: k.to_f64() * 10.0, y: 0.0 }))
+            properties: p
+        })
+    }
+    let layer = VectorLayer { name: "pts", crs_spec: .Some("EPSG:4326"), features: feats }
+    let fgb_bytes = to_flatgeobuf_indexed_bytes(layer, 4)
+    let flt = CursorFilter {
+        bbox: .Some(Bounds2.new(15.0, -5.0, 65.0, 5.0)?)
+        where_field: .Some("group")
+        where_value: .Some("even")
+        limit: .None
+        offset: 0
+    }
+    let cur = VectorCursor.open_bytes(fgb_bytes.view_of(), "pts.fgb", flt)?
+    assert cur.used_spatial_index
+    let batch = VectorCursor.next_batch(mut cur, 10)
+    // Points in [15..65] are x=20,30,40,50,60; even ones are x=20,40,60 => 3 features
+    assert batch.len() == 3
+}
+
+test "Phase 8: true polygon overlay (intersection, union, difference, dissolve, clean buffer, spatial-join, singlepart, vertices, lineref)" {
+    // Two overlapping 10x10 squares: [0,10]x[0,10] and [5,15]x[0,10]
+    // Intersection = [5,10]x[0,10] (area 50), Union = [0,15]x[0,10] (area 150), Diff A\B = [0,5]x[0,10] (area 50)
+    let sq_a = make_p8_square(0.0, 0.0, 10.0, 10.0)
+    let sq_b = make_p8_square(5.0, 0.0, 15.0, 10.0)
+
+    let inter = geometry_intersection(sq_a, sq_b)
+    assert inter is .Some(ig) && std.f64.abs(Geometry.area(ig) - 50.0) < 1e-4
+
+    let uni = geometry_union(sq_a, sq_b)
+    assert uni is .Some(ug) && std.f64.abs(Geometry.area(ug) - 150.0) < 1e-4
+
+    let diff = geometry_difference(sq_a, sq_b)
+    assert diff is .Some(dg) && std.f64.abs(Geometry.area(dg) - 50.0) < 1e-4
+
+    // Self-intersection-resolving clean buffer on square
+    let buf_g = geometry_buffer_clean(sq_a, 1.0, 8)
+    assert buf_g is .Some(bg) && Geometry.area(bg) > 130.0
+
+    // Layer dissolve merges both squares with same attribute into 1 feature of area 150
+    let p_grp: Map<str, FieldValue> = Map.new()
+    p_grp.insert("zone", .Text("A"))
+    let two = VectorLayer {
+        name: "zones"
+        crs_spec: .Some("EPSG:3857")
+        features: [
+            Feature { id: .Some(1), geometry: .Some(sq_a.clone()), properties: p_grp.clone() },
+            Feature { id: .Some(2), geometry: .Some(sq_b.clone()), properties: p_grp.clone() },
+        ]
+    }
+    let diss = layer_dissolve(two, .Some("zone"))
+    assert diss.features.len() == 1
+    assert diss.features[0].geometry is .Some(dg2) && std.f64.abs(Geometry.area(dg2) - 150.0) < 1e-4
+
+    // Spatial join (point inside sq_a)
+    let pts_layer = VectorLayer {
+        name: "probes"
+        crs_spec: .Some("EPSG:3857")
+        features: [Feature { id: .Some(1), geometry: .Some(.Point(Point2 { x: 2.0, y: 2.0 })), properties: Map.new() }]
+    }
+    let joined = layer_spatial_join(pts_layer, two, .Intersects, false)
+    assert joined.features.len() == 1
+    assert joined.features[0].properties.lookup("zone") is .Some(.Text(z)) && z == "A"
+
+    // Singlepart explodes MultiPoint(3) into 3 features
+    let mp = VectorLayer {
+        name: "mp"
+        crs_spec: .None
+        features: [Feature {
+            id: .Some(1)
+            geometry: .Some(.MultiPoint([Point2 { x: 0.0, y: 0.0 }, Point2 { x: 1.0, y: 0.0 }, Point2 { x: 2.0, y: 0.0 }]))
+            properties: Map.new()
+        }]
+    }
+    assert layer_singlepart(mp).features.len() == 3
+
+    // Vertices extracts 5 vertices of closed square ring
+    let verts = layer_vertices(VectorLayer {
+        name: "sq"
+        crs_spec: .None
+        features: [Feature { id: .Some(1), geometry: .Some(sq_a), properties: Map.new() }]
+    })
+    assert verts.features.len() == 5
+
+    // Linear referencing
+    let line: Vec<Point2> = [Point2 { x: 0.0, y: 0.0 }, Point2 { x: 10.0, y: 0.0 }, Point2 { x: 10.0, y: 10.0 }]
+    let loc = lineref_locate(line, Point2 { x: 5.0, y: 2.0 })?
+    assert std.f64.abs(loc.measure - 5.0) < 1e-9
+    assert std.f64.abs(loc.fraction - 0.25) < 1e-9
+    assert std.f64.abs(loc.offset - 2.0) < 1e-9
+    let interp = lineref_interpolate(line, 15.0)?
+    assert std.f64.abs(interp.x - 10.0) < 1e-9 && std.f64.abs(interp.y - 5.0) < 1e-9
+    let sub = lineref_substring(line, 5.0, 15.0)?
+    assert sub.len() == 3 && std.f64.abs(Geometry.length(.LineString(sub)) - 10.0) < 1e-9
+}

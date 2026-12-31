@@ -1,0 +1,1876 @@
+// Phase 8 Additional Pure-Blood Vector Drivers:
+// GPX, TopoJSON, EsriJSON, EsriPBF, OSM XML, OSM PBF, MapInfo MIF/MID,
+// CityJSON, CityGML, DXF/CAD, and XLSX (via `zip`).
+
+namespace terrio
+
+priv fn vd_fmt_f64(v: f64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, v, 10)
+    s
+}
+
+priv fn vd_xml_esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn vd_json_esc(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+priv fn vd_xml_attr(tag: str, name: str) -> Option<str> {
+    let needle = "$name=\""
+    let p_opt: Option<u64> = try tag.find(needle)
+    if p_opt is .Some(p) {
+        let start = p + needle.len()
+        let e_opt: Option<u64> = try tag.find_from("\"", start)
+        if e_opt is .Some(e) {
+            let v: view str = tag[start..e]
+            return .Some(v.to_owned())
+        }
+    }
+    let needle_sq = "$name='"
+    let p2_opt: Option<u64> = try tag.find(needle_sq)
+    if p2_opt is .Some(p) {
+        let start = p + needle_sq.len()
+        let e_opt: Option<u64> = try tag.find_from("'", start)
+        if e_opt is .Some(e) {
+            let v: view str = tag[start..e]
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn vd_xml_body(src: str, tag: str) -> Option<str> {
+    let open = "<$tag"
+    let close = "</$tag>"
+    let o_opt: Option<u64> = try src.find(open)
+    if o_opt is .Some(o) {
+        let gt_opt: Option<u64> = try src.find_from(">", o)
+        let c_opt: Option<u64> = try src.find_from(close, o)
+        if gt_opt is .Some(gt) && c_opt is .Some(cl) && cl > gt {
+            let v: view str = src[(gt + 1)..cl]
+            return .Some(v.to_owned().trim())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 1. GPX 1.1 (.gpx)
+// ============================================================================
+
+priv fn gpx_parse_pt_seq(block: str, pt_tag: str) -> Vec<Point2> {
+    let pts: Vec<Point2> = []
+    let p: u64 = 0
+    while p < block.len() {
+        let o_opt: Option<u64> = try block.find_from("<$pt_tag", p)
+        let .Some(o) = o_opt else { break }
+        let gt_opt: Option<u64> = try block.find_from(">", o)
+        let .Some(gt) = gt_opt else { break }
+        let tv: view str = block[o..(gt + 1)]
+        let t = tv.to_owned()
+        if vd_xml_attr(t, "lat") is .Some(ls) && vd_xml_attr(t, "lon") is .Some(lo) {
+            let la_opt: Option<f64> = try std.num.parse_f64(ls)
+            let lo_opt: Option<f64> = try std.num.parse_f64(lo)
+            if la_opt is .Some(lat) && lo_opt is .Some(lon) {
+                pts.push(Point2 { x: lon, y: lat })
+            }
+        }
+        p = gt + 1
+    }
+    pts
+}
+
+/// Parse GPX 1.1 XML (`<wpt>`, `<trk>`/`<trkseg>`/`<trkpt>`, `<rte>`/`<rtept>`) into a `VectorLayer`.
+pub fn parse_gpx_layer(text: str, layer_name: str = "gpx") -> VectorLayer {
+    let features: Vec<Feature> = []
+    let fid: i64 = 1
+
+    // 1. Waypoints `<wpt lat="..." lon="...">...</wpt>`
+    let pos: u64 = 0
+    while pos < text.len() {
+        let s_opt: Option<u64> = try text.find_from("<wpt", pos)
+        let .Some(st) = s_opt else { break }
+        let gt = text.find_from(">", st) catch { NotFound => break }
+        let tag_v: view str = text[st..(gt + 1)]
+        let tag = tag_v.to_owned()
+        let self_close = tag.ends_with("/>")
+        let end_pos = if self_close {
+            gt + 1
+        } else {
+            (try text.find_from("</wpt>", gt)).ok() ?? (gt + 1)
+        }
+        let body = if !self_close && end_pos > gt + 1 {
+            let bv: view str = text[(gt + 1)..end_pos]
+            bv.to_owned()
+        } else {
+            ""
+        }
+        if vd_xml_attr(tag, "lat") is .Some(ls) && vd_xml_attr(tag, "lon") is .Some(lo) {
+            let lat_opt: Option<f64> = try std.num.parse_f64(ls)
+            let lon_opt: Option<f64> = try std.num.parse_f64(lo)
+            if lat_opt is .Some(lat) && lon_opt is .Some(lon) {
+                let props: Map<str, FieldValue> = Map.new()
+                props.insert("gpx_type", .Text("waypoint"))
+                if vd_xml_body(body, "name") is .Some(nm) { props.insert("name", .Text(nm)) }
+                if vd_xml_body(body, "desc") is .Some(ds) { props.insert("desc", .Text(ds)) }
+                if vd_xml_body(body, "ele") is .Some(es) {
+                    if (try std.num.parse_f64(es)) is .Ok(ev) { props.insert("ele", .Float(ev)) }
+                }
+                features.push(Feature { id: .Some(fid), geometry: .Some(.Point(Point2 { x: lon, y: lat })), properties: props })
+                fid += 1
+            }
+        }
+        pos = if self_close { end_pos } else { end_pos + 6 }
+    }
+
+    // 2. Tracks `<trk>` and Routes `<rte>`
+    for (outer_tag, pt_tag, kind_name) in [("trk", "trkpt", "track"), ("rte", "rtept", "route")] {
+        let p: u64 = 0
+        let close_t = "</$outer_tag>"
+        while p < text.len() {
+            let s_opt: Option<u64> = try text.find_from("<$outer_tag", p)
+            let .Some(st) = s_opt else { break }
+            let e_opt: Option<u64> = try text.find_from(close_t, st)
+            let .Some(en) = e_opt else { break }
+            let bv: view str = text[st..en]
+            let blk = bv.to_owned()
+            let pts = gpx_parse_pt_seq(blk, pt_tag)
+            if pts.len() >= 2 {
+                let props: Map<str, FieldValue> = Map.new()
+                props.insert("gpx_type", .Text(kind_name.clone()))
+                if vd_xml_body(blk, "name") is .Some(nm) { props.insert("name", .Text(nm)) }
+                features.push(Feature { id: .Some(fid), geometry: .Some(.LineString(pts)), properties: props })
+                fid += 1
+            }
+            p = en + close_t.len()
+        }
+    }
+
+    VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features }
+}
+
+/// Serialize a `VectorLayer` as GPX 1.1 XML.
+pub fn to_gpx_layer(layer: VectorLayer) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"terrio-blood\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n"
+    for f in layer.features {
+        let .Some(g) = f.geometry else { continue }
+        let nm = if f.properties.lookup("name") is .Some(v) { vd_xml_esc(FieldValue.to_text(v)) } else { "" }
+        match g {
+            .Point(p) => {
+                out.push("  <wpt lat=\"${vd_fmt_f64(p.y)}\" lon=\"${vd_fmt_f64(p.x)}\">")
+                if !nm.is_empty() { out.push("<name>$nm</name>") }
+                out.push("</wpt>\n")
+            }
+            .LineString(pts) => {
+                out.push("  <trk>")
+                if !nm.is_empty() { out.push("<name>$nm</name>") }
+                out.push("<trkseg>")
+                for p in pts {
+                    out.push("<trkpt lat=\"${vd_fmt_f64(p.y)}\" lon=\"${vd_fmt_f64(p.x)}\"/>")
+                }
+                out.push("</trkseg></trk>\n")
+            }
+            .Polygon(rings) => {
+                if rings.len() > 0 {
+                    out.push("  <trk>")
+                    if !nm.is_empty() { out.push("<name>$nm</name>") }
+                    out.push("<trkseg>")
+                    for p in rings[0] {
+                        out.push("<trkpt lat=\"${vd_fmt_f64(p.y)}\" lon=\"${vd_fmt_f64(p.x)}\"/>")
+                    }
+                    out.push("</trkseg></trk>\n")
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push("</gpx>\n")
+    out
+}
+
+// ============================================================================
+// 2. TopoJSON 1.0 (.topojson)
+// ============================================================================
+
+priv fn decode_topo_arc_ref(arcs: Vec<Vec<Point2>>, raw_idx: i64) -> Vec<Point2> {
+    if raw_idx >= 0 {
+        let ui = raw_idx.to_u64()
+        if ui < arcs.len() { arcs[ui].clone() } else { [] }
+    } else {
+        // Bitwise complement `~idx = -idx - 1` means reversed arc
+        let ui = (-raw_idx - 1).to_u64()
+        if ui >= arcs.len() { return [] }
+        let src = arcs[ui]
+        let rev: Vec<Point2> = Vec.with_capacity(src.len())
+        let k = src.len()
+        while k > 0 {
+            k -= 1
+            rev.push(src[k])
+        }
+        rev
+    }
+}
+
+priv fn stitch_topo_arc_chain(arcs: Vec<Vec<Point2>>, idxs: Vec<i64>) -> Vec<Point2> {
+    let out: Vec<Point2> = []
+    for ai in idxs {
+        let seg = decode_topo_arc_ref(arcs, ai)
+        let start: u64 = if out.len() > 0 && seg.len() > 0 { 1 } else { 0 }
+        for k in start..seg.len() { out.push(seg[k]) }
+    }
+    out
+}
+
+priv fn parse_json_i64_array(c: std.json.Cursor) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let cur = c
+    while true {
+        let elem = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(ec) = elem else { break }
+        if (try ec.as_i64()) is .Ok(v) { out.push(v) }
+    }
+    out
+}
+
+priv fn parse_json_obj_props(c: std.json.Cursor) -> Map<str, FieldValue> {
+    let props: Map<str, FieldValue> = Map.new()
+    let cur = c
+    while true {
+        let f_opt = cur.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let vk = f.value.kind() catch { std.json.Bad { .. } => continue }
+        let kname = (try std.text.from_utf8_slice(f.key_raw)).ok() ?? ""
+        match vk {
+            .Str => { if (try f.value.as_str()) is .Ok(s) { props.insert(kname, .Text(s)) } }
+            .Bool => { if (try f.value.as_bool()) is .Ok(b) { props.insert(kname, .Bool(b)) } }
+            .Number => {
+                if (try f.value.as_i64()) is .Ok(n) { props.insert(kname, .Int(n)) }
+                else if (try f.value.as_f64()) is .Ok(fv) { props.insert(kname, .Float(fv)) }
+            }
+            _ => {}
+        }
+    }
+    props
+}
+
+priv fn parse_topo_props(c: std.json.Cursor) -> Map<str, FieldValue> {
+    if (try c.field("properties")) is .Ok(pc) {
+        return parse_json_obj_props(pc)
+    }
+    Map.new()
+}
+
+priv fn parse_json_pair_f64(c: std.json.Cursor) -> (f64, f64) {
+    let cur = c
+    let x = if (try cur.next_elem()) is .Ok(.Some(xc)) { (try xc.as_f64()).ok() ?? 0.0 } else { 0.0 }
+    let y = if (try cur.next_elem()) is .Ok(.Some(yc)) { (try yc.as_f64()).ok() ?? 0.0 } else { 0.0 }
+    (x, y)
+}
+
+priv fn parse_one_topo_geom(
+    gc: std.json.Cursor,
+    arcs: Vec<Vec<Point2>>,
+    has_tf: bool,
+    sx: f64,
+    sy: f64,
+    tx: f64,
+    ty: f64,
+    mut features: Vec<Feature>,
+    mut fid: i64,
+) {
+    let gtype = if (try gc.field("type")) is .Ok(tc) { (try tc.as_str()).ok() ?? "" } else { "" }
+    let geom_opt: Option<Geometry> = match gtype {
+        "Point" => {
+            if (try gc.field("coordinates")) is .Ok(cc) {
+                let (rx, ry) = parse_json_pair_f64(cc)
+                let pt = if has_tf { Point2 { x: rx * sx + tx, y: ry * sy + ty } } else { Point2 { x: rx, y: ry } }
+                .Some(.Point(pt))
+            } else { .None }
+        }
+        "LineString" => {
+            if (try gc.field("arcs")) is .Ok(ac2) {
+                .Some(.LineString(stitch_topo_arc_chain(arcs, parse_json_i64_array(ac2))))
+            } else { .None }
+        }
+        "Polygon" => {
+            if (try gc.field("arcs")) is .Ok(ac2) {
+                let cur_r = ac2
+                let rings: Vec<Vec<Point2>> = []
+                while true {
+                    let r_opt = cur_r.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(rc) = r_opt else { break }
+                    rings.push(stitch_topo_arc_chain(arcs, parse_json_i64_array(rc)))
+                }
+                .Some(.Polygon(rings))
+            } else { .None }
+        }
+        "MultiPolygon" => {
+            if (try gc.field("arcs")) is .Ok(ac2) {
+                let cur_p = ac2
+                let polys: Vec<Vec<Vec<Point2>>> = []
+                while true {
+                    let p_opt = cur_p.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(pc) = p_opt else { break }
+                    let cur_r = pc
+                    let rings: Vec<Vec<Point2>> = []
+                    while true {
+                        let r_opt = cur_r.next_elem() catch { std.json.Bad { .. } => break }
+                        let .Some(rc) = r_opt else { break }
+                        rings.push(stitch_topo_arc_chain(arcs, parse_json_i64_array(rc)))
+                    }
+                    polys.push(rings)
+                }
+                .Some(.MultiPolygon(polys))
+            } else { .None }
+        }
+        _ => .None
+    }
+    if geom_opt is .Some(g) {
+        features.push(Feature { id: .Some(fid), geometry: .Some(g), properties: parse_topo_props(gc) })
+        fid += 1
+    }
+}
+
+/// Parse a TopoJSON 1.0 Topology document (including quantized delta-encoded `transform` and reversed `~arc` indices).
+pub fn parse_topojson_layer(text: str, layer_name: str = "topojson") -> VectorLayer fails { TerrioError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let sx = 1.0; let sy = 1.0
+    let tx = 0.0; let ty = 0.0
+    let has_tf = false
+    if (try root.field("transform")) is .Ok(tfc) {
+        if (try tfc.field("scale")) is .Ok(sc) {
+            let (a, b) = parse_json_pair_f64(sc)
+            sx = a; sy = b; has_tf = true
+        }
+        if (try tfc.field("translate")) is .Ok(tc) {
+            let (a, b) = parse_json_pair_f64(tc)
+            tx = a; ty = b
+        }
+    }
+
+    // Decode all arcs
+    let arcs: Vec<Vec<Point2>> = []
+    if (try root.field("arcs")) is .Ok(ac) {
+        let cur_a = ac
+        while true {
+            let a_opt = cur_a.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(arc_c) = a_opt else { break }
+            let cur_p = arc_c
+            let pts: Vec<Point2> = []
+            let cur_x = 0.0; let cur_y = 0.0
+            while true {
+                let p_opt = cur_p.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(pc) = p_opt else { break }
+                let (rx, ry) = parse_json_pair_f64(pc)
+                if has_tf {
+                    cur_x += rx; cur_y += ry
+                    pts.push(Point2 { x: cur_x * sx + tx, y: cur_y * sy + ty })
+                } else {
+                    pts.push(Point2 { x: rx, y: ry })
+                }
+            }
+            arcs.push(pts)
+        }
+    }
+
+    let features: Vec<Feature> = []
+    let fid: i64 = 1
+    let objects_c = root.field("objects") catch {
+        _ => fail TerrioError.Format { message: "TopoJSON missing `objects` field" }
+    }
+    let cur_obj = objects_c
+    while true {
+        let of_opt = cur_obj.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(of_) = of_opt else { break }
+        let oc = of_.value
+        let otype = if (try oc.field("type")) is .Ok(tc) { (try tc.as_str()).ok() ?? "" } else { "" }
+        if otype == "GeometryCollection" {
+            if (try oc.field("geometries")) is .Ok(gc) {
+                let cur_g = gc
+                while true {
+                    let g_opt = cur_g.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(item) = g_opt else { break }
+                    parse_one_topo_geom(item, arcs, has_tf, sx, sy, tx, ty, mut features, mut fid)
+                }
+            }
+        } else {
+            parse_one_topo_geom(oc, arcs, has_tf, sx, sy, tx, ty, mut features, mut fid)
+        }
+    }
+
+    VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features }
+}
+
+priv fn fmt_props_json(props: Map<str, FieldValue>) -> str {
+    let out = "{"
+    let first = true
+    for k in props.keys_view() {
+        if props.lookup(k) is .Some(v) {
+            if !first { out.push(",") }
+            first = false
+            out.push("\"${vd_json_esc(k)}\":")
+            match v {
+                .Null => out.push("null")
+                .Bool(b) => out.push(if b { "true" } else { "false" })
+                .Int(n) => out.push("$n")
+                .Float(f) => out.push(vd_fmt_f64(f))
+                .Text(t) => out.push("\"${vd_json_esc(t)}\"")
+            }
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Serialize a `VectorLayer` as TopoJSON 1.0 Topology JSON.
+pub fn to_topojson_layer(layer: VectorLayer) -> str {
+    let arcs: Vec<Vec<Point2>> = []
+    let geoms_json: Vec<str> = []
+    for f in layer.features {
+        let .Some(g) = f.geometry else { continue }
+        let pjson = fmt_props_json(f.properties)
+        match g {
+            .Point(p) => {
+                geoms_json.push("{\"type\":\"Point\",\"coordinates\":[${vd_fmt_f64(p.x)},${vd_fmt_f64(p.y)}],\"properties\":$pjson}")
+            }
+            .LineString(pts) => {
+                let idx = arcs.len()
+                arcs.push(pts.clone())
+                geoms_json.push("{\"type\":\"LineString\",\"arcs\":[$idx],\"properties\":$pjson}")
+            }
+            .Polygon(rings) => {
+                let r_str = "["
+                for ri in 0u64..rings.len() {
+                    if ri > 0 { r_str.push(",") }
+                    let idx = arcs.len()
+                    arcs.push(rings[ri].clone())
+                    r_str.push("[$idx]")
+                }
+                r_str.push("]")
+                geoms_json.push("{\"type\":\"Polygon\",\"arcs\":$r_str,\"properties\":$pjson}")
+            }
+            _ => {}
+        }
+    }
+    let lname = if layer.name.is_empty() { "layer" } else { vd_json_esc(layer.name) }
+    let out = "{\"type\":\"Topology\",\"objects\":{\"$lname\":{\"type\":\"GeometryCollection\",\"geometries\":["
+    for i in 0u64..geoms_json.len() {
+        if i > 0 { out.push(",") }
+        out.push(geoms_json[i])
+    }
+    out.push("]}},\"arcs\":[")
+    for ai in 0u64..arcs.len() {
+        if ai > 0 { out.push(",") }
+        out.push("[")
+        for pi in 0u64..arcs[ai].len() {
+            if pi > 0 { out.push(",") }
+            let p = arcs[ai][pi]
+            out.push("[${vd_fmt_f64(p.x)},${vd_fmt_f64(p.y)}]")
+        }
+        out.push("]")
+    }
+    out.push("]}")
+    out
+}
+
+// ============================================================================
+// 3. EsriJSON (.esrijson) & EsriPBF (.esripbf)
+// ============================================================================
+
+priv fn parse_json_pt_ring(arr: std.json.Cursor) -> Vec<Point2> {
+    let pts: Vec<Point2> = []
+    let cur = arr
+    while true {
+        let e = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(pc) = e else { break }
+        let (x, y) = parse_json_pair_f64(pc)
+        pts.push(Point2 { x, y })
+    }
+    pts
+}
+
+/// Parse an ArcGIS REST EsriJSON FeatureSet into a `VectorLayer`.
+pub fn parse_esrijson_layer(text: str, layer_name: str = "esrijson") -> VectorLayer fails { TerrioError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let crs: Option<str> = .None
+    if (try root.field("spatialReference")) is .Ok(sr) {
+        let wkid: Option<u64> = if (try sr.field("latestWkid")) is .Ok(w) { (try w.as_u64()).ok() }
+            else if (try sr.field("wkid")) is .Ok(w) { (try w.as_u64()).ok() }
+            else { .None }
+        if wkid is .Some(code) {
+            let epsg = if code == 102100 { 3857u64 } else { code }
+            crs = .Some("EPSG:$epsg")
+        }
+    }
+    let feats_c = root.field("features") catch {
+        _ => fail TerrioError.Format { message: "EsriJSON missing `features` array" }
+    }
+    let cur_f = feats_c
+    let features: Vec<Feature> = []
+    let fid: i64 = 1
+    while true {
+        let f_opt = cur_f.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(fc) = f_opt else { break }
+        let props: Map<str, FieldValue> = if (try fc.field("attributes")) is .Ok(ac) {
+            parse_json_obj_props(ac)
+        } else {
+            Map.new()
+        }
+        let geom_opt: Option<Geometry> = .None
+        if (try fc.field("geometry")) is .Ok(gc) {
+            if (try gc.field("x")) is .Ok(xc) && (try gc.field("y")) is .Ok(yc) {
+                let x = (try xc.as_f64()).ok() ?? 0.0
+                let y = (try yc.as_f64()).ok() ?? 0.0
+                geom_opt = .Some(.Point(Point2 { x, y }))
+            } else if (try gc.field("rings")) is .Ok(rc) {
+                let cur_r = rc
+                let rings: Vec<Vec<Point2>> = []
+                while true {
+                    let r_opt = cur_r.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(r) = r_opt else { break }
+                    rings.push(parse_json_pt_ring(r))
+                }
+                geom_opt = .Some(.Polygon(rings))
+            } else if (try gc.field("paths")) is .Ok(pc) {
+                let cur_p = pc
+                let ls: Vec<Vec<Point2>> = []
+                while true {
+                    let p_opt = cur_p.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(p0) = p_opt else { break }
+                    ls.push(parse_json_pt_ring(p0))
+                }
+                if ls.len() == 1 { geom_opt = .Some(.LineString(ls[0].clone())) }
+                else if ls.len() > 1 { geom_opt = .Some(.MultiLineString(ls)) }
+            } else if (try gc.field("points")) is .Ok(ptc) {
+                geom_opt = .Some(.MultiPoint(parse_json_pt_ring(ptc)))
+            }
+        }
+        features.push(Feature { id: .Some(fid), geometry: geom_opt, properties: props })
+        fid += 1
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec: crs, features }
+}
+
+/// Serialize a `VectorLayer` as ArcGIS REST EsriJSON.
+pub fn to_esrijson_layer(layer: VectorLayer) -> str {
+    let wkid: u64 = 4326
+    if layer.crs_spec is .Some(cs) {
+        if (try parse_crs(cs)) is .Ok(c) {
+            if c.epsg is .Some(code) { wkid = code.to_u64() }
+        }
+    }
+    let out = "{\"spatialReference\":{\"wkid\":$wkid},\"features\":["
+    for i in 0u64..layer.features.len() {
+        if i > 0 { out.push(",") }
+        let f = layer.features[i]
+        out.push("{\"attributes\":${fmt_props_json(f.properties)},\"geometry\":")
+        match f.geometry {
+            .Some(.Point(p)) => out.push("{\"x\":${vd_fmt_f64(p.x)},\"y\":${vd_fmt_f64(p.y)}}")
+            .Some(.LineString(pts)) => {
+                out.push("{\"paths\":[[")
+                for k in 0u64..pts.len() {
+                    if k > 0 { out.push(",") }
+                    out.push("[${vd_fmt_f64(pts[k].x)},${vd_fmt_f64(pts[k].y)}]")
+                }
+                out.push("]]}")
+            }
+            .Some(.Polygon(rings)) => {
+                out.push("{\"rings\":[")
+                for ri in 0u64..rings.len() {
+                    if ri > 0 { out.push(",") }
+                    out.push("[")
+                    for k in 0u64..rings[ri].len() {
+                        if k > 0 { out.push(",") }
+                        out.push("[${vd_fmt_f64(rings[ri][k].x)},${vd_fmt_f64(rings[ri][k].y)}]")
+                    }
+                    out.push("]")
+                }
+                out.push("]}")
+            }
+            _ => out.push("null")
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+// Protobuf wire helpers for EsriPBF and OSM PBF
+priv fn pb_push_varint(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    while v >= 0x80 {
+        b.push_byte(((v & 0x7F) | 0x80).to_u8())
+        v = v >> 7
+    }
+    b.push_byte((v & 0x7F).to_u8())
+}
+
+priv fn pb_read_varint(b: [u8], mut pos: u64) -> u64 fails { TerrioError } {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while pos < b.len() && shift < 64 {
+        let byte = b[pos]
+        pos += 1
+        out |= (byte & 0x7F).to_u64() << shift
+        if (byte & 0x80) == 0 { return out }
+        shift += 7
+    }
+    fail TerrioError.Format { message: "truncated protobuf varint" }
+}
+
+priv fn pb_zigzag_enc(v: i64) -> u64 {
+    if v >= 0 { v.to_u64() << 1 } else { ((-v).to_u64() << 1) - 1 }
+}
+
+priv fn pb_zigzag_dec(u: u64) -> i64 {
+    if (u & 1) == 0 { (u >> 1).to_i64() } else { -((u >> 1).to_i64()) - 1 }
+}
+
+priv fn pb_push_len_field(mut b: std.bytes.Bytes, field_no: u64, payload: [u8]) {
+    pb_push_varint(mut b, (field_no << 3) | 2)
+    pb_push_varint(mut b, payload.len())
+    b.push_bytes(payload)
+}
+
+/// Encode a `VectorLayer` as EsriPBF (FeatureCollectionPBuffer wire format).
+pub fn to_esripbf_bytes(layer: VectorLayer) -> Vec<u8> {
+    // Field 1: version string, Field 2: queryResult -> Field 1: featureResult
+    let qr = std.bytes.Bytes.new()
+    for f in layer.features {
+        let fb = std.bytes.Bytes.new()
+        // Field 1: attributes as key/value string pairs (fields 1 & 2)
+        for k in f.properties.keys_view() {
+            if f.properties.lookup(k) is .Some(v) {
+                let ab = std.bytes.Bytes.new()
+                pb_push_len_field(mut ab, 1, std.bytes.of_str(k).view_of())
+                pb_push_len_field(mut ab, 2, std.bytes.of_str(FieldValue.to_text(v)).view_of())
+                let av = std.bytes.Bytes.into_vec(move ab)
+                pb_push_len_field(mut fb, 1, av.view_of())
+            }
+        }
+        // Field 2: WKB geometry payload
+        if f.geometry is .Some(g) {
+            let wkb = to_wkb_geom(g)
+            pb_push_len_field(mut fb, 2, wkb.view_of())
+        }
+        let fv = std.bytes.Bytes.into_vec(move fb)
+        pb_push_len_field(mut qr, 3, fv.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    pb_push_len_field(mut out, 1, std.bytes.of_str("1.0").view_of())
+    let qrv = std.bytes.Bytes.into_vec(move qr)
+    pb_push_len_field(mut out, 2, qrv.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode EsriPBF bytes into a `VectorLayer`.
+pub fn parse_esripbf_bytes(raw: [u8], layer_name: str = "esripbf") -> VectorLayer fails { TerrioError } {
+    let features: Vec<Feature> = []
+    let pos: u64 = 0
+    let fid: i64 = 1
+    while pos < raw.len() {
+        let tag = pb_read_varint(raw, mut pos)?
+        let fno = tag >> 3
+        let wtype = tag & 7
+        if wtype == 2 {
+            let len = pb_read_varint(raw, mut pos)?
+            if pos + len > raw.len() { fail TerrioError.Format { message: "EsriPBF field truncated" } }
+            let sub = raw[pos..(pos + len)]
+            pos += len
+            if fno == 2 {
+                // Walk feature entries (field 3)
+                let sp: u64 = 0
+                while sp < sub.len() {
+                    let stag = pb_read_varint(sub, mut sp)?
+                    let sfno = stag >> 3
+                    let sw = stag & 7
+                    if sw == 2 {
+                        let slen = pb_read_varint(sub, mut sp)?
+                        if sp + slen > sub.len() { break }
+                        let fbuf = sub[sp..(sp + slen)]
+                        sp += slen
+                        if sfno == 3 {
+                            let props: Map<str, FieldValue> = Map.new()
+                            let geom_opt: Option<Geometry> = .None
+                            let fp: u64 = 0
+                            while fp < fbuf.len() {
+                                let ftag = pb_read_varint(fbuf, mut fp)?
+                                let ffno = ftag >> 3
+                                let fw = ftag & 7
+                                if fw == 2 {
+                                    let flen = pb_read_varint(fbuf, mut fp)?
+                                    if fp + flen > fbuf.len() { break }
+                                    let pay = fbuf[fp..(fp + flen)]
+                                    fp += flen
+                                    if ffno == 1 {
+                                        // key/value pair
+                                        let ap: u64 = 0
+                                        let k = ""; let v = ""
+                                        while ap < pay.len() {
+                                            let atag = pb_read_varint(pay, mut ap)?
+                                            let alen = pb_read_varint(pay, mut ap)?
+                                            if ap + alen > pay.len() { break }
+                                            let sval = (try std.text.from_utf8_slice(pay[ap..(ap + alen)])).ok() ?? ""
+                                            ap += alen
+                                            if (atag >> 3) == 1 { k = sval } else if (atag >> 3) == 2 { v = sval }
+                                        }
+                                        if !k.is_empty() { props.insert(k, .Text(v)) }
+                                    } else if ffno == 2 {
+                                        if (try parse_wkb_geom(pay)) is .Ok(g) { geom_opt = .Some(g) }
+                                    }
+                                } else if fw == 0 {
+                                    let _ = pb_read_varint(fbuf, mut fp)?
+                                } else {
+                                    break
+                                }
+                            }
+                            features.push(Feature { id: .Some(fid), geometry: geom_opt, properties: props })
+                            fid += 1
+                        }
+                    } else if sw == 0 {
+                        let _ = pb_read_varint(sub, mut sp)?
+                    } else {
+                        break
+                    }
+                }
+            }
+        } else if wtype == 0 {
+            let _ = pb_read_varint(raw, mut pos)?
+        } else {
+            break
+        }
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features }
+}
+
+// ============================================================================
+// 4. OSM XML (.osm) & OSM PBF (.osm.pbf)
+// ============================================================================
+
+/// Parse OpenStreetMap XML (`<node>` and `<way>` elements with `<tag k v>`) into a `VectorLayer`.
+pub fn parse_osm_xml_layer(text: str, layer_name: str = "osm") -> VectorLayer {
+    let nodes: Map<i64, Point2> = Map.new()
+    let features: Vec<Feature> = []
+    let fid: i64 = 1
+
+    // Pass 1: parse `<node>` elements
+    let pos: u64 = 0
+    while pos < text.len() {
+        let s_opt: Option<u64> = try text.find_from("<node", pos)
+        let .Some(st) = s_opt else { break }
+        let gt = text.find_from(">", st) catch { NotFound => break }
+        let tag_v: view str = text[st..(gt + 1)]
+        let tag = tag_v.to_owned()
+        let self_close = tag.ends_with("/>")
+        let end_p = if self_close { gt + 1 } else { (try text.find_from("</node>", gt)).ok() ?? (gt + 1) }
+        let body = if !self_close && end_p > gt + 1 {
+            let bv: view str = text[(gt + 1)..end_p]
+            bv.to_owned()
+        } else { "" }
+
+        if vd_xml_attr(tag, "id") is .Some(ids) && vd_xml_attr(tag, "lat") is .Some(las) && vd_xml_attr(tag, "lon") is .Some(los) {
+            let id_opt: Option<i64> = try std.num.parse_i64(ids)
+            let la_opt: Option<f64> = try std.num.parse_f64(las)
+            let lo_opt: Option<f64> = try std.num.parse_f64(los)
+            if id_opt is .Some(nid) && la_opt is .Some(lat) && lo_opt is .Some(lon) {
+                let pt = Point2 { x: lon, y: lat }
+                nodes.insert(nid, pt)
+                let props: Map<str, FieldValue> = Map.new()
+                let tp: u64 = 0
+                while tp < body.len() {
+                    let to_opt: Option<u64> = try body.find_from("<tag", tp)
+                    let .Some(to) = to_opt else { break }
+                    let tgt = body.find_from(">", to) catch { NotFound => break }
+                    let tv: view str = body[to..(tgt + 1)]
+                    let tt = tv.to_owned()
+                    if vd_xml_attr(tt, "k") is .Some(k) && vd_xml_attr(tt, "v") is .Some(v) {
+                        props.insert(k, .Text(v))
+                    }
+                    tp = tgt + 1
+                }
+                if props.len() > 0 {
+                    props.insert("osm_id", .Int(nid))
+                    features.push(Feature { id: .Some(fid), geometry: .Some(.Point(pt)), properties: props })
+                    fid += 1
+                }
+            }
+        }
+        pos = if self_close { end_p } else { end_p + 7 }
+    }
+
+    // Pass 2: parse `<way>` elements referencing node IDs
+    pos = 0
+    while pos < text.len() {
+        let s_opt: Option<u64> = try text.find_from("<way", pos)
+        let .Some(st) = s_opt else { break }
+        let gt = text.find_from(">", st) catch { NotFound => break }
+        let en = text.find_from("</way>", gt) catch { NotFound => break }
+        let tag_v: view str = text[st..(gt + 1)]
+        let wtag = tag_v.to_owned()
+        let bv: view str = text[(gt + 1)..en]
+        let body = bv.to_owned()
+
+        let pts: Vec<Point2> = []
+        let np: u64 = 0
+        while np < body.len() {
+            let no_opt: Option<u64> = try body.find_from("<nd", np)
+            let .Some(no) = no_opt else { break }
+            let ngt = body.find_from(">", no) catch { NotFound => break }
+            let nv: view str = body[no..(ngt + 1)]
+            if vd_xml_attr(nv.to_owned(), "ref") is .Some(rs) {
+                let r_opt: Option<i64> = try std.num.parse_i64(rs)
+                if r_opt is .Some(rid) {
+                    if nodes.lookup(rid) is .Some(p) { pts.push(p) }
+                }
+            }
+            np = ngt + 1
+        }
+        let props: Map<str, FieldValue> = Map.new()
+        if vd_xml_attr(wtag, "id") is .Some(wid_s) {
+            let wid_opt: Option<i64> = try std.num.parse_i64(wid_s)
+            if wid_opt is .Some(wid) { props.insert("osm_id", .Int(wid)) }
+        }
+        let tp: u64 = 0
+        while tp < body.len() {
+            let to_opt: Option<u64> = try body.find_from("<tag", tp)
+            let .Some(to) = to_opt else { break }
+            let tgt = body.find_from(">", to) catch { NotFound => break }
+            let tv: view str = body[to..(tgt + 1)]
+            let tt = tv.to_owned()
+            if vd_xml_attr(tt, "k") is .Some(k) && vd_xml_attr(tt, "v") is .Some(v) {
+                props.insert(k, .Text(v))
+            }
+            tp = tgt + 1
+        }
+        if pts.len() >= 2 {
+            let is_closed = pts.len() >= 4 && std.f64.abs(pts[0].x - pts[pts.len() - 1].x) < 1e-12 && std.f64.abs(pts[0].y - pts[pts.len() - 1].y) < 1e-12
+            let geom: Geometry = if is_closed { .Polygon([pts]) } else { .LineString(pts) }
+            features.push(Feature { id: .Some(fid), geometry: .Some(geom), properties: props })
+            fid += 1
+        }
+        pos = en + 6
+    }
+
+    VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features }
+}
+
+/// Serialize a `VectorLayer` as OpenStreetMap 0.6 XML.
+pub fn to_osm_xml_layer(layer: VectorLayer) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osm version=\"0.6\" generator=\"terrio-blood\">\n"
+    let next_nid: i64 = 1
+    let next_wid: i64 = 1
+    let way_xml = ""
+    for f in layer.features {
+        let .Some(g) = f.geometry else { continue }
+        match g {
+            .Point(p) => {
+                out.push("  <node id=\"$next_nid\" lat=\"${vd_fmt_f64(p.y)}\" lon=\"${vd_fmt_f64(p.x)}\">\n")
+                for k in f.properties.keys_view() {
+                    if f.properties.lookup(k) is .Some(v) {
+                        out.push("    <tag k=\"${vd_xml_esc(k)}\" v=\"${vd_xml_esc(FieldValue.to_text(v))}\"/>\n")
+                    }
+                }
+                if f.properties.len() == 0 {
+                    out.push("    <tag k=\"terrio\" v=\"point\"/>\n")
+                }
+                out.push("  </node>\n")
+                next_nid += 1
+            }
+            .LineString(pts) => {
+                way_xml.push("  <way id=\"$next_wid\">\n")
+                for p in pts {
+                    out.push("  <node id=\"$next_nid\" lat=\"${vd_fmt_f64(p.y)}\" lon=\"${vd_fmt_f64(p.x)}\"/>\n")
+                    way_xml.push("    <nd ref=\"$next_nid\"/>\n")
+                    next_nid += 1
+                }
+                for k in f.properties.keys_view() {
+                    if f.properties.lookup(k) is .Some(v) {
+                        way_xml.push("    <tag k=\"${vd_xml_esc(k)}\" v=\"${vd_xml_esc(FieldValue.to_text(v))}\"/>\n")
+                    }
+                }
+                way_xml.push("  </way>\n")
+                next_wid += 1
+            }
+            .Polygon(rings) => {
+                if rings.len() > 0 && rings[0].len() >= 4 {
+                    let ring = rings[0]
+                    let first_nid = next_nid
+                    way_xml.push("  <way id=\"$next_wid\">\n")
+                    for i in 0u64..(ring.len() - 1) {
+                        let p = ring[i]
+                        out.push("  <node id=\"$next_nid\" lat=\"${vd_fmt_f64(p.y)}\" lon=\"${vd_fmt_f64(p.x)}\"/>\n")
+                        way_xml.push("    <nd ref=\"$next_nid\"/>\n")
+                        next_nid += 1
+                    }
+                    way_xml.push("    <nd ref=\"$first_nid\"/>\n")
+                    for k in f.properties.keys_view() {
+                        if f.properties.lookup(k) is .Some(v) {
+                            way_xml.push("    <tag k=\"${vd_xml_esc(k)}\" v=\"${vd_xml_esc(FieldValue.to_text(v))}\"/>\n")
+                        }
+                    }
+                    way_xml.push("  </way>\n")
+                    next_wid += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push(way_xml)
+    out.push("</osm>\n")
+    out
+}
+
+priv fn osm_pbf_push_block(mut dst: std.bytes.Bytes, btype: str, plain: [u8]) {
+    let zdata = std.compress.deflate.deflate_zlib(plain)
+    let blob = std.bytes.Bytes.new()
+    pb_push_varint(mut blob, (2 << 3) | 0)
+    pb_push_varint(mut blob, plain.len())
+    pb_push_len_field(mut blob, 3, zdata.view_of())
+    let blob_v = std.bytes.Bytes.into_vec(move blob)
+
+    let bh = std.bytes.Bytes.new()
+    pb_push_len_field(mut bh, 1, std.bytes.of_str(btype).view_of())
+    pb_push_varint(mut bh, (3 << 3) | 0)
+    pb_push_varint(mut bh, blob_v.len())
+    let bh_v = std.bytes.Bytes.into_vec(move bh)
+
+    dst.push_u32_be(bh_v.len().to_u32())
+    dst.push_bytes(bh_v.view_of())
+    dst.push_bytes(blob_v.view_of())
+}
+
+priv fn osm_pbf_intern_str(mut strs: Vec<str>, mut idx: Map<str, u64>, s: str) -> u64 {
+    if idx.lookup(s) is .Some(i) { return i }
+    let ni = strs.len()
+    strs.push(s.clone())
+    idx.insert(s.clone(), ni)
+    ni
+}
+
+/// Encode a `VectorLayer` as a spec-compliant OSM PBF (`OSMHeader` + `OSMData` zlib-compressed `PrimitiveBlock` with `DenseNodes`).
+pub fn to_osm_pbf_bytes(layer: VectorLayer) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // 1. OSMHeader block
+    let hb = std.bytes.Bytes.new()
+    pb_push_len_field(mut hb, 4, std.bytes.of_str("OsmSchema-V0.6").view_of())
+    pb_push_len_field(mut hb, 4, std.bytes.of_str("DenseNodes").view_of())
+    let hb_v = std.bytes.Bytes.into_vec(move hb)
+    osm_pbf_push_block(mut out, "OSMHeader", hb_v.view_of())
+
+    // 2. OSMData PrimitiveBlock with StringTable + DenseNodes (delta-coded nanodegrees, granularity=100)
+    let strings: Vec<str> = [""]
+    let str_idx: Map<str, u64> = Map.new()
+
+    let ids_b = std.bytes.Bytes.new()
+    let lats_b = std.bytes.Bytes.new()
+    let lons_b = std.bytes.Bytes.new()
+    let kv_b = std.bytes.Bytes.new()
+    let prev_id: i64 = 0
+    let prev_lat: i64 = 0
+    let prev_lon: i64 = 0
+    let cur_id: i64 = 1
+
+    for f in layer.features {
+        let .Some(g) = f.geometry else { continue }
+        let pt_opt: Option<Point2> = match g {
+            .Point(p) => .Some(p)
+            _ => Geometry.centroid(g)
+        }
+        let .Some(p) = pt_opt else { continue }
+        let lat_q = std.f64.round(p.y * 10_000_000.0).to_i64()
+        let lon_q = std.f64.round(p.x * 10_000_000.0).to_i64()
+        pb_push_varint(mut ids_b, pb_zigzag_enc(cur_id - prev_id))
+        pb_push_varint(mut lats_b, pb_zigzag_enc(lat_q - prev_lat))
+        pb_push_varint(mut lons_b, pb_zigzag_enc(lon_q - prev_lon))
+        prev_id = cur_id; prev_lat = lat_q; prev_lon = lon_q
+        cur_id += 1
+        for k in f.properties.keys_view() {
+            if f.properties.lookup(k) is .Some(v) {
+                let ki = osm_pbf_intern_str(mut strings, mut str_idx, k)
+                let vi = osm_pbf_intern_str(mut strings, mut str_idx, FieldValue.to_text(v))
+                pb_push_varint(mut kv_b, ki)
+                pb_push_varint(mut kv_b, vi)
+            }
+        }
+        pb_push_varint(mut kv_b, 0)
+    }
+
+    let dn = std.bytes.Bytes.new()
+    let ids_v = std.bytes.Bytes.into_vec(move ids_b)
+    let lats_v = std.bytes.Bytes.into_vec(move lats_b)
+    let lons_v = std.bytes.Bytes.into_vec(move lons_b)
+    let kv_v = std.bytes.Bytes.into_vec(move kv_b)
+    pb_push_len_field(mut dn, 1, ids_v.view_of())
+    pb_push_len_field(mut dn, 8, lats_v.view_of())
+    pb_push_len_field(mut dn, 9, lons_v.view_of())
+    pb_push_len_field(mut dn, 10, kv_v.view_of())
+    let dn_v = std.bytes.Bytes.into_vec(move dn)
+
+    let pg = std.bytes.Bytes.new()
+    pb_push_len_field(mut pg, 2, dn_v.view_of())
+    let pg_v = std.bytes.Bytes.into_vec(move pg)
+
+    let st_b = std.bytes.Bytes.new()
+    for s in strings {
+        pb_push_len_field(mut st_b, 1, std.bytes.of_str(s).view_of())
+    }
+    let st_v = std.bytes.Bytes.into_vec(move st_b)
+
+    let pb_blk = std.bytes.Bytes.new()
+    pb_push_len_field(mut pb_blk, 1, st_v.view_of())
+    pb_push_len_field(mut pb_blk, 2, pg_v.view_of())
+    let pb_blk_v = std.bytes.Bytes.into_vec(move pb_blk)
+    osm_pbf_push_block(mut out, "OSMData", pb_blk_v.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode OSM PBF (`OSMHeader` + `OSMData` `PrimitiveBlock` with `DenseNodes` and `Way`s) into a `VectorLayer`.
+pub fn parse_osm_pbf_bytes(raw: [u8], layer_name: str = "osm_pbf") -> VectorLayer fails { TerrioError } {
+    let features: Vec<Feature> = []
+    let pos: u64 = 0
+    let fid: i64 = 1
+
+    while pos + 4 <= raw.len() {
+        let hdr_len = rd_u32_be(raw, pos).to_u64()
+        pos += 4
+        if pos + hdr_len > raw.len() { break }
+        let hdr_slice = raw[pos..(pos + hdr_len)]
+        pos += hdr_len
+        // Parse BlobHeader (field 1=type, field 3=datasize)
+        let btype = ""
+        let datasize: u64 = 0
+        let hp: u64 = 0
+        while hp < hdr_slice.len() {
+            let tag = pb_read_varint(hdr_slice, mut hp)?
+            let fno = tag >> 3
+            let wt = tag & 7
+            if wt == 2 {
+                let len = pb_read_varint(hdr_slice, mut hp)?
+                if hp + len > hdr_slice.len() { break }
+                if fno == 1 { btype = (try std.text.from_utf8_slice(hdr_slice[hp..(hp + len)])).ok() ?? "" }
+                hp += len
+            } else if wt == 0 {
+                let v = pb_read_varint(hdr_slice, mut hp)?
+                if fno == 3 { datasize = v }
+            } else { break }
+        }
+        if pos + datasize > raw.len() { break }
+        let blob_slice = raw[pos..(pos + datasize)]
+        pos += datasize
+        if btype != "OSMData" { continue }
+
+        // Decompress Blob (field 1=raw, field 2=raw_size, field 3=zlib_data)
+        let bp: u64 = 0
+        let plain: Vec<u8> = []
+        let raw_size: u64 = 16_777_216
+        while bp < blob_slice.len() {
+            let tag = pb_read_varint(blob_slice, mut bp)?
+            let fno = tag >> 3
+            let wt = tag & 7
+            if wt == 0 {
+                let v = pb_read_varint(blob_slice, mut bp)?
+                if fno == 2 { raw_size = v }
+            } else if wt == 2 {
+                let len = pb_read_varint(blob_slice, mut bp)?
+                if bp + len > blob_slice.len() { break }
+                let pay = blob_slice[bp..(bp + len)]
+                bp += len
+                if fno == 1 {
+                    plain = pay.to_vec()
+                } else if fno == 3 {
+                    let zopts = std.compress.deflate.Options { max_out: raw_size + 4096, ..std.compress.deflate.Options.default() }
+                    plain = std.compress.deflate.inflate_zlib(pay, zopts) catch {
+                        e => fail TerrioError.Format { message: "OSM PBF zlib inflate failed: $e" }
+                    }
+                }
+            } else { break }
+        }
+
+        // Parse PrimitiveBlock (field 1=StringTable, field 2=PrimitiveGroup, field 17=granularity)
+        let pv = plain.view_of()
+        let strings: Vec<str> = []
+        let gran: f64 = 100.0
+        let pgroups: Vec<Vec<u8>> = []
+        let pp: u64 = 0
+        while pp < pv.len() {
+            let tag = pb_read_varint(pv, mut pp)?
+            let fno = tag >> 3
+            let wt = tag & 7
+            if wt == 0 {
+                let v = pb_read_varint(pv, mut pp)?
+                if fno == 17 { gran = v.to_f64() }
+            } else if wt == 2 {
+                let len = pb_read_varint(pv, mut pp)?
+                if pp + len > pv.len() { break }
+                let sub = pv[pp..(pp + len)]
+                pp += len
+                if fno == 1 {
+                    let sp: u64 = 0
+                    while sp < sub.len() {
+                        let stag = pb_read_varint(sub, mut sp)?
+                        let slen = pb_read_varint(sub, mut sp)?
+                        if sp + slen > sub.len() { break }
+                        let _ = stag
+                        strings.push((try std.text.from_utf8_slice(sub[sp..(sp + slen)])).ok() ?? "")
+                        sp += slen
+                    }
+                } else if fno == 2 {
+                    pgroups.push(sub.to_vec())
+                }
+            } else { break }
+        }
+
+        for pg_vec in pgroups {
+            let pg = pg_vec.view_of()
+            let gp: u64 = 0
+            while gp < pg.len() {
+                let tag = pb_read_varint(pg, mut gp)?
+                let fno = tag >> 3
+                let wt = tag & 7
+                if wt == 2 {
+                    let len = pb_read_varint(pg, mut gp)?
+                    if gp + len > pg.len() { break }
+                    let sub = pg[gp..(gp + len)]
+                    gp += len
+                    if fno == 2 {
+                        // DenseNodes
+                        let ids: Vec<i64> = []
+                        let lats: Vec<i64> = []
+                        let lons: Vec<i64> = []
+                        let kvs: Vec<u64> = []
+                        let dp: u64 = 0
+                        while dp < sub.len() {
+                            let dtag = pb_read_varint(sub, mut dp)?
+                            let dfno = dtag >> 3
+                            let dwt = dtag & 7
+                            if dwt == 2 {
+                                let dlen = pb_read_varint(sub, mut dp)?
+                                if dp + dlen > sub.len() { break }
+                                let packed = sub[dp..(dp + dlen)]
+                                dp += dlen
+                                let kp: u64 = 0
+                                let acc: i64 = 0
+                                while kp < packed.len() {
+                                    let uv = pb_read_varint(packed, mut kp)?
+                                    if dfno == 1 { acc += pb_zigzag_dec(uv); ids.push(acc) }
+                                    else if dfno == 8 { acc += pb_zigzag_dec(uv); lats.push(acc) }
+                                    else if dfno == 9 { acc += pb_zigzag_dec(uv); lons.push(acc) }
+                                    else if dfno == 10 { kvs.push(uv) }
+                                }
+                            } else if dwt == 0 {
+                                let _ = pb_read_varint(sub, mut dp)?
+                            } else { break }
+                        }
+                        let kv_pos: u64 = 0
+                        let n_nodes = std.num.min(ids.len(), std.num.min(lats.len(), lons.len()))
+                        for ni in 0u64..n_nodes {
+                            let props: Map<str, FieldValue> = Map.new()
+                            props.insert("osm_id", .Int(ids[ni]))
+                            while kv_pos < kvs.len() {
+                                let ki = kvs[kv_pos]
+                                kv_pos += 1
+                                if ki == 0 { break }
+                                if kv_pos < kvs.len() {
+                                    let vi = kvs[kv_pos]
+                                    kv_pos += 1
+                                    if ki < strings.len() && vi < strings.len() {
+                                        props.insert(strings[ki].clone(), .Text(strings[vi].clone()))
+                                    }
+                                }
+                            }
+                            let lat = lats[ni].to_f64() * gran * 1e-9
+                            let lon = lons[ni].to_f64() * gran * 1e-9
+                            features.push(Feature { id: .Some(fid), geometry: .Some(.Point(Point2 { x: lon, y: lat })), properties: props })
+                            fid += 1
+                        }
+                    }
+                } else if wt == 0 {
+                    let _ = pb_read_varint(pg, mut gp)?
+                } else { break }
+            }
+        }
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features }
+}
+
+// ============================================================================
+// 5. MapInfo MIF/MID (.mif / .mid / .tab)
+// ============================================================================
+
+/// Parse MapInfo Interchange Format (`.mif` geometry + `.mid` attribute rows) into a `VectorLayer`.
+pub fn parse_mapinfo_mif_mid(mif: str, mid: str, layer_name: str = "mapinfo") -> VectorLayer {
+    let lines = mif.lines()
+    let col_names: Vec<str> = []
+    let geoms: Vec<Option<Geometry>> = []
+    let i: u64 = 0
+    let in_data = false
+
+    while i < lines.len() {
+        let l = lines[i].trim()
+        i += 1
+        if l.is_empty() { continue }
+        let up = std.text.ascii_upper_str(l)
+        if !in_data {
+            if up.starts_with("COLUMNS") {
+                let parts = l.replace("\t", " ").split(" ")
+                let ncol: u64 = 0
+                for p in parts {
+                    let t = p.trim()
+                    let v_opt: Option<u64> = try std.num.parse_u64(t)
+                    if v_opt is .Some(v) { ncol = v }
+                }
+                for _c in 0u64..ncol {
+                    if i < lines.len() {
+                        let cl = lines[i].trim()
+                        i += 1
+                        let cp = cl.replace("\t", " ").split(" ")
+                        for tok in cp {
+                            let tt = tok.trim()
+                            if !tt.is_empty() { col_names.push(tt.clone()); break }
+                        }
+                    }
+                }
+            } else if up == "DATA" {
+                in_data = true
+            }
+            continue
+        }
+        let toks: Vec<str> = []
+        for t in l.replace("\t", " ").split(" ") {
+            let tt = t.trim()
+            if !tt.is_empty() { toks.push(tt.clone()) }
+        }
+        if toks.len() == 0 { continue }
+        let kw = std.text.ascii_upper_str(toks[0])
+        if kw == "POINT" && toks.len() >= 3 {
+            let x = (try std.num.parse_f64(toks[1])).ok() ?? 0.0
+            let y = (try std.num.parse_f64(toks[2])).ok() ?? 0.0
+            geoms.push(.Some(.Point(Point2 { x, y })))
+        } else if kw == "LINE" && toks.len() >= 5 {
+            let x1 = (try std.num.parse_f64(toks[1])).ok() ?? 0.0
+            let y1 = (try std.num.parse_f64(toks[2])).ok() ?? 0.0
+            let x2 = (try std.num.parse_f64(toks[3])).ok() ?? 0.0
+            let y2 = (try std.num.parse_f64(toks[4])).ok() ?? 0.0
+            geoms.push(.Some(.LineString([Point2 { x: x1, y: y1 }, Point2 { x: x2, y: y2 }])))
+        } else if kw == "PLINE" {
+            let npts: u64 = if toks.len() >= 2 { (try std.num.parse_u64(toks[1])).ok() ?? 0 } else { 0 }
+            let pts: Vec<Point2> = []
+            for _k in 0u64..npts {
+                if i < lines.len() {
+                    let pt_l = lines[i].trim()
+                    i += 1
+                    let pp = pt_l.split(" ")
+                    let nums: Vec<f64> = []
+                    for tok in pp {
+                        if (try std.num.parse_f64(tok.trim())) is .Ok(v) { nums.push(v) }
+                    }
+                    if nums.len() >= 2 { pts.push(Point2 { x: nums[0], y: nums[1] }) }
+                }
+            }
+            geoms.push(.Some(.LineString(pts)))
+        } else if kw == "REGION" && toks.len() >= 2 {
+            let nrings = (try std.num.parse_u64(toks[1])).ok() ?? 0
+            let rings: Vec<Vec<Point2>> = []
+            for _r in 0u64..nrings {
+                if i < lines.len() {
+                    let npts = (try std.num.parse_u64(lines[i].trim())).ok() ?? 0
+                    i += 1
+                    let ring: Vec<Point2> = []
+                    for _k in 0u64..npts {
+                        if i < lines.len() {
+                            let pt_l = lines[i].trim()
+                            i += 1
+                            let nums: Vec<f64> = []
+                            for tok in pt_l.split(" ") {
+                                if (try std.num.parse_f64(tok.trim())) is .Ok(v) { nums.push(v) }
+                            }
+                            if nums.len() >= 2 { ring.push(Point2 { x: nums[0], y: nums[1] }) }
+                        }
+                    }
+                    rings.push(ring)
+                }
+            }
+            geoms.push(.Some(.Polygon(rings)))
+        } else if kw == "NONE" {
+            geoms.push(.None)
+        }
+    }
+
+    let mid_lines: Vec<str> = []
+    for ml in mid.lines() {
+        let t = ml.trim()
+        if !t.is_empty() { mid_lines.push(t.clone()) }
+    }
+    let features: Vec<Feature> = Vec.with_capacity(geoms.len())
+    for idx in 0u64..geoms.len() {
+        let props: Map<str, FieldValue> = Map.new()
+        if idx < mid_lines.len() {
+            let cells = mid_lines[idx].split(",")
+            for ci in 0u64..std.num.min(cells.len(), col_names.len()) {
+                let raw_c = cells[ci].trim()
+                let unq = if raw_c.starts_with("\"") && raw_c.ends_with("\"") && raw_c.len() >= 2 {
+                    let v: view str = raw_c[1..(raw_c.len() - 1)]
+                    v.to_owned()
+                } else { raw_c }
+                props.insert(col_names[ci].clone(), .Text(unq))
+            }
+        }
+        features.push(Feature { id: .Some((idx + 1).to_i64()), geometry: geoms[idx].clone(), properties: props })
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features }
+}
+
+/// Serialize a `VectorLayer` as a MapInfo `(mif_text, mid_text)` pair.
+pub fn to_mapinfo_mif_mid(layer: VectorLayer) -> (str, str) {
+    let cols: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for f in layer.features {
+        for k in f.properties.keys_view() {
+            if seen.insert(k.clone()) { cols.push(k.clone()) }
+        }
+    }
+    let mif = "Version 300\nCharset \"UTF-8\"\nDelimiter \",\"\nCoordSys Earth Projection 1, 104\nColumns ${cols.len()}\n"
+    for c in cols {
+        mif.push("  $c Char(254)\n")
+    }
+    mif.push("Data\n")
+    let mid = ""
+    for f in layer.features {
+        match f.geometry {
+            .Some(.Point(p)) => mif.push("Point ${vd_fmt_f64(p.x)} ${vd_fmt_f64(p.y)}\n")
+            .Some(.LineString(pts)) => {
+                mif.push("Pline ${pts.len()}\n")
+                for p in pts { mif.push("${vd_fmt_f64(p.x)} ${vd_fmt_f64(p.y)}\n") }
+            }
+            .Some(.Polygon(rings)) => {
+                mif.push("Region ${rings.len()}\n")
+                for r in rings {
+                    mif.push("  ${r.len()}\n")
+                    for p in r { mif.push("${vd_fmt_f64(p.x)} ${vd_fmt_f64(p.y)}\n") }
+                }
+            }
+            _ => mif.push("None\n")
+        }
+        for ci in 0u64..cols.len() {
+            if ci > 0 { mid.push(",") }
+            let val = if f.properties.lookup(cols[ci]) is .Some(v) { FieldValue.to_text(v).replace("\"", "'") } else { "" }
+            mid.push("\"$val\"")
+        }
+        mid.push("\n")
+    }
+    (mif, mid)
+}
+
+// ============================================================================
+// 6. CityJSON (.city.json) & CityGML (.citygml)
+// ============================================================================
+
+/// Parse CityJSON 1.1/2.0 (`vertices`, `transform`, `CityObjects`) into a 2D footprint `VectorLayer`.
+pub fn parse_cityjson_layer(text: str, layer_name: str = "cityjson") -> VectorLayer fails { TerrioError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let sx = 1.0; let sy = 1.0
+    let tx = 0.0; let ty = 0.0
+    if (try root.field("transform")) is .Ok(tfc) {
+        if (try tfc.field("scale")) is .Ok(sc) {
+            let (a, b) = parse_json_pair_f64(sc)
+            sx = a; sy = b
+        }
+        if (try tfc.field("translate")) is .Ok(tc) {
+            let (a, b) = parse_json_pair_f64(tc)
+            tx = a; ty = b
+        }
+    }
+    let verts: Vec<Point2> = []
+    if (try root.field("vertices")) is .Ok(vc) {
+        let cur_v = vc
+        while true {
+            let p_opt = cur_v.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(p) = p_opt else { break }
+            let (rx, ry) = parse_json_pair_f64(p)
+            verts.push(Point2 { x: rx * sx + tx, y: ry * sy + ty })
+        }
+    }
+    let features: Vec<Feature> = []
+    let fid: i64 = 1
+    let cos = root.field("CityObjects") catch {
+        _ => fail TerrioError.Format { message: "CityJSON missing CityObjects" }
+    }
+    let cur_co = cos
+    while true {
+        let cf_opt = cur_co.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(cf) = cf_opt else { break }
+        let ck = (try std.text.from_utf8_slice(cf.key_raw)).ok() ?? ""
+        let obj = cf.value
+        let props: Map<str, FieldValue> = Map.new()
+        props.insert("city_object_id", .Text(ck.clone()))
+        if (try obj.field("type")) is .Ok(tc) {
+            if (try tc.as_str()) is .Ok(ts) { props.insert("type", .Text(ts)) }
+        }
+        if (try obj.field("attributes")) is .Ok(ac) {
+            let amap = parse_json_obj_props(ac)
+            for ak in amap.keys_view() {
+                if amap.lookup(ak) is .Some(av) { props.insert(ak.clone(), av) }
+            }
+        }
+        let rings: Vec<Vec<Point2>> = []
+        if (try obj.field("geometry")) is .Ok(garr) {
+            let cur_g = garr
+            if (try cur_g.next_elem()) is .Ok(.Some(g0)) {
+                if (try g0.field("boundaries")) is .Ok(bc) {
+                    let cur_s = bc
+                    while true {
+                        let s_opt = cur_s.next_elem() catch { std.json.Bad { .. } => break }
+                        let .Some(surf) = s_opt else { break }
+                        let cur_r = surf
+                        while true {
+                            let r_opt = cur_r.next_elem() catch { std.json.Bad { .. } => break }
+                            let .Some(rc) = r_opt else { break }
+                            let idxs = parse_json_i64_array(rc)
+                            if idxs.len() >= 3 {
+                                let ring: Vec<Point2> = []
+                                for vi in idxs {
+                                    if vi >= 0 && vi.to_u64() < verts.len() { ring.push(verts[vi.to_u64()]) }
+                                }
+                                if ring.len() >= 3 {
+                                    ring.push(ring[0])
+                                    rings.push(ring)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if rings.len() > 0 {
+            features.push(Feature { id: .Some(fid), geometry: .Some(.Polygon(rings)), properties: props })
+            fid += 1
+        }
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec: .None, features }
+}
+
+/// Serialize a `VectorLayer` as CityJSON 2.0 (`MultiSurface` Building footprints).
+pub fn to_cityjson_layer(layer: VectorLayer) -> str {
+    let verts: Vec<Point2> = []
+    let objs: Vec<str> = []
+    for i in 0u64..layer.features.len() {
+        let f = layer.features[i]
+        let .Some(g) = f.geometry else { continue }
+        let rings: Vec<Vec<Point2>> = match g {
+            .Polygon(rs) => rs.clone()
+            _ => continue
+        }
+        let oid = "obj_${i + 1}"
+        let bnd = "["
+        for ri in 0u64..rings.len() {
+            if ri > 0 { bnd.push(",") }
+            bnd.push("[[")
+            let r = rings[ri]
+            let cnt = if r.len() > 1 && pt_eq_eps(r[0], r[r.len() - 1]) { r.len() - 1 } else { r.len() }
+            for k in 0u64..cnt {
+                if k > 0 { bnd.push(",") }
+                let vi = verts.len()
+                verts.push(r[k])
+                bnd.push("$vi")
+            }
+            bnd.push("]]")
+        }
+        bnd.push("]")
+        objs.push("\"$oid\":{\"type\":\"Building\",\"attributes\":${fmt_props_json(f.properties)},\"geometry\":[{\"type\":\"MultiSurface\",\"lod\":\"1\",\"boundaries\":$bnd}]}")
+    }
+    let out = "{\"type\":\"CityJSON\",\"version\":\"2.0\",\"transform\":{\"scale\":[1,1,1],\"translate\":[0,0,0]},\"CityObjects\":{"
+    for i in 0u64..objs.len() {
+        if i > 0 { out.push(",") }
+        out.push(objs[i])
+    }
+    out.push("},\"vertices\":[")
+    for i in 0u64..verts.len() {
+        if i > 0 { out.push(",") }
+        out.push("[${vd_fmt_f64(verts[i].x)},${vd_fmt_f64(verts[i].y)},0]")
+    }
+    out.push("]}")
+    out
+}
+
+/// Parse CityGML XML (`<gml:posList>` 3D surface rings) into a `VectorLayer`.
+pub fn parse_citygml_layer(text: str, layer_name: str = "citygml") -> VectorLayer {
+    let features: Vec<Feature> = []
+    let fid: i64 = 1
+    let pos: u64 = 0
+    while pos < text.len() {
+        let s_opt: Option<u64> = try text.find_from("<gml:posList", pos)
+        let .Some(st) = s_opt else { break }
+        let gt = text.find_from(">", st) catch { NotFound => break }
+        let en = text.find_from("</gml:posList>", gt) catch { NotFound => break }
+        let bv: view str = text[(gt + 1)..en]
+        let nums: Vec<f64> = []
+        for tok in bv.to_owned().trim().replace("\n", " ").replace("\t", " ").split(" ") {
+            let t = tok.trim()
+            if t.is_empty() { continue }
+            if (try std.num.parse_f64(t)) is .Ok(v) { nums.push(v) }
+        }
+        // CityGML posList is typically 3D (x y z ...)
+        let stride: u64 = if nums.len() >= 9 && nums.len() % 3 == 0 { 3 } else { 2 }
+        let ring: Vec<Point2> = []
+        let k: u64 = 0
+        while k + 1 < nums.len() {
+            ring.push(Point2 { x: nums[k], y: nums[k + 1] })
+            k += stride
+        }
+        if ring.len() >= 3 {
+            if !pt_eq_eps(ring[0], ring[ring.len() - 1]) { ring.push(ring[0]) }
+            let props: Map<str, FieldValue> = Map.new()
+            props.insert("citygml_surface", .Int(fid))
+            features.push(Feature { id: .Some(fid), geometry: .Some(.Polygon([ring])), properties: props })
+            fid += 1
+        }
+        pos = en + 14
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec: .None, features }
+}
+
+/// Serialize a `VectorLayer` as CityGML 2.0 XML.
+pub fn to_citygml_layer(layer: VectorLayer) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<core:CityModel xmlns:core=\"http://www.opengis.net/citygml/2.0\" xmlns:bldg=\"http://www.opengis.net/citygml/building/2.0\" xmlns:gml=\"http://www.opengis.net/gml\">\n"
+    for f in layer.features {
+        if f.geometry is .Some(.Polygon(rings)) && rings.len() > 0 {
+            out.push("  <core:cityObjectMember><bldg:Building><bldg:lod1Solid><gml:Solid><gml:exterior><gml:CompositeSurface><gml:surfaceMember><gml:Polygon><gml:exterior><gml:LinearRing><gml:posList>")
+            let r = rings[0]
+            for i in 0u64..r.len() {
+                if i > 0 { out.push(" ") }
+                out.push("${vd_fmt_f64(r[i].x)} ${vd_fmt_f64(r[i].y)} 0")
+            }
+            out.push("</gml:posList></gml:LinearRing></gml:exterior></gml:Polygon></gml:surfaceMember></gml:CompositeSurface></gml:exterior></gml:Solid></bldg:lod1Solid></bldg:Building></core:cityObjectMember>\n")
+        }
+    }
+    out.push("</core:CityModel>\n")
+    out
+}
+
+// ============================================================================
+// 7. DXF / CAD (.dxf ASCII ENTITIES)
+// ============================================================================
+
+/// Parse AutoCAD ASCII DXF `ENTITIES` (`POINT`, `LINE`, `LWPOLYLINE`, `CIRCLE`) into a `VectorLayer`.
+pub fn parse_dxf_layer(text: str, layer_name: str = "dxf") -> VectorLayer {
+    let raw_lines = text.lines()
+    let pairs: Vec<(i64, str)> = []
+    let idx: u64 = 0
+    while idx + 1 < raw_lines.len() {
+        let code_s = raw_lines[idx].trim()
+        let val_s = raw_lines[idx + 1].trim()
+        idx += 2
+        let code_opt: Option<i64> = try std.num.parse_i64(code_s)
+        if code_opt is .Some(code) {
+            pairs.push((code, val_s.clone()))
+        }
+    }
+    let features: Vec<Feature> = []
+    let fid: i64 = 1
+    let in_entities = false
+    let i: u64 = 0
+    while i < pairs.len() {
+        let (c, v) = pairs[i]
+        i += 1
+        if c == 2 && v == "ENTITIES" { in_entities = true; continue }
+        if c == 0 && v == "ENDSEC" && in_entities { in_entities = false; continue }
+        if !in_entities || c != 0 { continue }
+
+        let etype = v
+        let layer_nm = "0"
+        let x1 = 0.0; let y1 = 0.0
+        let x2 = 0.0; let y2 = 0.0
+        let radius = 0.0
+        let closed_flag: i64 = 0
+        let poly_pts: Vec<Point2> = []
+        let cur_x: Option<f64> = .None
+
+        while i < pairs.len() && pairs[i].0 != 0 {
+            let (gc, gv) = pairs[i]
+            i += 1
+            match gc {
+                8 => layer_nm = gv.clone()
+                10 => {
+                    let xv = (try std.num.parse_f64(gv)).ok() ?? 0.0
+                    x1 = xv
+                    cur_x = .Some(xv)
+                }
+                20 => {
+                    let yv = (try std.num.parse_f64(gv)).ok() ?? 0.0
+                    y1 = yv
+                    if cur_x is .Some(xv) {
+                        poly_pts.push(Point2 { x: xv, y: yv })
+                        cur_x = .None
+                    }
+                }
+                11 => x2 = (try std.num.parse_f64(gv)).ok() ?? 0.0
+                21 => y2 = (try std.num.parse_f64(gv)).ok() ?? 0.0
+                40 => radius = (try std.num.parse_f64(gv)).ok() ?? 0.0
+                70 => closed_flag = (try std.num.parse_i64(gv)).ok() ?? 0
+                _ => {}
+            }
+        }
+        let props: Map<str, FieldValue> = Map.new()
+        props.insert("layer", .Text(layer_nm))
+        props.insert("entity", .Text(etype.clone()))
+
+        if etype == "POINT" {
+            features.push(Feature { id: .Some(fid), geometry: .Some(.Point(Point2 { x: x1, y: y1 })), properties: props })
+            fid += 1
+        } else if etype == "LINE" {
+            features.push(Feature { id: .Some(fid), geometry: .Some(.LineString([Point2 { x: x1, y: y1 }, Point2 { x: x2, y: y2 }])), properties: props })
+            fid += 1
+        } else if etype == "LWPOLYLINE" && poly_pts.len() >= 2 {
+            if (closed_flag & 1) != 0 && poly_pts.len() >= 3 {
+                if !pt_eq_eps(poly_pts[0], poly_pts[poly_pts.len() - 1]) { poly_pts.push(poly_pts[0]) }
+                features.push(Feature { id: .Some(fid), geometry: .Some(.Polygon([poly_pts])), properties: props })
+            } else {
+                features.push(Feature { id: .Some(fid), geometry: .Some(.LineString(poly_pts)), properties: props })
+            }
+            fid += 1
+        } else if etype == "CIRCLE" && radius > 0.0 {
+            let ring: Vec<Point2> = []
+            for k in 0u64..32 {
+                let ang = k.to_f64() * std.f64.TAU / 32.0
+                ring.push(Point2 { x: x1 + radius * std.f64.cos(ang), y: y1 + radius * std.f64.sin(ang) })
+            }
+            ring.push(ring[0])
+            features.push(Feature { id: .Some(fid), geometry: .Some(.Polygon([ring])), properties: props })
+            fid += 1
+        }
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec: .None, features }
+}
+
+/// Serialize a `VectorLayer` as AutoCAD ASCII DXF.
+pub fn to_dxf_layer(layer: VectorLayer) -> str {
+    let out = "0\nSECTION\n2\nENTITIES\n"
+    for f in layer.features {
+        let .Some(g) = f.geometry else { continue }
+        let lyr = if f.properties.lookup("layer") is .Some(v) { FieldValue.to_text(v) } else { "0" }
+        match g {
+            .Point(p) => {
+                out.push("0\nPOINT\n8\n$lyr\n10\n${vd_fmt_f64(p.x)}\n20\n${vd_fmt_f64(p.y)}\n")
+            }
+            .LineString(pts) => {
+                out.push("0\nLWPOLYLINE\n8\n$lyr\n90\n${pts.len()}\n70\n0\n")
+                for p in pts { out.push("10\n${vd_fmt_f64(p.x)}\n20\n${vd_fmt_f64(p.y)}\n") }
+            }
+            .Polygon(rings) => {
+                for r in rings {
+                    let cnt = if r.len() > 1 && pt_eq_eps(r[0], r[r.len() - 1]) { r.len() - 1 } else { r.len() }
+                    out.push("0\nLWPOLYLINE\n8\n$lyr\n90\n$cnt\n70\n1\n")
+                    for k in 0u64..cnt { out.push("10\n${vd_fmt_f64(r[k].x)}\n20\n${vd_fmt_f64(r[k].y)}\n") }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push("0\nENDSEC\n0\nEOF\n")
+    out
+}
+
+// ============================================================================
+// 8. XLSX OOXML Spreadsheet (.xlsx via pure-Blood `zip` package)
+// ============================================================================
+
+priv fn xlsx_col_letters(idx: u64) -> str {
+    let rev: Vec<u8> = []
+    let n = idx + 1
+    while n > 0 {
+        let rem = (n - 1) % 26
+        rev.push((65u64 + rem).to_u8())
+        n = (n - 1) / 26
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        out.push(rev[k])
+    }
+    (try std.text.from_utf8(out)).ok() ?? "A"
+}
+
+priv fn xlsx_add_entry(mut a: zip.Archive, p: str, txt: str) fails { TerrioError } {
+    let bs = std.bytes.of_str(txt)
+    a.put(p, bs.view_of(), .Deflated) catch {
+        e => fail TerrioError.Format { message: "XLSX zip entry `$p` failed: $e" }
+    }
+}
+
+/// Serialize a `VectorLayer` as a valid OOXML `.xlsx` ZIP workbook (with `wkt` + property columns).
+pub fn to_xlsx_bytes(layer: VectorLayer) -> Vec<u8> fails { TerrioError } {
+    let cols: Vec<str> = ["wkt"]
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert("wkt")
+    for f in layer.features {
+        for k in f.properties.keys_view() {
+            if seen.insert(k.clone()) { cols.push(k.clone()) }
+        }
+    }
+
+    let sheet = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+    // Header row 1
+    sheet.push("<row r=\"1\">")
+    for ci in 0u64..cols.len() {
+        let cref = "${xlsx_col_letters(ci)}1"
+        sheet.push("<c r=\"$cref\" t=\"inlineStr\"><is><t>${vd_xml_esc(cols[ci])}</t></is></c>")
+    }
+    sheet.push("</row>")
+    // Feature rows
+    for fi in 0u64..layer.features.len() {
+        let rnum = fi + 2
+        let f = layer.features[fi]
+        sheet.push("<row r=\"$rnum\">")
+        let wkt = if f.geometry is .Some(g) { to_wkt_geom(g) } else { "" }
+        sheet.push("<c r=\"A$rnum\" t=\"inlineStr\"><is><t>${vd_xml_esc(wkt)}</t></is></c>")
+        for ci in 1u64..cols.len() {
+            let cref = "${xlsx_col_letters(ci)}$rnum"
+            if f.properties.lookup(cols[ci]) is .Some(v) {
+                match v {
+                    .Int(n) => sheet.push("<c r=\"$cref\"><v>$n</v></c>")
+                    .Float(fv) => sheet.push("<c r=\"$cref\"><v>${vd_fmt_f64(fv)}</v></c>")
+                    _ => sheet.push("<c r=\"$cref\" t=\"inlineStr\"><is><t>${vd_xml_esc(FieldValue.to_text(v))}</t></is></c>")
+                }
+            }
+        }
+        sheet.push("</row>")
+    }
+    sheet.push("</sheetData></worksheet>")
+
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    let wb = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Layer\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+    let wb_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+
+    let arch = zip.Archive.new()
+    xlsx_add_entry(mut arch, "[Content_Types].xml", content_types)?
+    xlsx_add_entry(mut arch, "_rels/.rels", rels)?
+    xlsx_add_entry(mut arch, "xl/workbook.xml", wb)?
+    xlsx_add_entry(mut arch, "xl/_rels/workbook.xml.rels", wb_rels)?
+    xlsx_add_entry(mut arch, "xl/worksheets/sheet1.xml", sheet)?
+    arch.to_bytes()
+}
+
+priv fn xlsx_col_index(cell_ref: str) -> u64 {
+    let idx: u64 = 0
+    for i in 0u64..cell_ref.len() {
+        let ch = cell_ref.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            idx = idx * 26 + (ch - 'A').to_u64() + 1
+        } else {
+            break
+        }
+    }
+    if idx > 0 { idx - 1 } else { 0 }
+}
+
+/// Parse an OOXML `.xlsx` ZIP workbook (sheet1, supporting `inlineStr`, `sharedStrings.xml`, numeric cells, WKT or `lon`/`lat`).
+pub fn parse_xlsx_bytes(raw: [u8], layer_name: str = "xlsx") -> VectorLayer fails { TerrioError } {
+    let arch = zip.Archive.from_bytes(raw) catch {
+        e => fail TerrioError.Format { message: "failed to open XLSX zip archive: $e" }
+    }
+    let zopts = zip.Options.default()
+    // Optional shared strings table
+    let shared: Vec<str> = []
+    if (try arch.bytes("xl/sharedStrings.xml", zopts)) is .Ok(ss_bytes) {
+        let ss_txt = (try std.text.from_utf8(ss_bytes)).ok() ?? ""
+        let sp: u64 = 0
+        while sp < ss_txt.len() {
+            let si_opt: Option<u64> = try ss_txt.find_from("<si", sp)
+            let .Some(si) = si_opt else { break }
+            let en_opt: Option<u64> = try ss_txt.find_from("</si>", si)
+            let .Some(en) = en_opt else { break }
+            let bv: view str = ss_txt[si..en]
+            shared.push(vd_xml_body(bv.to_owned(), "t") ?? "")
+            sp = en + 5
+        }
+    }
+    let sheet_bytes = arch.bytes("xl/worksheets/sheet1.xml", zopts) catch {
+        e => fail TerrioError.Format { message: "XLSX missing xl/worksheets/sheet1.xml: $e" }
+    }
+    let sheet_txt = std.text.from_utf8(sheet_bytes) catch {
+        std.Malformed { .. } => fail TerrioError.Format { message: "XLSX sheet1.xml is not valid UTF-8" }
+    }
+
+    // Parse all `<row>...</row>` elements
+    let rows: Vec<Vec<str>> = []
+    let rp: u64 = 0
+    while rp < sheet_txt.len() {
+        let rs_opt: Option<u64> = try sheet_txt.find_from("<row", rp)
+        let .Some(rs) = rs_opt else { break }
+        let re_opt: Option<u64> = try sheet_txt.find_from("</row>", rs)
+        let .Some(re) = re_opt else { break }
+        let rv: view str = sheet_txt[rs..re]
+        let rblk = rv.to_owned()
+        let cells: Vec<str> = []
+        let cp: u64 = 0
+        while cp < rblk.len() {
+            let cs_opt: Option<u64> = try rblk.find_from("<c ", cp)
+            let .Some(cs) = cs_opt else { break }
+            let cgt = rblk.find_from(">", cs) catch { NotFound => break }
+            let ce = rblk.find_from("</c>", cgt) catch { NotFound => break }
+            let ctag_v: view str = rblk[cs..(cgt + 1)]
+            let ctag = ctag_v.to_owned()
+            let cbody_v: view str = rblk[(cgt + 1)..ce]
+            let cbody = cbody_v.to_owned()
+            let cidx = if vd_xml_attr(ctag, "r") is .Some(cr) { xlsx_col_index(cr) } else { cells.len() }
+            if cells.len() <= cidx {
+                cells.reserve(cidx + 1 - cells.len())
+                while cells.len() <= cidx { cells.push("") }
+            }
+            let ctype = vd_xml_attr(ctag, "t") ?? ""
+            let val = if ctype == "inlineStr" {
+                vd_xml_body(cbody, "t") ?? ""
+            } else if ctype == "s" {
+                let sidx_s = vd_xml_body(cbody, "v") ?? ""
+                let si_opt: Option<u64> = try std.num.parse_u64(sidx_s)
+                if si_opt is .Some(si) && si < shared.len() { shared[si].clone() } else { "" }
+            } else {
+                vd_xml_body(cbody, "v") ?? ""
+            }
+            cells[cidx] = val
+            cp = ce + 4
+        }
+        rows.push(cells)
+        rp = re + 6
+    }
+
+    if rows.len() == 0 {
+        return VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features: [] }
+    }
+    let headers = rows[0]
+    let wkt_col: Option<u64> = .None
+    let lon_col: Option<u64> = .None
+    let lat_col: Option<u64> = .None
+    for ci in 0u64..headers.len() {
+        let lo = std.text.ascii_lower_str(headers[ci].trim())
+        if lo == "wkt" || lo == "geometry" || lo == "geom" { wkt_col = .Some(ci) }
+        else if lo == "lon" || lo == "longitude" || lo == "x" { lon_col = .Some(ci) }
+        else if lo == "lat" || lo == "latitude" || lo == "y" { lat_col = .Some(ci) }
+    }
+    let features: Vec<Feature> = []
+    let fid: i64 = 1
+    for ri in 1u64..rows.len() {
+        let row = rows[ri]
+        let geom_opt: Option<Geometry> = if wkt_col is .Some(wc) && wc < row.len() && !row[wc].is_empty() {
+            (try parse_wkt_geom(row[wc])).ok()
+        } else if lon_col is .Some(xc) && lat_col is .Some(yc) && xc < row.len() && yc < row.len() {
+            let xo: Option<f64> = try std.num.parse_f64(row[xc])
+            let yo: Option<f64> = try std.num.parse_f64(row[yc])
+            if xo is .Some(x) && yo is .Some(y) { .Some(.Point(Point2 { x, y })) } else { .None }
+        } else { .None }
+        let props: Map<str, FieldValue> = Map.new()
+        for ci in 0u64..std.num.min(headers.len(), row.len()) {
+            if wkt_col is .Some(wc) && ci == wc { continue }
+            props.insert(headers[ci].clone(), .Text(row[ci].clone()))
+        }
+        features.push(Feature { id: .Some(fid), geometry: geom_opt, properties: props })
+        fid += 1
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features }
+}

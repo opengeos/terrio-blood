@@ -1,0 +1,561 @@
+// Phase 8 Vector Overlay, Maintenance & Network CLI Subcommands:
+// overlay (clip, intersection, union, difference), dissolve, spatial-join,
+// singlepart, vertices, lineref, gpkg-validate, gpkg-repack, gpkg-tables,
+// gpkg-edit, wfs, and ogc-api.
+
+namespace terrio_cli
+
+/// `terrio overlay <clip|intersection|union|difference> <A> <B> <DST>`
+pub fn run_overlay_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 4 {
+        std.sys.Stdio.eprintln("error: usage `terrio overlay <clip|intersection|union|difference> <A> <B> <DST>`")
+        return 2
+    }
+    let op = std.text.ascii_lower_str(args[0])
+    let res = try {
+        let a = read_any_vector_file(args[1])?
+        let b = read_any_vector_file(args[2])?
+        let out_layer = match op {
+            "clip" => terrio.layer_clip_polygons(a, b)
+            "intersection" | "intersect" => terrio.layer_intersection(a, b)
+            "union" => terrio.layer_union(a, b)
+            "difference" | "diff" => terrio.layer_difference(a, b)
+            _ => fail terrio.TerrioError.InvalidArgument { message: "unknown overlay operation `$op`" }
+        }
+        write_any_vector_file(args[3], out_layer)?
+        "Wrote ${out_layer.features.len()} $op features to ${args[3]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio dissolve <SRC> <DST> [--field NAME]`
+pub fn run_dissolve_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let field: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--field" || a == "-f") && i + 1 < args.len() {
+            field = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio dissolve <SRC> <DST> [--field NAME]`")
+        return 2
+    }
+    let res = try {
+        let layer = read_any_vector_file(pos[0])?
+        let out_layer = terrio.layer_dissolve(layer, field)
+        write_any_vector_file(pos[1], out_layer)?
+        "Dissolved into ${out_layer.features.len()} feature(s) at ${pos[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio spatial-join <LEFT> <RIGHT> <DST> [--predicate intersects|contains|within|nearest] [--left]`
+pub fn run_spatial_join_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let pred: terrio.SpatialPred = .Intersects
+    let left_outer = false
+    let pos: Vec<str> = []
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--predicate" || a == "-p") && i + 1 < args.len() {
+                let p = std.text.ascii_lower_str(args[i + 1])
+                pred = match p {
+                    "intersects" => .Intersects
+                    "contains" => .Contains
+                    "within" => .Within
+                    "nearest" => .Nearest
+                    _ => fail terrio.TerrioError.InvalidArgument { message: "unknown spatial-join predicate `$p`" }
+                }
+                i += 2
+            } else if a == "--left" || a == "--left-outer" {
+                left_outer = true
+                i += 1
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 3 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio spatial-join <LEFT> <RIGHT> <DST> [--predicate intersects|contains|within|nearest] [--left]`" }
+        }
+        let l = read_any_vector_file(pos[0])?
+        let r = read_any_vector_file(pos[1])?
+        let joined = terrio.layer_spatial_join(l, r, pred, left_outer)
+        write_any_vector_file(pos[2], joined)?
+        "Joined ${joined.features.len()} feature(s) to ${pos[2]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio singlepart <SRC> <DST>`
+pub fn run_singlepart_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio singlepart <SRC> <DST>`")
+        return 2
+    }
+    let res = try {
+        let layer = read_any_vector_file(args[0])?
+        let out_layer = terrio.layer_singlepart(layer)
+        write_any_vector_file(args[1], out_layer)?
+        "Exploded into ${out_layer.features.len()} singlepart feature(s) at ${args[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio vertices <SRC> <DST>`
+pub fn run_vertices_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio vertices <SRC> <DST>`")
+        return 2
+    }
+    let res = try {
+        let layer = read_any_vector_file(args[0])?
+        let out_layer = terrio.layer_vertices(layer)
+        write_any_vector_file(args[1], out_layer)?
+        "Extracted ${out_layer.features.len()} vertices to ${args[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio lineref <locate|interpolate|substring> <SRC> ...`
+pub fn run_lineref_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio lineref <locate|interpolate|substring> <SRC> [OPTIONS]`")
+        return 2
+    }
+    let mode = std.text.ascii_lower_str(args[0])
+    let src = args[1]
+    let res = try {
+        let layer = read_any_vector_file(src)?
+        let line_pts: Option<Vec<terrio.Point2>> = .None
+        for f in layer.features {
+            if f.geometry is .Some(.LineString(pts)) {
+                line_pts = .Some(pts.clone())
+                break
+            }
+        }
+        let .Some(pts) = line_pts else {
+            fail terrio.TerrioError.InvalidArgument { message: "lineref source layer has no LineString feature" }
+        }
+        if mode == "locate" {
+            let x_opt: Option<f64> = .None
+            let y_opt: Option<f64> = .None
+            let i: u64 = 2
+            while i + 1 < args.len() {
+                if args[i] == "--x" { x_opt = .Some(ra_parse_f64(args[i + 1], "--x")?); i += 2 }
+                else if args[i] == "--y" { y_opt = .Some(ra_parse_f64(args[i + 1], "--y")?); i += 2 }
+                else { i += 1 }
+            }
+            let x = x_opt ?? fail terrio.TerrioError.InvalidArgument { message: "lineref locate requires --x and --y" }
+            let y = y_opt ?? fail terrio.TerrioError.InvalidArgument { message: "lineref locate requires --x and --y" }
+            let loc = terrio.lineref_locate(pts, terrio.Point2 { x, y })?
+            "Measure:  ${fmt_f64_trim(loc.measure, 6)}\nFraction: ${fmt_f64_trim(loc.fraction, 6)}\nOffset:   ${fmt_f64_trim(loc.offset, 6)}\nPoint:    (${fmt_f64_trim(loc.point.x, 6)}, ${fmt_f64_trim(loc.point.y, 6)})\n"
+        } else if mode == "interpolate" {
+            let m_opt: Option<f64> = .None
+            let i: u64 = 2
+            while i + 1 < args.len() {
+                if args[i] == "--measure" || args[i] == "-m" { m_opt = .Some(ra_parse_f64(args[i + 1], "--measure")?); i += 2 }
+                else { i += 1 }
+            }
+            let m = m_opt ?? fail terrio.TerrioError.InvalidArgument { message: "lineref interpolate requires --measure M" }
+            let p = terrio.lineref_interpolate(pts, m)?
+            "POINT (${fmt_f64_trim(p.x, 6)} ${fmt_f64_trim(p.y, 6)})\n"
+        } else if mode == "substring" {
+            let s_m = 0.0
+            let e_m = 0.0
+            let dst: Option<str> = .None
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--start" && i + 1 < args.len() { s_m = ra_parse_f64(args[i + 1], "--start")?; i += 2 }
+                else if args[i] == "--end" && i + 1 < args.len() { e_m = ra_parse_f64(args[i + 1], "--end")?; i += 2 }
+                else if (args[i] == "-o" || args[i] == "--output") && i + 1 < args.len() { dst = .Some(args[i + 1].clone()); i += 2 }
+                else { i += 1 }
+            }
+            let sub = terrio.lineref_substring(pts, s_m, e_m)?
+            if dst is .Some(dp) {
+                let out_l = terrio.VectorLayer {
+                    name: "substring"
+                    crs_spec: layer.crs_spec.clone()
+                    features: [terrio.Feature { id: .Some(1), geometry: .Some(.LineString(sub)), properties: Map.new() }]
+                }
+                write_any_vector_file(dp, out_l)?
+                "Wrote lineref substring to $dp\n"
+            } else {
+                "${terrio.to_wkt_geom(.LineString(sub))}\n"
+            }
+        } else {
+            fail terrio.TerrioError.InvalidArgument { message: "unknown lineref mode `$mode`" }
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio gpkg-validate <PATH>`
+pub fn run_gpkg_validate_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio gpkg-validate <PATH>`")
+        return 2
+    }
+    let raw = std.sys.Fs.read(args[0]) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error reading ${args[0]}: $kind")
+            return 1
+        }
+    }
+    let rep = gpkg_validate_bytes(raw.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    let out = if rep.valid {
+        "VALID GeoPackage (tables=${rep.table_count}, geometries=${rep.checked_geometries})\n"
+    } else {
+        "INVALID GeoPackage:\n"
+    }
+    for err in rep.errors { out.push("  ERROR: $err\n") }
+    for warn in rep.warnings { out.push("  WARN:  $warn\n") }
+    let rc = write_out(out)
+    if rc != 0 { rc } else if rep.valid { 0 } else { 1 }
+}
+
+/// `terrio gpkg-tables <PATH>`
+pub fn run_gpkg_tables_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio gpkg-tables <PATH>`")
+        return 2
+    }
+    let raw = std.sys.Fs.read(args[0]) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error reading ${args[0]}: $kind")
+            return 1
+        }
+    }
+    let tbls = gpkg_list_tables_bytes(raw.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    let out = "GeoPackage tables (${tbls.len()}):\n"
+    for t in tbls {
+        out.push("  ${t.table_name}  type=${t.data_type}  geom=${t.geom_type}(${t.geom_column})  srs=EPSG:${t.srs_id}  rows=${t.row_count}\n")
+    }
+    write_out(out)
+}
+
+/// `terrio gpkg-repack <PATH> [-o OUT]`
+pub fn run_gpkg_repack_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let out_p: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if (args[i] == "-o" || args[i] == "--output") && i + 1 < args.len() {
+            out_p = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            pos.push(args[i].clone())
+            i += 1
+        }
+    }
+    if pos.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio gpkg-repack <PATH> [-o OUT]`")
+        return 2
+    }
+    let dst = out_p ?? pos[0].clone()
+    let res = try {
+        let raw = std.sys.Fs.read(pos[0]) catch {
+            std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[0].clone(), message: "read failed: $kind" }
+        }
+        let packed = gpkg_repack_bytes(raw.view_of())?
+        std.sys.Fs.write(dst, packed) catch {
+            std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: dst.clone(), message: "write failed: $kind" }
+        }
+        "Repacked ${pos[0]} -> $dst (${raw.len()} -> ${packed.len()} bytes)\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+priv fn split_kv(spec: str) -> (str, str) fails { terrio.TerrioError } {
+    let eq = spec.find("=") catch { NotFound => fail terrio.TerrioError.InvalidArgument { message: "expected KEY=VALUE, got `$spec`" } }
+    let k: view str = spec[0..eq]
+    let v: view str = spec[(eq + 1)..spec.len()]
+    (k.to_owned(), v.to_owned())
+}
+
+/// `terrio gpkg-edit <PATH> [--table T] (--add-geojson FILE | --delete-where K=V | --set K=V [--where K2=V2] | --drop-table T | --rename-to NEW)`
+pub fn run_gpkg_edit_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let table_opt: Option<str> = .None
+    let add_path: Option<str> = .None
+    let del_where: Option<(str, str)> = .None
+    let set_kv: Option<(str, str)> = .None
+    let where_kv: Option<(str, str)> = .None
+    let drop_t: Option<str> = .None
+    let rename_t: Option<str> = .None
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--table" || a == "--layer") && i + 1 < args.len() {
+                table_opt = .Some(args[i + 1].clone()); i += 2
+            } else if a == "--add-geojson" && i + 1 < args.len() {
+                add_path = .Some(args[i + 1].clone()); i += 2
+            } else if a == "--delete-where" && i + 1 < args.len() {
+                del_where = .Some(split_kv(args[i + 1])?); i += 2
+            } else if a == "--set" && i + 1 < args.len() {
+                set_kv = .Some(split_kv(args[i + 1])?); i += 2
+            } else if a == "--where" && i + 1 < args.len() {
+                where_kv = .Some(split_kv(args[i + 1])?); i += 2
+            } else if a == "--drop-table" && i + 1 < args.len() {
+                drop_t = .Some(args[i + 1].clone()); i += 2
+            } else if a == "--rename-to" && i + 1 < args.len() {
+                rename_t = .Some(args[i + 1].clone()); i += 2
+            } else {
+                pos.push(a.clone()); i += 1
+            }
+        }
+        if pos.len() != 1 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio gpkg-edit <PATH> [--table T] (--add-geojson F | --delete-where K=V | --set K=V | --drop-table T | --rename-to NEW)`" }
+        }
+        let add_txt: Option<str> = if add_path is .Some(ap) {
+            let t = std.sys.Fs.read_text(ap) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: ap.clone(), message: "read failed: $kind" }
+                std.Malformed { .. } => fail terrio.TerrioError.Format { message: "GeoJSON not valid UTF-8" }
+            }
+            .Some(t)
+        } else { .None }
+        let raw = std.sys.Fs.read(pos[0]) catch {
+            std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[0].clone(), message: "read failed: $kind" }
+        }
+        let (updated, msg) = gpkg_edit_bytes(raw.view_of(), table_opt, add_txt, del_where, set_kv, where_kv, drop_t, rename_t)?
+        std.sys.Fs.write(pos[0], updated) catch {
+            std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[0].clone(), message: "write failed: $kind" }
+        }
+        "$msg\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+// ============================================================================
+// WFS 2.0 & OGC API Features Remote Vector Clients
+// ============================================================================
+
+/// Fetch features from a WFS 2.0 `GetFeature` endpoint (GeoJSON or GML response).
+pub fn fetch_wfs_layer(
+    base_url: str,
+    type_name: str,
+    bbox: Option<terrio.Bounds2> = .None,
+    count: u64 = 100,
+    output_format: str = "application/json",
+) -> terrio.VectorLayer needs { http.Client } fails { terrio.TerrioError } {
+    let sep = if base_url.contains("?") { "&" } else { "?" }
+    let url = "${base_url}${sep}service=WFS&version=2.0.0&request=GetFeature&typeNames=$type_name&count=$count&outputFormat=$output_format"
+    if bbox is .Some(b) {
+        url.push("&bbox=${fmt_f64_trim(b.min_x, 6)},${fmt_f64_trim(b.min_y, 6)},${fmt_f64_trim(b.max_x, 6)},${fmt_f64_trim(b.max_y, 6)}")
+    }
+    let body = vfs_read_all(url)?
+    let txt = std.text.from_utf8(body) catch {
+        std.Malformed { .. } => fail terrio.TerrioError.Format { message: "WFS response is not valid UTF-8" }
+    }
+    let trimmed = txt.trim()
+    if trimmed.starts_with("{") {
+        terrio.parse_geojson(trimmed, type_name)?
+    } else {
+        terrio.parse_gml_layer(trimmed, type_name)?
+    }
+}
+
+/// Fetch features from an OGC API Features Part 1 `/collections/{id}/items` endpoint (with `next` pagination).
+pub fn fetch_ogc_api_features(
+    base_url: str,
+    collection: str,
+    bbox: Option<terrio.Bounds2> = .None,
+    limit: u64 = 100,
+    max_pages: u64 = 10,
+) -> terrio.VectorLayer needs { http.Client } fails { terrio.TerrioError } {
+    let base = base_url.clone()
+    while base.ends_with("/") && base.len() > 1 {
+        let v: view str = base[0..(base.len() - 1)]
+        base = v.to_owned()
+    }
+    let next_url = "$base/collections/$collection/items?f=json&limit=$limit"
+    if bbox is .Some(b) {
+        next_url.push("&bbox=${fmt_f64_trim(b.min_x, 6)},${fmt_f64_trim(b.min_y, 6)},${fmt_f64_trim(b.max_x, 6)},${fmt_f64_trim(b.max_y, 6)}")
+    }
+
+    let all_feats: Vec<terrio.Feature> = []
+    let page: u64 = 0
+    while !next_url.is_empty() && page < max_pages {
+        let body = vfs_read_all(next_url)?
+        let txt = std.text.from_utf8(body) catch {
+            std.Malformed { .. } => fail terrio.TerrioError.Format { message: "OGC API Features response is not valid UTF-8" }
+        }
+        let page_layer = terrio.parse_geojson(txt, collection)?
+        for f in page_layer.features { all_feats.push(f.clone()) }
+
+        // Look for rel="next" pagination link
+        let found_next = ""
+        let root = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
+        if (try root.field("links")) is .Ok(lc) {
+            let cur_l = lc
+            while true {
+                let l_opt = cur_l.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(item) = l_opt else { break }
+                let rel = if (try item.field("rel")) is .Ok(rc) { (try rc.as_str()).ok() ?? "" } else { "" }
+                if rel == "next" {
+                    if (try item.field("href")) is .Ok(hc) {
+                        found_next = (try hc.as_str()).ok() ?? ""
+                        break
+                    }
+                }
+            }
+        }
+        next_url = found_next
+        page += 1
+    }
+    terrio.VectorLayer { name: collection.clone(), crs_spec: .Some("EPSG:4326"), features: all_feats }
+}
+
+/// `terrio wfs <URL> --type-name NAME [--bbox MINX MINY MAXX MAXY] [--count N] [-o DST]`
+pub fn run_wfs_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Client } {
+    let type_name: Option<str> = .None
+    let bbox: Option<terrio.Bounds2> = .None
+    let count: u64 = 100
+    let out_p: Option<str> = .None
+    let pos: Vec<str> = []
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--type-name" || a == "--layer") && i + 1 < args.len() {
+                type_name = .Some(args[i + 1].clone()); i += 2
+            } else if a == "--count" && i + 1 < args.len() {
+                count = ra_parse_u64(args[i + 1], "--count")?; i += 2
+            } else if (a == "-o" || a == "--output") && i + 1 < args.len() {
+                out_p = .Some(args[i + 1].clone()); i += 2
+            } else if a == "--bbox" && i + 4 < args.len() {
+                bbox = .Some(terrio.Bounds2.new(
+                    ra_parse_f64(args[i + 1], "--bbox")?,
+                    ra_parse_f64(args[i + 2], "--bbox")?,
+                    ra_parse_f64(args[i + 3], "--bbox")?,
+                    ra_parse_f64(args[i + 4], "--bbox")?,
+                )?)
+                i += 5
+            } else {
+                pos.push(a.clone()); i += 1
+            }
+        }
+        if pos.len() != 1 { fail terrio.TerrioError.InvalidArgument { message: "usage `terrio wfs <URL> --type-name NAME [--bbox ...] [--count N] [-o DST]`" } }
+        let tn = type_name ?? fail terrio.TerrioError.InvalidArgument { message: "wfs requires --type-name" }
+        let layer = fetch_wfs_layer(pos[0], tn, bbox, count)?
+        if out_p is .Some(dp) {
+            write_any_vector_file(dp, layer)?
+            "Fetched ${layer.features.len()} WFS features to $dp\n"
+        } else {
+            "Fetched ${layer.features.len()} WFS features from `$tn`\n"
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio ogc-api <URL> --collection ID [--bbox MINX MINY MAXX MAXY] [--limit N] [-o DST]`
+pub fn run_ogc_api_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Client } {
+    let coll: Option<str> = .None
+    let bbox: Option<terrio.Bounds2> = .None
+    let limit: u64 = 100
+    let out_p: Option<str> = .None
+    let pos: Vec<str> = []
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--collection" || a == "-c") && i + 1 < args.len() {
+                coll = .Some(args[i + 1].clone()); i += 2
+            } else if a == "--limit" && i + 1 < args.len() {
+                limit = ra_parse_u64(args[i + 1], "--limit")?; i += 2
+            } else if (a == "-o" || a == "--output") && i + 1 < args.len() {
+                out_p = .Some(args[i + 1].clone()); i += 2
+            } else if a == "--bbox" && i + 4 < args.len() {
+                bbox = .Some(terrio.Bounds2.new(
+                    ra_parse_f64(args[i + 1], "--bbox")?,
+                    ra_parse_f64(args[i + 2], "--bbox")?,
+                    ra_parse_f64(args[i + 3], "--bbox")?,
+                    ra_parse_f64(args[i + 4], "--bbox")?,
+                )?)
+                i += 5
+            } else {
+                pos.push(a.clone()); i += 1
+            }
+        }
+        if pos.len() != 1 { fail terrio.TerrioError.InvalidArgument { message: "usage `terrio ogc-api <URL> --collection ID [--bbox ...] [--limit N] [-o DST]`" } }
+        let cid = coll ?? fail terrio.TerrioError.InvalidArgument { message: "ogc-api requires --collection" }
+        let layer = fetch_ogc_api_features(pos[0], cid, bbox, limit)?
+        if out_p is .Some(dp) {
+            write_any_vector_file(dp, layer)?
+            "Fetched ${layer.features.len()} OGC API features to $dp\n"
+        } else {
+            "Fetched ${layer.features.len()} OGC API features from `$cid`\n"
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}

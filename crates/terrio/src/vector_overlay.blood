@@ -1,0 +1,862 @@
+// True planar polygon-by-polygon overlay operations (clip, intersection, union,
+// difference, dissolve), self-intersection-resolving buffer, spatial-join,
+// singlepart, vertices extraction, and linear referencing (`lineref`).
+
+namespace terrio
+
+// ============================================================================
+// Planar Arrangement Engine for Exact Polygon Boolean Operations & Clean Buffer
+// ============================================================================
+
+priv fn pt_eq_eps(a: Point2, b: Point2, eps: f64 = 1e-8) -> bool {
+    std.f64.abs(a.x - b.x) <= eps && std.f64.abs(a.y - b.y) <= eps
+}
+
+priv fn seg_param_intersection(a0: Point2, a1: Point2, b0: Point2, b1: Point2) -> Option<(f64, f64)> {
+    let dax = a1.x - a0.x
+    let day = a1.y - a0.y
+    let dbx = b1.x - b0.x
+    let dby = b1.y - b0.y
+    let denom = dax * dby - day * dbx
+    if std.f64.abs(denom) < 1e-14 {
+        return .None
+    }
+    let rx = b0.x - a0.x
+    let ry = b0.y - a0.y
+    let t = (rx * dby - ry * dbx) / denom
+    let u = (rx * day - ry * dax) / denom
+    if t >= -1e-9 && t <= 1.0 + 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 {
+        .Some((std.f64.clamp(t, 0.0, 1.0), std.f64.clamp(u, 0.0, 1.0)))
+    } else {
+        .None
+    }
+}
+
+priv fn ring_signed_area_ov(ring: Vec<Point2>) -> f64 {
+    if ring.len() < 3 { return 0.0 }
+    let s = 0.0
+    let n = ring.len()
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        s += a.x * b.y - b.x * a.y
+    }
+    0.5 * s
+}
+
+priv fn point_in_ring_ov(p: Point2, ring: Vec<Point2>) -> bool {
+    if ring.len() < 3 { return false }
+    let inside = false
+    let n = ring.len()
+    let j = n - 1
+    for i in 0u64..n {
+        let pi = ring[i]
+        let pj = ring[j]
+        let crosses = (pi.y > p.y) != (pj.y > p.y)
+        if crosses {
+            let x_int = (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y) + pi.x
+            if p.x < x_int {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}
+
+priv fn point_in_poly_rings_ov(p: Point2, rings: Vec<Vec<Point2>>) -> bool {
+    if rings.len() == 0 { return false }
+    if !point_in_ring_ov(p, rings[0]) { return false }
+    for k in 1u64..rings.len() {
+        if point_in_ring_ov(p, rings[k]) { return false }
+    }
+    true
+}
+
+priv fn point_in_multipoly_ov(p: Point2, polys: Vec<Vec<Vec<Point2>>>) -> bool {
+    for rings in polys {
+        if point_in_poly_rings_ov(p, rings) { return true }
+    }
+    false
+}
+
+/// Find a strictly interior sample point inside a simple polygon ring (works for concave rings too).
+priv fn interior_sample_point(ring: Vec<Point2>) -> Point2 {
+    if ring.len() < 3 { return Point2 { x: 0.0, y: 0.0 } }
+    // Compute centroid first; if strictly inside, use it
+    let cx = 0.0
+    let cy = 0.0
+    let n = if pt_eq_eps(ring[0], ring[ring.len() - 1]) { ring.len() - 1 } else { ring.len() }
+    if n < 3 { return ring[0] }
+    for i in 0u64..n { cx += ring[i].x; cy += ring[i].y }
+    let avg = Point2 { x: cx / n.to_f64(), y: cy / n.to_f64() }
+    if point_in_ring_ov(avg, ring) { return avg }
+
+    // Fallback: horizontal scanline through midpoint of consecutive unique y coordinates
+    let ys: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n { ys.push(ring[i].y) }
+    ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    for i in 1u64..ys.len() {
+        if ys[i] - ys[i - 1] < 1e-9 { continue }
+        let y_mid = 0.5 * (ys[i - 1] + ys[i])
+        let xs: Vec<f64> = []
+        for e in 0u64..n {
+            let p0 = ring[e]
+            let p1 = ring[(e + 1) % n]
+            if (p0.y > y_mid) != (p1.y > y_mid) {
+                let xi = p0.x + (y_mid - p0.y) * (p1.x - p0.x) / (p1.y - p0.y)
+                xs.push(xi)
+            }
+        }
+        xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        if xs.len() >= 2 {
+            let cand = Point2 { x: 0.5 * (xs[0] + xs[1]), y: y_mid }
+            if point_in_ring_ov(cand, ring) { return cand }
+        }
+    }
+    avg
+}
+
+@derive(Copy, Show, Eq)
+pub enum BoolOp {
+    Intersection
+    Union
+    Difference
+}
+
+priv fn collect_ring_segments(rings: Vec<Vec<Point2>>, mut segs: Vec<(Point2, Point2)>) {
+    for r in rings {
+        if r.len() < 2 { continue }
+        for i in 1u64..r.len() {
+            if !pt_eq_eps(r[i - 1], r[i]) {
+                segs.push((r[i - 1], r[i]))
+            }
+        }
+        let first = r[0]
+        let last = r[r.len() - 1]
+        if !pt_eq_eps(first, last) {
+            segs.push((last, first))
+        }
+    }
+}
+
+priv fn intern_vertex(mut verts: Vec<Point2>, p: Point2) -> u64 {
+    for i in 0u64..verts.len() {
+        if pt_eq_eps(verts[i], p, 1e-7) { return i }
+    }
+    let idx = verts.len()
+    verts.push(p)
+    idx
+}
+
+priv fn check_collinear_split(a0: Point2, dax: f64, day: f64, la2: f64, p: Point2) -> Option<f64> {
+    let cross = dax * (p.y - a0.y) - day * (p.x - a0.x)
+    if std.f64.abs(cross) <= 1e-8 * std.f64.sqrt(la2) {
+        let tt = ((p.x - a0.x) * dax + (p.y - a0.y) * day) / la2
+        if tt > 1e-8 && tt < 1.0 - 1e-8 { .Some(tt) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Exact planar arrangement boolean overlay over two multipolygons `a` and `b`.
+/// Splits all segments at every pairwise intersection, builds the planar subdivision,
+/// traces all bounded minimal faces via half-edge traversal, selects faces matching `op`,
+/// and dissolves shared interior edges between selected faces into clean outer + hole rings!
+pub fn multipoly_boolean(
+    a: Vec<Vec<Vec<Point2>>>,
+    b: Vec<Vec<Vec<Point2>>>,
+    op: BoolOp,
+) -> Vec<Vec<Vec<Point2>>> {
+    let raw_segs: Vec<(Point2, Point2)> = []
+    for p in a { collect_ring_segments(p, mut raw_segs) }
+    for p in b { collect_ring_segments(p, mut raw_segs) }
+    if raw_segs.len() == 0 { return [] }
+
+    // Step 1: split every segment at every intersection and collinear vertex
+    let n_raw = raw_segs.len()
+    let splits: Vec<Vec<f64>> = Vec.with_capacity(n_raw)
+    for _ in 0u64..n_raw { splits.push([0.0, 1.0]) }
+
+    for i in 0u64..n_raw {
+        let (a0, a1) = raw_segs[i]
+        for j in (i + 1)..n_raw {
+            let (b0, b1) = raw_segs[j]
+            if seg_param_intersection(a0, a1, b0, b1) is .Some((t, u)) {
+                splits[i].push(t)
+                splits[j].push(u)
+            } else {
+                // Check collinear overlap endpoints
+                let dax = a1.x - a0.x; let day = a1.y - a0.y
+                let la2 = dax * dax + day * day
+                if la2 > 1e-18 {
+                    if check_collinear_split(a0, dax, day, la2, b0) is .Some(tt) { splits[i].push(tt) }
+                    if check_collinear_split(a0, dax, day, la2, b1) is .Some(tt) { splits[i].push(tt) }
+                }
+                let dbx = b1.x - b0.x; let dby = b1.y - b0.y
+                let lb2 = dbx * dbx + dby * dby
+                if lb2 > 1e-18 {
+                    if check_collinear_split(b0, dbx, dby, lb2, a0) is .Some(uu) { splits[j].push(uu) }
+                    if check_collinear_split(b0, dbx, dby, lb2, a1) is .Some(uu) { splits[j].push(uu) }
+                }
+            }
+        }
+    }
+
+    // Step 2: build deduplicated undirected edge graph (verts + directed half-edges)
+    let verts: Vec<Point2> = []
+    let seen_undir: Set<u64> = Set.new()
+    let he_from: Vec<u64> = []
+    let he_to: Vec<u64> = []
+
+    for i in 0u64..n_raw {
+        let ts = splits[i]
+        ts.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+        let (p0, p1) = raw_segs[i]
+        for k in 1u64..ts.len() {
+            if ts[k] - ts[k - 1] < 1e-9 { continue }
+            let q0 = Point2 { x: p0.x + (p1.x - p0.x) * ts[k - 1], y: p0.y + (p1.y - p0.y) * ts[k - 1] }
+            let q1 = Point2 { x: p0.x + (p1.x - p0.x) * ts[k], y: p0.y + (p1.y - p0.y) * ts[k] }
+            let u = intern_vertex(mut verts, q0)
+            let v = intern_vertex(mut verts, q1)
+            if u == v { continue }
+            let lo = if u < v { u } else { v }
+            let hi = if u < v { v } else { u }
+            let key = (lo << 32) | hi
+            if seen_undir.insert(key) {
+                he_from.push(u); he_to.push(v)
+                he_from.push(v); he_to.push(u)
+            }
+        }
+    }
+
+    let n_he = he_from.len()
+    if n_he == 0 { return [] }
+
+    // Step 3: sort outgoing half-edges around each vertex by angle (CCW)
+    let out_edges: Vec<Vec<u64>> = Vec.with_capacity(verts.len())
+    for _ in 0u64..verts.len() { out_edges.push([]) }
+    for e in 0u64..n_he {
+        out_edges[he_from[e]].push(e)
+    }
+    for v in 0u64..verts.len() {
+        let pv = verts[v]
+        out_edges[v].sort_by { e1, e2 =>
+            let p1 = verts[he_to[e1]]
+            let p2 = verts[he_to[e2]]
+            let a1 = std.f64.atan2(p1.y - pv.y, p1.x - pv.x)
+            let a2 = std.f64.atan2(p2.y - pv.y, p2.x - pv.x)
+            if a1 < a2 { .Less } else if a1 > a2 { .Greater } else { .Equal }
+        }
+    }
+
+    // Build next_he: for half-edge u->v (e), its twin is v->u (e ^ 1);
+    // the next half-edge along the left (CCW) face is the predecessor of twin in out_edges[v]!
+    let next_he: Vec<u64> = Vec.filled(n_he, 0)
+    for e in 0u64..n_he {
+        let v = he_to[e]
+        let twin = e ^ 1
+        let list = out_edges[v]
+        let pos: u64 = 0
+        for idx in 0u64..list.len() {
+            if list[idx] == twin { pos = idx; break }
+        }
+        let prev_idx = if pos == 0 { list.len() - 1 } else { pos - 1 }
+        next_he[e] = list[prev_idx]
+    }
+
+    // Step 4: trace all minimal faces and classify each bounded (CCW, area > 0) face
+    let visited: Vec<bool> = Vec.filled(n_he, false)
+    let selected_he: Vec<bool> = Vec.filled(n_he, false)
+
+    for start_e in 0u64..n_he {
+        if visited[start_e] { continue }
+        let cycle: Vec<u64> = []
+        let ring_pts: Vec<Point2> = []
+        let cur = start_e
+        let guard: u64 = 0
+        while !visited[cur] && guard <= n_he {
+            guard += 1
+            visited[cur] = true
+            cycle.push(cur)
+            ring_pts.push(verts[he_from[cur]])
+            cur = next_he[cur]
+        }
+        if ring_pts.len() < 3 { continue }
+        ring_pts.push(ring_pts[0])
+        let area = ring_signed_area_ov(ring_pts)
+        if area <= 1e-10 { continue } // Unbounded exterior face or degenerate slit
+
+        let sample = interior_sample_point(ring_pts)
+        let in_a = point_in_multipoly_ov(sample, a)
+        let in_b = point_in_multipoly_ov(sample, b)
+        let keep = match op {
+            .Intersection => in_a && in_b
+            .Union => in_a || in_b
+            .Difference => in_a && !in_b
+        }
+        if keep {
+            for ce in cycle {
+                selected_he[ce] = true
+            }
+        }
+    }
+
+    // Step 5: dissolve internal shared edges (keep only half-edges whose twin is NOT selected)
+    let bnd_adj: Vec<Vec<u64>> = Vec.with_capacity(verts.len())
+    for _ in 0u64..verts.len() { bnd_adj.push([]) }
+    let bnd_edges: Vec<u64> = []
+    for e in 0u64..n_he {
+        if selected_he[e] && !selected_he[e ^ 1] {
+            bnd_adj[he_from[e]].push(e)
+            bnd_edges.push(e)
+        }
+    }
+    if bnd_edges.len() == 0 { return [] }
+
+    // Trace dissolved boundary loops into outer rings (area > 0) and hole rings (area < 0)
+    let used_bnd: Vec<bool> = Vec.filled(n_he, false)
+    let outers: Vec<Vec<Point2>> = []
+    let holes: Vec<Vec<Point2>> = []
+
+    for se in bnd_edges {
+        if used_bnd[se] { continue }
+        let ring: Vec<Point2> = []
+        let cur = se
+        let start_v = he_from[se]
+        let guard: u64 = 0
+        while guard <= bnd_edges.len() {
+            guard += 1
+            used_bnd[cur] = true
+            ring.push(verts[he_from[cur]])
+            let nv = he_to[cur]
+            if nv == start_v { break }
+            let next_opt: Option<u64> = .None
+            for cand in bnd_adj[nv] {
+                if !used_bnd[cand] {
+                    next_opt = .Some(cand)
+                    break
+                }
+            }
+            if next_opt is .Some(ne) { cur = ne } else { break }
+        }
+        if ring.len() < 3 { continue }
+        ring.push(ring[0])
+        let area = ring_signed_area_ov(ring)
+        if area > 1e-10 {
+            outers.push(ring)
+        } else if area < -1e-10 {
+            holes.push(ring)
+        }
+    }
+
+    // Assign each hole to the smallest outer ring containing it
+    let polys: Vec<Vec<Vec<Point2>>> = Vec.with_capacity(outers.len())
+    for o in outers { polys.push([o.clone()]) }
+    for hole in holes {
+        let hp = interior_sample_point(hole)
+        let best_i: Option<u64> = .None
+        let best_area = std.f64.INFINITY
+        for oi in 0u64..polys.len() {
+            if point_in_ring_ov(hp, polys[oi][0]) {
+                let oa = std.f64.abs(ring_signed_area_ov(polys[oi][0]))
+                if oa < best_area {
+                    best_area = oa
+                    best_i = .Some(oi)
+                }
+            }
+        }
+        if best_i is .Some(oi) {
+            polys[oi].push(hole.clone())
+        }
+    }
+    polys
+}
+
+priv fn geom_to_multipoly(g: Geometry) -> Vec<Vec<Vec<Point2>>> {
+    match g {
+        .Polygon(rings) => [rings.clone()]
+        .MultiPolygon(ps) => ps.clone()
+        .GeometryCollection(children) => {
+            let out: Vec<Vec<Vec<Point2>>> = []
+            for ch in children {
+                for p in geom_to_multipoly(ch) { out.push(p.clone()) }
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+priv fn multipoly_to_geom(ps: Vec<Vec<Vec<Point2>>>) -> Option<Geometry> {
+    if ps.len() == 0 { .None }
+    else if ps.len() == 1 { .Some(.Polygon(ps[0].clone())) }
+    else { .Some(.MultiPolygon(ps.clone())) }
+}
+
+/// Polygon-by-polygon intersection of two polygonal geometries.
+pub fn geometry_intersection(a: Geometry, b: Geometry) -> Option<Geometry> {
+    multipoly_to_geom(multipoly_boolean(geom_to_multipoly(a), geom_to_multipoly(b), .Intersection))
+}
+
+/// Polygon-by-polygon union of two polygonal geometries.
+pub fn geometry_union(a: Geometry, b: Geometry) -> Option<Geometry> {
+    multipoly_to_geom(multipoly_boolean(geom_to_multipoly(a), geom_to_multipoly(b), .Union))
+}
+
+/// Polygon-by-polygon difference (`a \ b`) of two polygonal geometries.
+pub fn geometry_difference(a: Geometry, b: Geometry) -> Option<Geometry> {
+    multipoly_to_geom(multipoly_boolean(geom_to_multipoly(a), geom_to_multipoly(b), .Difference))
+}
+
+/// Resolve any self-intersections in a polygonal geometry by unioning it with empty set through the planar arrangement.
+pub fn resolve_self_intersections(g: Geometry) -> Option<Geometry> {
+    multipoly_to_geom(multipoly_boolean(geom_to_multipoly(g), [], .Union))
+}
+
+/// Self-intersection-resolving buffer: computes planar buffer then cleans bowties/overlaps via planar union.
+pub fn geometry_buffer_clean(g: Geometry, distance: f64, segments: u64 = 16) -> Option<Geometry> {
+    if (try Geometry.buffer(g, distance, segments)) is .Ok(.Some(bg)) {
+        resolve_self_intersections(bg)
+    } else {
+        .None
+    }
+}
+
+priv fn merge_props(a: Map<str, FieldValue>, b: Map<str, FieldValue>, b_prefix: str = "right_") -> Map<str, FieldValue> {
+    let out: Map<str, FieldValue> = Map.new()
+    for k in a.keys_view() {
+        if a.lookup(k) is .Some(v) { out.insert(k.clone(), v) }
+    }
+    for k in b.keys_view() {
+        if b.lookup(k) is .Some(v) {
+            let key = if out.contains(k) { "$b_prefix$k" } else { k.clone() }
+            out.insert(key, v)
+        }
+    }
+    out
+}
+
+/// True polygon-by-polygon clip of `src` layer by the union of all polygons in `mask`.
+pub fn layer_clip_polygons(src: VectorLayer, mask: VectorLayer) -> VectorLayer {
+    let mask_polys: Vec<Vec<Vec<Point2>>> = []
+    for f in mask.features {
+        if f.geometry is .Some(g) {
+            for p in geom_to_multipoly(g) { mask_polys.push(p.clone()) }
+        }
+    }
+    let out: Vec<Feature> = []
+    let fid: i64 = 1
+    for f in src.features {
+        let .Some(g) = f.geometry else { continue }
+        match g {
+            .Polygon(_) | .MultiPolygon(_) => {
+                let clipped = multipoly_boolean(geom_to_multipoly(g), mask_polys, .Intersection)
+                if multipoly_to_geom(clipped) is .Some(cg) {
+                    out.push(Feature { id: .Some(fid), geometry: .Some(cg), properties: f.properties.clone() })
+                    fid += 1
+                }
+            }
+            .Point(pt) => {
+                if point_in_multipoly_ov(pt, mask_polys) {
+                    out.push(Feature { id: .Some(fid), geometry: .Some(.Point(pt)), properties: f.properties.clone() })
+                    fid += 1
+                }
+            }
+            _ => {
+                if Geometry.centroid(g) is .Some(cp) && point_in_multipoly_ov(cp, mask_polys) {
+                    out.push(Feature { id: .Some(fid), geometry: .Some(g.clone()), properties: f.properties.clone() })
+                    fid += 1
+                }
+            }
+        }
+    }
+    VectorLayer { name: src.name.clone(), crs_spec: src.crs_spec.clone(), features: out }
+}
+
+/// Pairwise polygon intersection of two layers (joins attributes from both layers).
+pub fn layer_intersection(a: VectorLayer, b: VectorLayer) -> VectorLayer {
+    let out: Vec<Feature> = []
+    let fid: i64 = 1
+    for fa in a.features {
+        let .Some(ga) = fa.geometry else { continue }
+        let ba_opt = Geometry.bounds(ga)
+        let pa = geom_to_multipoly(ga)
+        for fb in b.features {
+            let .Some(gb) = fb.geometry else { continue }
+            if ba_opt is .Some(ba) && Geometry.bounds(gb) is .Some(bb) {
+                if !Bounds2.intersects(ba, bb) { continue }
+            }
+            let inter = multipoly_boolean(pa, geom_to_multipoly(gb), .Intersection)
+            if multipoly_to_geom(inter) is .Some(ig) {
+                out.push(Feature { id: .Some(fid), geometry: .Some(ig), properties: merge_props(fa.properties, fb.properties) })
+                fid += 1
+            }
+        }
+    }
+    VectorLayer { name: "intersection", crs_spec: a.crs_spec.clone(), features: out }
+}
+
+/// Polygon difference layer: subtracts all polygons in `b` from each feature in `a`.
+pub fn layer_difference(a: VectorLayer, b: VectorLayer) -> VectorLayer {
+    let b_polys: Vec<Vec<Vec<Point2>>> = []
+    for fb in b.features {
+        if fb.geometry is .Some(gb) {
+            for p in geom_to_multipoly(gb) { b_polys.push(p.clone()) }
+        }
+    }
+    let out: Vec<Feature> = []
+    let fid: i64 = 1
+    for fa in a.features {
+        let .Some(ga) = fa.geometry else { continue }
+        let diff = multipoly_boolean(geom_to_multipoly(ga), b_polys, .Difference)
+        if multipoly_to_geom(diff) is .Some(dg) {
+            out.push(Feature { id: .Some(fid), geometry: .Some(dg), properties: fa.properties.clone() })
+            fid += 1
+        }
+    }
+    VectorLayer { name: "difference", crs_spec: a.crs_spec.clone(), features: out }
+}
+
+/// Full symmetric union overlay of two polygon layers: A∩B, A\B, and B\A.
+pub fn layer_union(a: VectorLayer, b: VectorLayer) -> VectorLayer {
+    let out: Vec<Feature> = []
+    let fid: i64 = 1
+    for f in layer_intersection(a, b).features {
+        out.push(Feature { id: .Some(fid), geometry: f.geometry.clone(), properties: f.properties.clone() })
+        fid += 1
+    }
+    for f in layer_difference(a, b).features {
+        out.push(Feature { id: .Some(fid), geometry: f.geometry.clone(), properties: f.properties.clone() })
+        fid += 1
+    }
+    for f in layer_difference(b, a).features {
+        out.push(Feature { id: .Some(fid), geometry: f.geometry.clone(), properties: f.properties.clone() })
+        fid += 1
+    }
+    VectorLayer { name: "union", crs_spec: a.crs_spec.clone(), features: out }
+}
+
+/// Dissolve polygons in `layer` by optional attribute `group_field` (`.None` dissolves all into one).
+pub fn layer_dissolve(layer: VectorLayer, group_field: Option<str> = .None) -> VectorLayer {
+    let groups: Map<str, Vec<Vec<Vec<Point2>>>> = Map.new()
+    let group_order: Vec<str> = []
+    let group_val: Map<str, FieldValue> = Map.new()
+
+    for f in layer.features {
+        let .Some(g) = f.geometry else { continue }
+        let key = match group_field {
+            .Some(gf) => match f.properties.lookup(gf) {
+                .Some(fv) => {
+                    let ks = FieldValue.to_text(fv)
+                    group_val.insert(ks.clone(), fv)
+                    ks
+                }
+                .None => "__NULL__"
+            }
+            .None => "__ALL__"
+        }
+        let acc = groups.lookup(key) ?? []
+        if !groups.contains(key) { group_order.push(key.clone()) }
+        for p in geom_to_multipoly(g) { acc.push(p.clone()) }
+        groups.insert(key, acc)
+    }
+
+    let out: Vec<Feature> = []
+    let fid: i64 = 1
+    for gk in group_order {
+        let polys = groups.lookup(gk) ?? []
+        let dissolved = multipoly_boolean(polys, [], .Union)
+        if multipoly_to_geom(dissolved) is .Some(dg) {
+            let props: Map<str, FieldValue> = Map.new()
+            if group_field is .Some(gf) {
+                if group_val.lookup(gk) is .Some(fv) {
+                    props.insert(gf.clone(), fv)
+                }
+            }
+            out.push(Feature { id: .Some(fid), geometry: .Some(dg), properties: props })
+            fid += 1
+        }
+    }
+    VectorLayer { name: "dissolve", crs_spec: layer.crs_spec.clone(), features: out }
+}
+
+// ============================================================================
+// Spatial Join, Singlepart, Vertices, and Linear Referencing (`lineref`)
+// ============================================================================
+
+/// Spatial join predicate.
+@derive(Copy, Show, Eq)
+pub enum SpatialPred {
+    Intersects
+    Contains
+    Within
+    Nearest
+}
+
+priv fn geom_intersects(a: Geometry, b: Geometry) -> bool {
+    let .Some(ba) = Geometry.bounds(a) else { return false }
+    let .Some(bb) = Geometry.bounds(b) else { return false }
+    if !Bounds2.intersects(ba, bb) { return false }
+    match (a, b) {
+        (.Point(pa), .Polygon(rb)) => point_in_poly_rings_ov(pa, rb)
+        (.Polygon(ra), .Point(pb)) => point_in_poly_rings_ov(pb, ra)
+        (.Point(pa), .MultiPolygon(mb)) => point_in_multipoly_ov(pa, mb)
+        (.MultiPolygon(ma), .Point(pb)) => point_in_multipoly_ov(pb, ma)
+        (.Polygon(_), .Polygon(_)) | (.Polygon(_), .MultiPolygon(_)) | (.MultiPolygon(_), .Polygon(_)) | (.MultiPolygon(_), .MultiPolygon(_)) => {
+            multipoly_boolean(geom_to_multipoly(a), geom_to_multipoly(b), .Intersection).len() > 0
+        }
+        _ => true
+    }
+}
+
+priv fn geom_contains(outer: Geometry, inner: Geometry) -> bool {
+    let ops = geom_to_multipoly(outer)
+    if ops.len() == 0 { return false }
+    match inner {
+        .Point(p) => point_in_multipoly_ov(p, ops)
+        _ => {
+            if Geometry.centroid(inner) is .Some(cp) {
+                point_in_multipoly_ov(cp, ops) && multipoly_boolean(geom_to_multipoly(inner), ops, .Difference).len() == 0
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Spatial join attaching attributes from `right` features onto matching `left` features.
+pub fn layer_spatial_join(
+    left: VectorLayer,
+    right: VectorLayer,
+    pred: SpatialPred = .Intersects,
+    left_outer: bool = false,
+) -> VectorLayer {
+    let out: Vec<Feature> = []
+    let fid: i64 = 1
+    for lf in left.features {
+        let .Some(lg) = lf.geometry else { continue }
+        if pred is .Nearest {
+            let .Some(lc) = Geometry.centroid(lg) else { continue }
+            let best_idx: Option<u64> = .None
+            let best_d = std.f64.INFINITY
+            for ri in 0u64..right.features.len() {
+                if right.features[ri].geometry is .Some(rg) {
+                    if Geometry.centroid(rg) is .Some(rc) {
+                        let d = std.f64.hypot(lc.x - rc.x, lc.y - rc.y)
+                        if d < best_d {
+                            best_d = d
+                            best_idx = .Some(ri)
+                        }
+                    }
+                }
+            }
+            if best_idx is .Some(ri) {
+                let props = merge_props(lf.properties, right.features[ri].properties)
+                props.insert("join_distance", .Float(best_d))
+                out.push(Feature { id: .Some(fid), geometry: .Some(lg.clone()), properties: props })
+                fid += 1
+            } else if left_outer {
+                out.push(Feature { id: .Some(fid), geometry: .Some(lg.clone()), properties: lf.properties.clone() })
+                fid += 1
+            }
+        } else {
+            let matched = false
+            for rf in right.features {
+                let .Some(rg) = rf.geometry else { continue }
+                let ok = match pred {
+                    .Intersects => geom_intersects(lg, rg)
+                    .Contains => geom_contains(lg, rg)
+                    .Within => geom_contains(rg, lg)
+                    .Nearest => false
+                }
+                if ok {
+                    matched = true
+                    out.push(Feature { id: .Some(fid), geometry: .Some(lg.clone()), properties: merge_props(lf.properties, rf.properties) })
+                    fid += 1
+                }
+            }
+            if !matched && left_outer {
+                out.push(Feature { id: .Some(fid), geometry: .Some(lg.clone()), properties: lf.properties.clone() })
+                fid += 1
+            }
+        }
+    }
+    VectorLayer { name: "${left.name}_joined", crs_spec: left.crs_spec.clone(), features: out }
+}
+
+priv fn explode_geom_parts(g: Geometry, mut out: Vec<Geometry>) {
+    match g {
+        .Point(p) => out.push(.Point(p))
+        .LineString(pts) => out.push(.LineString(pts.clone()))
+        .Polygon(rings) => out.push(.Polygon(rings.clone()))
+        .MultiPoint(pts) => {
+            for p in pts { out.push(.Point(p)) }
+        }
+        .MultiLineString(ls) => {
+            for l in ls { out.push(.LineString(l.clone())) }
+        }
+        .MultiPolygon(ps) => {
+            for p in ps { out.push(.Polygon(p.clone())) }
+        }
+        .GeometryCollection(children) => {
+            for ch in children { explode_geom_parts(ch, mut out) }
+        }
+    }
+}
+
+/// Explode multipart geometries and GeometryCollections into singlepart features.
+pub fn layer_singlepart(layer: VectorLayer) -> VectorLayer {
+    let out: Vec<Feature> = []
+    let fid: i64 = 1
+    for f in layer.features {
+        let .Some(g) = f.geometry else { continue }
+        let parts: Vec<Geometry> = []
+        explode_geom_parts(g, mut parts)
+        for pi in 0u64..parts.len() {
+            let props = f.properties.clone()
+            props.insert("part_index", .Int(pi.to_i64()))
+            out.push(Feature { id: .Some(fid), geometry: .Some(parts[pi].clone()), properties: props })
+            fid += 1
+        }
+    }
+    VectorLayer { name: "${layer.name}_singlepart", crs_spec: layer.crs_spec.clone(), features: out }
+}
+
+priv fn collect_geom_vertices(g: Geometry, mut pts: Vec<Point2>) {
+    match g {
+        .Point(p) => pts.push(p)
+        .LineString(ps) | .MultiPoint(ps) => {
+            for p in ps { pts.push(p) }
+        }
+        .Polygon(rs) | .MultiLineString(rs) => {
+            for r in rs {
+                for p in r { pts.push(p) }
+            }
+        }
+        .MultiPolygon(ps) => {
+            for poly in ps {
+                for r in poly {
+                    for p in r { pts.push(p) }
+                }
+            }
+        }
+        .GeometryCollection(cs) => {
+            for ch in cs { collect_geom_vertices(ch, mut pts) }
+        }
+    }
+}
+
+/// Extract every vertex of every feature in `layer` as a `Point` feature with `source_fid` and `vertex_index`.
+pub fn layer_vertices(layer: VectorLayer) -> VectorLayer {
+    let out: Vec<Feature> = []
+    let fid: i64 = 1
+    for fi in 0u64..layer.features.len() {
+        let f = layer.features[fi]
+        let .Some(g) = f.geometry else { continue }
+        let src_id = f.id ?? (fi + 1).to_i64()
+        let pts: Vec<Point2> = []
+        collect_geom_vertices(g, mut pts)
+        for vi in 0u64..pts.len() {
+            let props = f.properties.clone()
+            props.insert("source_fid", .Int(src_id))
+            props.insert("vertex_index", .Int(vi.to_i64()))
+            out.push(Feature { id: .Some(fid), geometry: .Some(.Point(pts[vi])), properties: props })
+            fid += 1
+        }
+    }
+    VectorLayer { name: "${layer.name}_vertices", crs_spec: layer.crs_spec.clone(), features: out }
+}
+
+/// Result of projecting a point onto a linear geometry (`lineref locate`).
+@derive(Copy, Show)
+pub struct LineRefLocation {
+    /// Distance measured from the start of the line to the projected point.
+    pub measure: f64
+    /// Normalized fraction `[0.0, 1.0]` along total line length.
+    pub fraction: f64
+    /// Shortest perpendicular/endpoint distance from input point to the line.
+    pub offset: f64
+    /// Closest projected point on the line.
+    pub point: Point2
+}
+
+/// Locate the closest point on `line` to `pt`, returning distance measure, normalized fraction, offset, and snapped point.
+pub fn lineref_locate(line: Vec<Point2>, pt: Point2) -> LineRefLocation fails { TerrioError } {
+    if line.len() < 2 {
+        fail TerrioError.InvalidArgument { message: "lineref requires a LineString with at least 2 vertices" }
+    }
+    let total_len = 0.0
+    for i in 1u64..line.len() {
+        total_len += std.f64.hypot(line[i].x - line[i - 1].x, line[i].y - line[i - 1].y)
+    }
+    let best_d = std.f64.INFINITY
+    let best_m = 0.0
+    let best_pt = line[0]
+    let acc = 0.0
+    for i in 1u64..line.len() {
+        let a = line[i - 1]
+        let b = line[i]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let seg_len = std.f64.hypot(dx, dy)
+        let t = if seg_len > 1e-15 {
+            std.f64.clamp(((pt.x - a.x) * dx + (pt.y - a.y) * dy) / (seg_len * seg_len), 0.0, 1.0)
+        } else {
+            0.0
+        }
+        let proj = Point2 { x: a.x + dx * t, y: a.y + dy * t }
+        let d = std.f64.hypot(pt.x - proj.x, pt.y - proj.y)
+        if d < best_d {
+            best_d = d
+            best_m = acc + seg_len * t
+            best_pt = proj
+        }
+        acc += seg_len
+    }
+    let frac = if total_len > 1e-15 { best_m / total_len } else { 0.0 }
+    LineRefLocation { measure: best_m, fraction: frac, offset: best_d, point: best_pt }
+}
+
+/// Interpolate a point along `line` at distance `measure` from the start (clamped to `[0, length]`).
+pub fn lineref_interpolate(line: Vec<Point2>, measure: f64) -> Point2 fails { TerrioError } {
+    if line.len() < 2 {
+        fail TerrioError.InvalidArgument { message: "lineref requires a LineString with at least 2 vertices" }
+    }
+    if measure <= 0.0 { return line[0] }
+    let acc = 0.0
+    for i in 1u64..line.len() {
+        let a = line[i - 1]
+        let b = line[i]
+        let seg = std.f64.hypot(b.x - a.x, b.y - a.y)
+        if acc + seg >= measure && seg > 1e-15 {
+            let t = (measure - acc) / seg
+            return Point2 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+        }
+        acc += seg
+    }
+    line[line.len() - 1]
+}
+
+/// Extract a sub-LineString between measures `[start_m, end_m]` along `line`.
+pub fn lineref_substring(line: Vec<Point2>, start_m: f64, end_m: f64) -> Vec<Point2> fails { TerrioError } {
+    if line.len() < 2 {
+        fail TerrioError.InvalidArgument { message: "lineref requires a LineString with at least 2 vertices" }
+    }
+    let lo = std.f64.max(0.0, std.f64.min(start_m, end_m))
+    let hi = std.f64.max(start_m, end_m)
+    let out: Vec<Point2> = [lineref_interpolate(line, lo)?]
+    let acc = 0.0
+    for i in 1u64..line.len() {
+        let seg = std.f64.hypot(line[i].x - line[i - 1].x, line[i].y - line[i - 1].y)
+        acc += seg
+        if acc > lo + 1e-12 && acc < hi - 1e-12 {
+            out.push(line[i])
+        }
+    }
+    let end_pt = lineref_interpolate(line, hi)?
+    if !pt_eq_eps(out[out.len() - 1], end_pt) {
+        out.push(end_pt)
+    }
+    out
+}
