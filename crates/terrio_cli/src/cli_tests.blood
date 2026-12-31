@@ -158,3 +158,68 @@ test "VFS URI resolution, LRU block-cached Range reader, and STAC API search via
         assert rendered.contains("temp (f32, [2 x 2])")
     }
 }
+
+test "MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and stdio loop" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        std.sys.Fs.make_dir_all("/mcp")?
+        let gj = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"Test\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[-83.92,35.96]}}]}"
+        std.sys.Fs.write("/mcp/in.geojson", std.bytes.of_str(gj))?
+
+        // 1. initialize
+        let .Some(init_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") else {
+            assert false; return
+        }
+        assert init_r.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init_r.contains("\"name\":\"terrio-blood\"")
+
+        // 2. notification returns None
+        assert handle_mcp_request("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+
+        // 3. tools/list
+        let .Some(list_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else {
+            assert false; return
+        }
+        assert list_r.contains("terrio_crs_transform")
+        assert list_r.contains("terrio_convert")
+
+        // 4. tools/call: terrio_crs_transform
+        let .Some(tf_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_crs_transform\",\"arguments\":{\"src\":\"EPSG:4326\",\"dst\":\"EPSG:3857\",\"x\":0,\"y\":0}}}") else {
+            assert false; return
+        }
+        assert tf_r.contains("\"isError\":false")
+        assert tf_r.contains("x=0 y=0")
+
+        // 5. tools/call: terrio_wkt_metrics
+        let .Some(wkt_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_wkt_metrics\",\"arguments\":{\"wkt\":\"POLYGON ((0 0, 10 0, 10 5, 0 5, 0 0))\"}}}") else {
+            assert false; return
+        }
+        assert wkt_r.contains("Area:   50")
+
+        // 6. tools/call: terrio_convert & terrio_info
+        let .Some(conv_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_convert\",\"arguments\":{\"src\":\"/mcp/in.geojson\",\"dst\":\"/mcp/out.fgb\"}}}") else {
+            assert false; return
+        }
+        assert conv_r.contains("Converted 1 features")
+        let .Some(info_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_info\",\"arguments\":{\"path\":\"/mcp/out.fgb\"}}}") else {
+            assert false; return
+        }
+        assert info_r.contains("FlatGeobuf")
+
+        // 7. unknown method returns JSON-RPC -32601
+        let .Some(err_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":\"bad\",\"method\":\"no/such\"}") else {
+            assert false; return
+        }
+        assert err_r.contains("-32601")
+
+        // 8. Full stdio loop via Stdio.Capture
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_formats\",\"arguments\":{}}}\n")
+            let rc = run_mcp_cmd([])
+            assert rc == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"id\":10")
+            assert out.contains("GeoParquet")
+        }
+    }
+}

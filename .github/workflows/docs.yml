@@ -3,9 +3,27 @@ name: docs
 on:
   push:
     branches: [main]
-    paths: ["docs/**", "ROADMAP.md", "zensical.toml", "requirements_docs.txt", "NOTICE", ".github/workflows/docs.yml"]
+    paths:
+      - "crates/**"
+      - "wasm/**"
+      - "web/**"
+      - "docs/**"
+      - "ROADMAP.md"
+      - "zensical.toml"
+      - "requirements_docs.txt"
+      - "NOTICE"
+      - ".github/workflows/docs.yml"
   pull_request:
-    paths: ["docs/**", "ROADMAP.md", "zensical.toml", "requirements_docs.txt", "NOTICE", ".github/workflows/docs.yml"]
+    paths:
+      - "crates/**"
+      - "wasm/**"
+      - "web/**"
+      - "docs/**"
+      - "ROADMAP.md"
+      - "zensical.toml"
+      - "requirements_docs.txt"
+      - "NOTICE"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions:
@@ -18,11 +36,27 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install Blood v0.0.28 and wasm-ld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+          curl -fsSL -o /tmp/blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood" --strip-components=1
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+      - name: Check, lint, and test Blood workspace
+        run: |
+          blood check
+          blood lint
+          blood test
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
@@ -31,6 +65,36 @@ jobs:
           uv venv --python 3.12
           uv pip install -r requirements_docs.txt
           .venv/bin/zensical build
+      - name: Build zero-import WebAssembly playground into site/playground
+        run: |
+          mkdir -p site/playground
+          blood build terrio_wasm --target wasm32-unknown-unknown --emit cdylib -o site/playground/terrio.wasm
+          cp web/index.html web/terrio.js site/playground/
+          python3 -c '
+          data = open("site/playground/terrio.wasm", "rb").read()
+          assert data[:4] == b"\x00asm", "invalid wasm magic"
+          pos = 8
+          imports = 0
+          while pos < len(data):
+              sec = data[pos]; pos += 1
+              size = 0; shift = 0
+              while True:
+                  b = data[pos]; pos += 1
+                  size |= (b & 0x7f) << shift
+                  if not (b & 0x80): break
+                  shift += 7
+              if sec == 2:
+                  cnt = 0; shift = 0; p = pos
+                  while True:
+                      b = data[p]; p += 1
+                      cnt |= (b & 0x7f) << shift
+                      if not (b & 0x80): break
+                      shift += 7
+                  imports = cnt
+              pos += size
+          print(f"Verified site/playground/terrio.wasm: {len(data)} bytes, imports={imports}")
+          assert imports == 0, f"expected 0 WASM imports, found {imports}"
+          '
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:

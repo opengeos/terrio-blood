@@ -20,6 +20,7 @@ priv fn usage_text() -> str {
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
       terrio stac info <FILE|URL> Inspect a STAC Item or FeatureCollection JSON
       terrio stac search <URL>    Query a STAC API endpoint (`--collections`, `--bbox`, `--datetime`, `--limit`)
+      terrio mcp                  Run Model Context Protocol (MCP 2024-11-05) stdio JSON-RPC server
       terrio bench [--quick]      Run built-in CRS, GeoTIFF, vector, and LAS benchmarks
       terrio formats              List recognized geospatial formats
       terrio --version            Print version
@@ -119,6 +120,9 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     if cmd == "stac" {
         return run_stac_cmd(sub_args)
+    }
+    if cmd == "mcp" {
+        return run_mcp_cmd(sub_args)
     }
     if cmd == "bench" {
         return run_bench_cmd(sub_args)

@@ -14,6 +14,8 @@ nav = [
     { "Command Line (CLI)" = "cli.md" },
     { "Formats & Drivers" = "formats.md" },
     { "WebAssembly" = "wasm.md" },
+    { "Live Playground" = "https://blood.terrio.dev/playground/" },
+    { "Benchmarks & Conformance" = "benchmarks.md" },
   ] },
   { "Project" = [
     { "Architecture" = "architecture.md" },

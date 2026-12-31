@@ -21,6 +21,7 @@ Commands:
   cog validate <PATH>         Validate Cloud-Optimized GeoTIFF layout
   stac info <FILE|URL>        Inspect a STAC Item or FeatureCollection JSON
   stac search <API_URL>       Query a STAC API endpoint (`--collections`, `--bbox`, `--datetime`, `--limit`)
+  mcp                         Run Model Context Protocol (MCP 2024-11-05) stdio JSON-RPC server
   bench [--quick]             Run built-in CRS, GeoTIFF, vector, and LAS benchmarks
   formats                     List recognized geospatial formats
   --version                   Print terrio-blood version
@@ -73,7 +74,23 @@ terrio info https://example.org/scene.tif
 terrio info s3://public-bucket/dem.tif
 terrio stac info items.json
 terrio stac search https://earth-search.aws.element84.com/v1/search --collections sentinel-2-l2a --bbox -122.5,37.5,-122.0,38.0 --limit 5
+terrio mcp
 terrio bench
+```
+
+### MCP Server Configuration
+
+`terrio mcp` speaks newline-delimited JSON-RPC 2.0 (MCP `2024-11-05`) over stdio and exposes `terrio_formats`, `terrio_crs_info`, `terrio_crs_transform`, `terrio_wkt_metrics`, `terrio_info`, and `terrio_convert`:
+
+```json
+{
+  "mcpServers": {
+    "terrio-blood": {
+      "command": "/path/to/terrio-blood",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
 > **Note on HTTPS TLS:** Remote `https://`, `s3://`, `gs://`, and `az://` requests use Blood's pure-Blood `tls.Unaudited` layer (with system trust-store certificate and hostname verification enabled, pending an independent third-party cryptographic audit). Local file commands never open network connections.

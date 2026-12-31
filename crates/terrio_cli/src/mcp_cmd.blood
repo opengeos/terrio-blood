@@ -1,0 +1,375 @@
+// Pure-Blood Model Context Protocol (MCP 2024-11-05) stdio JSON-RPC 2.0 server (`terrio mcp`).
+
+namespace terrio_cli
+
+priv fn mcp_json_esc(s: str) -> str {
+    let out = "\""
+    let n = s.len()
+    let run_start: u64 = 0
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        let esc: Option<str> = if ch == '"' { .Some("\\\"") }
+            else if ch == '\\' { .Some("\\\\") }
+            else if ch == '\n' { .Some("\\n") }
+            else if ch == '\r' { .Some("\\r") }
+            else if ch == '\t' { .Some("\\t") }
+            else if ch < 32 { .Some(" ") }
+            else { .None }
+        if esc is .Some(rep) {
+            if i > run_start {
+                let v: view str = s[run_start..i]
+                out.push(v.to_owned())
+            }
+            out.push(rep)
+            run_start = i + 1
+        }
+    }
+    if n > run_start {
+        let v: view str = s[run_start..n]
+        out.push(v.to_owned())
+    }
+    out.push("\"")
+    out
+}
+
+priv fn mcp_ok_resp(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+}
+
+priv fn mcp_err_resp(id_raw: str, code: i64, message: str) -> str {
+    let msg_q = mcp_json_esc(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":$msg_q}}"
+}
+
+priv fn mcp_tool_result(text: str, is_error: bool) -> str {
+    let tq = mcp_json_esc(text)
+    if is_error {
+        "{\"content\":[{\"type\":\"text\",\"text\":$tq}],\"isError\":true}"
+    } else {
+        "{\"content\":[{\"type\":\"text\",\"text\":$tq}],\"isError\":false}"
+    }
+}
+
+priv fn mcp_tools_list_json() -> str {
+    let s = "{\"tools\":["
+    s.push("{\"name\":\"terrio_formats\",\"description\":\"List all geospatial formats recognized by terrio-blood.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    s.push("{\"name\":\"terrio_crs_info\",\"description\":\"Inspect a Coordinate Reference System (EPSG, ESRI, IAU, PROJ, WKT1/WKT2, or PROJJSON).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"spec\":{\"type\":\"string\",\"description\":\"CRS specification string (e.g. EPSG:32610)\"}},\"required\":[\"spec\"]}},")
+    s.push("{\"name\":\"terrio_crs_transform\",\"description\":\"Transform a 2D or 3D coordinate between two CRS specifications in GIS (x/lon, y/lat) order.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"string\"},\"dst\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"}},\"required\":[\"src\",\"dst\",\"x\",\"y\"]}},")
+    s.push("{\"name\":\"terrio_wkt_metrics\",\"description\":\"Compute planar area, length, centroid, bounding box, and structural validity of an OGC WKT geometry.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"wkt\":{\"type\":\"string\"}},\"required\":[\"wkt\"]}},")
+    s.push("{\"name\":\"terrio_info\",\"description\":\"Inspect a local geospatial file or remote URL (GeoTIFF/COG, GeoJSON, GeoParquet, FlatGeobuf, GeoPackage, Shapefile, KML, GML, CSV, MBTiles, LAS/LAZ/COPC, Zarr, NetCDF).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"terrio_convert\",\"description\":\"Convert between supported raster (GeoTIFF/COG) or vector (GeoJSON, Shapefile, CSV, GeoParquet, FlatGeobuf, KML, GML, GeoPackage) formats.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"string\"},\"dst\":{\"type\":\"string\"},\"cog\":{\"type\":\"boolean\"}},\"required\":[\"src\",\"dst\"]}}")
+    s.push("]}")
+    s
+}
+
+priv fn mcp_inspect_path(path: str) -> str needs { std.sys.Fs, http.Client } fails { terrio.TerrioError } {
+    let trimmed = path.clone()
+    while trimmed.len() > 1 && (trimmed.ends_with("/") || trimmed.ends_with("\\")) {
+        let v: view str = trimmed[0..(trimmed.len() - 1)]
+        trimmed = v.to_owned()
+    }
+    if !is_remote_uri(trimmed) && std.text.ascii_lower_str(trimmed).ends_with(".zarr") {
+        let meta = terrio.read_zarr_meta(trimmed)?
+        return format_zarr_info(trimmed, meta)
+    }
+    let (raw, total_opt): (Vec<u8>, Option<u64>) = if is_remote_uri(path) {
+        let (head, tot) = vfs_read_head(path, 65_536)?
+        let hfmt = terrio.detect_format(path, head.view_of())
+        let head_complete = tot is .Some(t) && t <= head.len()
+        let cog_ok = if hfmt is .GeoTiff | .BigTiff {
+            (try terrio.read_geotiff_meta_bytes(head.view_of())).is_ok()
+        } else {
+            false
+        }
+        if !head_complete && !(hfmt is .Las | .Laz) && !cog_ok {
+            let full = vfs_read_all(path)?
+            let fl = full.len()
+            (full, .Some(fl))
+        } else {
+            (head, tot)
+        }
+    } else {
+        let local = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: path.clone(), message: "failed to read $path: $kind" }
+        }
+        let ll = local.len()
+        (local, .Some(ll))
+    }
+    let byte_size = total_opt ?? raw.len()
+    let fmt = terrio.detect_format(path, raw.view_of())
+    if fmt is .Las | .Laz {
+        let hdr = terrio.parse_las_header(raw.view_of())?
+        let copc = (try terrio.parse_copc_info(raw.view_of())).ok() ?? .None
+        return format_las_info(path, byte_size, hdr, copc)
+    }
+    if fmt is .NetCdf {
+        let nc = terrio.parse_netcdf_bytes(raw.view_of())?
+        return format_netcdf_info(path, byte_size, nc)
+    }
+    if fmt is .GeoTiff | .BigTiff {
+        let buf = terrio.read_geotiff_meta_bytes(raw.view_of())?
+        let cog = terrio.validate_cog_bytes(raw.view_of())?
+        return format_geotiff_info(path, byte_size, buf, cog)
+    }
+    if fmt is .MbTiles {
+        let mb = read_mbtiles_info_bytes(raw.view_of())?
+        return format_mbtiles_info(path, byte_size, mb)
+    }
+    if fmt is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .GeoPackage {
+        let layer = if is_remote_uri(path) {
+            match fmt {
+                .GeoParquet => terrio.parse_geoparquet_bytes(raw.view_of(), path)?
+                .FlatGeobuf => terrio.parse_flatgeobuf_bytes(raw.view_of(), path)?
+                .GeoPackage => parse_geopackage_bytes(raw.view_of(), path)?
+                .GeoJson => {
+                    let txt = std.text.from_utf8(raw) catch {
+                        std.Malformed { .. } => fail terrio.TerrioError.Format { message: "GeoJSON is not valid UTF-8" }
+                    }
+                    terrio.parse_geojson(txt, path)?
+                }
+                .Csv => {
+                    let txt = std.text.from_utf8(raw) catch {
+                        std.Malformed { .. } => fail terrio.TerrioError.Format { message: "CSV is not valid UTF-8" }
+                    }
+                    terrio.parse_csv_layer(txt, path)?
+                }
+                .Kml => {
+                    let txt = std.text.from_utf8(raw) catch {
+                        std.Malformed { .. } => fail terrio.TerrioError.Format { message: "KML is not valid UTF-8" }
+                    }
+                    terrio.parse_kml_layer(txt, path)?
+                }
+                .Gml => {
+                    let txt = std.text.from_utf8(raw) catch {
+                        std.Malformed { .. } => fail terrio.TerrioError.Format { message: "GML is not valid UTF-8" }
+                    }
+                    terrio.parse_gml_layer(txt, path)?
+                }
+                _ => fail terrio.TerrioError.Unsupported { feature: "remote format ${terrio.FormatId.name(fmt)}" }
+            }
+        } else {
+            read_any_vector_file(path)?
+        }
+        return format_vector_info(path, fmt, byte_size, layer)
+    }
+    format_dataset_info(terrio.DatasetInfo {
+        path: path.clone()
+        format: fmt
+        kind: terrio.FormatId.driver_kind(fmt)
+        byte_size
+    })
+}
+
+priv fn mcp_call_tool(name: str, args_cur: Option<std.json.Cursor>) -> str needs { std.sys.Fs, http.Client } {
+    if name == "terrio_formats" {
+        return mcp_tool_result(format_list_text(), false)
+    }
+    let .Some(ac) = args_cur else {
+        return mcp_tool_result("missing arguments object for tool `$name`", true)
+    }
+    if name == "terrio_crs_info" {
+        let spec = (try ac.opt_str("spec")).ok() ?? .None
+        let .Some(sp) = spec else {
+            return mcp_tool_result("missing required string parameter `spec`", true)
+        }
+        let info = try {
+            let c = terrio_crs.Crs.parse(sp)?
+            terrio_crs.format_crs_info(c)
+        } catch {
+            e => return mcp_tool_result("CRS error: $e", true)
+        }
+        return mcp_tool_result(info, false)
+    }
+    if name == "terrio_crs_transform" {
+        let src_opt = (try ac.opt_str("src")).ok() ?? .None
+        let dst_opt = (try ac.opt_str("dst")).ok() ?? .None
+        let x_opt = (try ac.opt_f64("x")).ok() ?? .None
+        let y_opt = (try ac.opt_f64("y")).ok() ?? .None
+        let z_opt = (try ac.opt_f64("z")).ok() ?? .None
+        let .Some(src) = src_opt else { return mcp_tool_result("missing `src` CRS", true) }
+        let .Some(dst) = dst_opt else { return mcp_tool_result("missing `dst` CRS", true) }
+        let .Some(x) = x_opt else { return mcp_tool_result("missing numeric `x`", true) }
+        let .Some(y) = y_opt else { return mcp_tool_result("missing numeric `y`", true) }
+        let out = try {
+            let tf = terrio.make_transform(src, dst)?
+            terrio.validate_crs_coord(tf, x, y)?
+            if z_opt is .Some(z) {
+                let p3 = terrio_crs.Transform.transform_3d(tf, x, y, z) catch {
+                    e => fail terrio.TerrioError.Crs { message: e.message.clone() }
+                }
+                let sx = fmt_f64_trim(p3.x, 8)
+                let sy = fmt_f64_trim(p3.y, 8)
+                let sz = fmt_f64_trim(p3.z, 6)
+                "x=$sx y=$sy z=$sz"
+            } else {
+                let p2 = terrio_crs.Transform.transform_2d(tf, x, y) catch {
+                    e => fail terrio.TerrioError.Crs { message: e.message.clone() }
+                }
+                let sx = fmt_f64_trim(p2.x, 8)
+                let sy = fmt_f64_trim(p2.y, 8)
+                "x=$sx y=$sy"
+            }
+        } catch {
+            e => return mcp_tool_result("transform error: $e", true)
+        }
+        return mcp_tool_result(out, false)
+    }
+    if name == "terrio_wkt_metrics" {
+        let wkt_opt = (try ac.opt_str("wkt")).ok() ?? .None
+        let .Some(wkt) = wkt_opt else { return mcp_tool_result("missing `wkt` string", true) }
+        let out = try {
+            let g = terrio.parse_wkt_geom(wkt)?
+            let area = fmt_f64_trim(terrio.Geometry.area(g), 8)
+            let len = fmt_f64_trim(terrio.Geometry.length(g), 8)
+            let valid = if terrio.Geometry.is_valid(g) { "true" } else { "false" }
+            let gtype = terrio.Geometry.type_name(g)
+            let s = "Type:   $gtype\nValid:  $valid\nArea:   $area\nLength: $len\n"
+            if terrio.Geometry.bounds(g) is .Some(b) {
+                let b0 = fmt_f64_trim(b.min_x, 6)
+                let b1 = fmt_f64_trim(b.min_y, 6)
+                let b2 = fmt_f64_trim(b.max_x, 6)
+                let b3 = fmt_f64_trim(b.max_y, 6)
+                s.push("Bounds: [$b0, $b1, $b2, $b3]\n")
+            }
+            if terrio.Geometry.centroid(g) is .Some(cp) {
+                let cx = fmt_f64_trim(cp.x, 6)
+                let cy = fmt_f64_trim(cp.y, 6)
+                s.push("Centroid: ($cx, $cy)\n")
+            }
+            s
+        } catch {
+            e => return mcp_tool_result("WKT error: $e", true)
+        }
+        return mcp_tool_result(out, false)
+    }
+    if name == "terrio_info" {
+        let p_opt = (try ac.opt_str("path")).ok() ?? .None
+        let .Some(p) = p_opt else { return mcp_tool_result("missing `path` string", true) }
+        let info = mcp_inspect_path(p) catch {
+            e => return mcp_tool_result("info error: $e", true)
+        }
+        return mcp_tool_result(info, false)
+    }
+    if name == "terrio_convert" {
+        let src_opt = (try ac.opt_str("src")).ok() ?? .None
+        let dst_opt = (try ac.opt_str("dst")).ok() ?? .None
+        let cog = ((try ac.opt_bool("cog")).ok() ?? .None) ?? false
+        let .Some(src) = src_opt else { return mcp_tool_result("missing `src` path", true) }
+        let .Some(dst) = dst_opt else { return mcp_tool_result("missing `dst` path", true) }
+        let msg = try {
+            let src_info = terrio.probe_dataset(src)?
+            if src_info.format is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .GeoPackage {
+                let layer = read_any_vector_file(src)?
+                write_any_vector_file(dst, layer)?
+                "Converted ${layer.features.len()} features from $src to $dst"
+            } else {
+                let buf = terrio.read_geotiff_file(src)?
+                let opts = if cog {
+                    terrio.GeoTiffWriteOptions { cog: true, tiled: true, ..terrio.GeoTiffWriteOptions.default() }
+                } else {
+                    terrio.GeoTiffWriteOptions.default()
+                }
+                terrio.write_geotiff_file(dst, buf, opts)?
+                "Converted ${buf.width}x${buf.height} (${buf.band_count} bands) from $src to $dst"
+            }
+        } catch {
+            e => return mcp_tool_result("convert error: $e", true)
+        }
+        return mcp_tool_result(msg, false)
+    }
+    mcp_tool_result("unknown tool `$name`", true)
+}
+
+/// Process a single newline-delimited JSON-RPC 2.0 MCP message.
+/// Returns `.None` for notifications (requests with no `id` or `notifications/*`).
+pub fn handle_mcp_request(line: str) -> Option<str> needs { std.sys.Fs, http.Client } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !((try root.kind()) is .Ok(.Object)) {
+        return .Some(mcp_err_resp("null", -32700, "Parse error: expected JSON object"))
+    }
+    let has_id = false
+    let id_raw = "null"
+    if (try root.get_field("id")) is .Ok(.Some(id_c)) {
+        has_id = true
+        if (try id_c.raw()) is .Ok(rb) && rb.len() > 0 {
+            let rv: Vec<u8> = Vec.with_capacity(rb.len())
+            rv.push_bytes(rb)
+            if (try std.text.from_utf8(rv)) is .Ok(rs) {
+                id_raw = rs
+            }
+        }
+    }
+    let method_opt = (try root.opt_str("method")).ok() ?? .None
+    let .Some(method) = method_opt else {
+        if !has_id { return .None }
+        return .Some(mcp_err_resp(id_raw, -32600, "Invalid Request: missing method"))
+    }
+    // Notifications do not receive responses
+    if !has_id || method.starts_with("notifications/") {
+        return .None
+    }
+    if method == "initialize" {
+        let ver = mcp_json_esc(terrio.VERSION)
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"terrio-blood\",\"version\":$ver}}"
+        return .Some(mcp_ok_resp(id_raw, res))
+    }
+    if method == "ping" {
+        return .Some(mcp_ok_resp(id_raw, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(mcp_ok_resp(id_raw, mcp_tools_list_json()))
+    }
+    if method == "tools/call" {
+        let params_opt = (try root.get_field("params")).ok() ?? .None
+        let .Some(params) = params_opt else {
+            return .Some(mcp_err_resp(id_raw, -32602, "Invalid params: missing params object"))
+        }
+        let tname_opt = (try params.opt_str("name")).ok() ?? .None
+        let .Some(tname) = tname_opt else {
+            return .Some(mcp_err_resp(id_raw, -32602, "Invalid params: missing tool name"))
+        }
+        let args_cur = (try params.get_field("arguments")).ok() ?? .None
+        let res = mcp_call_tool(tname, args_cur)
+        return .Some(mcp_ok_resp(id_raw, res))
+    }
+    .Some(mcp_err_resp(id_raw, -32601, "Method not found: $method"))
+}
+
+/// Run the newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
+pub fn run_mcp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Client } {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        return write_out("terrio mcp: run pure-Blood Model Context Protocol (MCP 2024-11-05) stdio JSON-RPC server\n")
+    }
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let next_opt = reader.next_line() catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .BrokenPipe { return 0 }
+                std.sys.Stdio.eprintln("mcp io error: $kind")
+                return 1
+            }
+            std.Malformed { .. } => {
+                let err_line = "${mcp_err_resp("null", -32700, "Parse error: invalid UTF-8")}\n"
+                if write_out(err_line) != 0 { return 1 }
+                continue
+            }
+            std.io.TooLong { .. } => {
+                let err_line = "${mcp_err_resp("null", -32700, "Parse error: line exceeds maximum length")}\n"
+                if write_out(err_line) != 0 { return 1 }
+                continue
+            }
+        }
+        let .Some(line) = next_opt else { break }
+        if handle_mcp_request(line) is .Some(resp) {
+            if write_out("$resp\n") != 0 {
+                return 1
+            }
+        }
+    }
+    0
+}

@@ -45,10 +45,9 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 - [x] Block-cached HTTP/HTTPS, S3, GCS, and Azure Blob Virtual Filesystem (`crates/terrio_cli/src/vfs.blood` using `http`, `tls`, and `cache.Lru`) + remote `terrio info <URL>`
 - [x] STAC 1.0/1.1 Item and ItemCollection parser (`crates/terrio/src/stac.blood`) + `terrio stac info` and live `terrio stac search`
 
-## Phase 5: Interfaces & Ecosystem (In Progress)
+## Phase 5: Interfaces & Ecosystem (Done)
 
-- [x] Expanded zero-import browser WebAssembly bindings (`wasm/`: magic detection, EPSG point/bounds transforms, WKT metrics, GeoTIFF/COG probe, GeoJSON summary) and interactive web playground (`web/terrio.js`, `web/index.html`)
-- [x] Built-in benchmark suite (`terrio bench`) and cross-verification against Rust `terrio` v0.16.1
-- [x] Complete Zensical documentation site (`blood.terrio.dev`: CLI, formats, WebAssembly, architecture, roadmap)
-- [ ] MCP server (`mcp`) for AI agent geospatial inspection and conversion
-- [ ] Expanded GDAL conformance test matrix
+- [x] Expanded zero-import browser WebAssembly bindings (`wasm/`: magic detection, EPSG point/bounds transforms, WKT metrics, GeoTIFF/COG probe, GeoJSON summary) and live interactive web playground deployed on [blood.terrio.dev/playground/](https://blood.terrio.dev/playground/) (`web/terrio.js`, `web/index.html`, built in `.github/workflows/docs.yml`)
+- [x] Pure-Blood Model Context Protocol (MCP 2024-11-05) stdio JSON-RPC 2.0 server (`terrio mcp` in `crates/terrio_cli/src/mcp_cmd.blood`) exposing `terrio_formats`, `terrio_crs_info`, `terrio_crs_transform`, `terrio_wkt_metrics`, `terrio_info`, and `terrio_convert`
+- [x] Built-in benchmark suite (`terrio bench`) plus end-to-end conformance and side-by-side benchmark harness (`scripts/benchmark_compare.sh`, `docs/benchmarks.md`) cross-verified against Rust `terrio`
+- [x] Complete Zensical documentation site (`blood.terrio.dev`: CLI, formats, WebAssembly, live playground, benchmarks, architecture, roadmap)
