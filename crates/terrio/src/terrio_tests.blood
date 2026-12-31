@@ -128,6 +128,11 @@ test "CRS point, bounds, raster bounds, and VectorLayer reprojection via terrio_
     let .Some(b) = VectorLayer.bounds(l93) else { assert false; return }
     assert_near(b.min_x, 652469.0227091359, 1e-3)
     assert_near(b.min_y, 6862035.259420079, 1e-3)
+
+    // Geographic latitude domain check: 80 deg succeeds, 100 deg fails.
+    let lat80 = reproject_point("EPSG:4326", "EPSG:3857", Point2 { x: 0.0, y: 80.0 })?
+    assert std.f64.is_finite(lat80.y) && lat80.y > 0.0
+    assert (try reproject_point("EPSG:4326", "EPSG:3857", Point2 { x: 0.0, y: 100.0 })).is_err()
 }
 
 test "GeoTIFF/COG write and read round-trip (DEFLATE, ZSTD, tiled COG, stats, clip, resample, warp)" {
@@ -202,4 +207,22 @@ test "GeoTIFF/COG write and read round-trip (DEFLATE, ZSTD, tiled COG, stats, cl
     let wb = RasterBuffer.bounds(warped)
     assert wb.min_x < -13_600_000.0 && wb.max_x > -13_500_000.0
     assert_near(warped.data[4 * 8 + 4], 44.0, 4.0)
+
+    // Metadata-only reader avoids pixel allocation while matching dimensions and CRS.
+    let meta = read_geotiff_meta_bytes(cog_bytes.view_of())?
+    assert meta.width == 8 && meta.height == 8 && meta.data.len() == 0
+    assert meta.crs_spec == .Some("EPSG:4326")
+
+    // Signed I64 GeoTIFF round-trip preserves negative pixel values.
+    let i64_vals: Vec<f64> = [-42.0, 0.0, 123456.0, -999999.0]
+    let i64_buf = RasterBuffer {
+        width: 2, height: 2, band_count: 1, pixel_type: .I64,
+        compression: 1, is_tiled: false, tile_width: 0, tile_length: 0,
+        is_bigtiff: false, overview_count: 0, transform: gt,
+        crs_spec: .Some("EPSG:4326"), nodata: .None, data: i64_vals,
+    }
+    let i64_bytes = write_geotiff_bytes(i64_buf, GeoTiffWriteOptions.default())?
+    let i64_rt = read_geotiff_bytes(i64_bytes.view_of())?
+    assert_near(i64_rt.data[0], -42.0, 1e-6)
+    assert_near(i64_rt.data[3], -999999.0, 1e-6)
 }

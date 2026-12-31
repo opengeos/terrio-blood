@@ -45,7 +45,7 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let fmt = terrio.detect_format(path, raw.view_of())
     if fmt is .GeoTiff | .BigTiff {
         let out = try {
-            let buf = terrio.read_geotiff_bytes(raw.view_of())?
+            let buf = terrio.read_geotiff_meta_bytes(raw.view_of())?
             let cog = terrio.validate_cog_bytes(raw.view_of())?
             format_geotiff_info(path, raw.len(), buf, cog)
         } catch {
@@ -148,6 +148,10 @@ pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs }
                     std.sys.Stdio.eprintln("error: invalid tile size `${args[i + 1]}`")
                     return 2
                 }
+            }
+            if ts < 16 || ts % 16 != 0 {
+                std.sys.Stdio.eprintln("error: --tile-size must be a multiple of 16 >= 16, got $ts")
+                return 2
             }
             opts = terrio.GeoTiffWriteOptions { tile_size: ts, tiled: true, ..opts }
             i += 2
