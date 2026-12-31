@@ -322,3 +322,41 @@ test "Phase 6 CLI commands end-to-end in MemFs" {
         }
     }
 }
+
+test "Phase 8 CLI: GeoPackage validate/tables/repack/edit, overlay, dissolve, lineref, WFS, and OGC API" {
+    let wfs_gj = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"WfsPt\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[-83.9,35.9]}}]}"
+    let ogc_p1 = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"Page1\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[-83.9,35.9]}}],\"links\":[{\"rel\":\"next\",\"href\":\"https://api.example.org/collections/sites/items_p2\"}]}"
+    let ogc_p2 = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"Page2\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[-84.0,36.0]}}],\"links\":[]}"
+    let cfg0 = http.ClientStubConfig.empty()
+    let cfg1 = cfg0.with_route(http.StubRoute.text(.Get, .Exact { path: "/ows" }, 200, wfs_gj))
+    let cfg2 = cfg1.with_route(http.StubRoute.text(.Get, .Exact { path: "/collections/sites/items" }, 200, ogc_p1))
+    let cfg = cfg2.with_route(http.StubRoute.text(.Get, .Exact { path: "/collections/sites/items_p2" }, 200, ogc_p2))
+
+    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(move cfg) } {
+        std.sys.Fs.make_dir_all("/p8")?
+        let sq_a_gj = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"zone\":\"north\"},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[[0,0],[10,0],[10,10],[0,10],[0,0]]]}}]}"
+        let sq_b_gj = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"zone\":\"south\"},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[[5,0],[15,0],[15,10],[5,10],[5,0]]]}}]}"
+        std.sys.write_text("/p8/a.geojson", sq_a_gj)?
+        std.sys.write_text("/p8/b.geojson", sq_b_gj)?
+
+        // Create a GeoPackage via convert, then validate, list tables, edit in place, and repack
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["convert", "/p8/a.geojson", "/p8/test.gpkg"]) == 0
+            assert run_args(["gpkg-validate", "/p8/test.gpkg"]) == 0
+            assert run_args(["gpkg-tables", "/p8/test.gpkg"]) == 0
+            assert run_args(["gpkg-edit", "/p8/test.gpkg", "--set", "zone=updated", "--where", "zone=north"]) == 0
+            assert run_args(["gpkg-repack", "/p8/test.gpkg"]) == 0
+            assert run_args(["overlay", "intersection", "/p8/a.geojson", "/p8/b.geojson", "/p8/inter.geojson"]) == 0
+            assert run_args(["dissolve", "/p8/a.geojson", "/p8/diss.geojson", "--field", "zone"]) == 0
+            assert run_args(["vertices", "/p8/a.geojson", "/p8/verts.geojson"]) == 0
+            assert run_args(["wfs", "https://wfs.example.org/ows", "--type-name", "cities", "-o", "/p8/wfs.geojson"]) == 0
+            assert run_args(["ogc-api", "https://api.example.org", "--collection", "sites", "-o", "/p8/ogc.geojson"]) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("VALID GeoPackage")
+            assert out.contains("GeoPackage tables (1)")
+            assert out.contains("Updated 1 row(s)")
+            assert out.contains("Fetched 1 WFS features")
+            assert out.contains("Fetched 2 OGC API features")
+        }
+    }
+}

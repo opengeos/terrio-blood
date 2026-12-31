@@ -219,6 +219,58 @@ pub fn read_vector_file(path: str) -> VectorLayer needs { std.sys.Fs } fails { T
             }
             parse_gml_layer(txt, path)?
         }
+        .Gpx => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "GPX file is not valid UTF-8" }
+            }
+            parse_gpx_layer(txt, path)
+        }
+        .TopoJson => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "TopoJSON file is not valid UTF-8" }
+            }
+            parse_topojson_layer(txt, path)?
+        }
+        .EsriJson => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "EsriJSON file is not valid UTF-8" }
+            }
+            parse_esrijson_layer(txt, path)?
+        }
+        .EsriPbf => parse_esripbf_bytes(raw.view_of(), path)?
+        .Osm => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "OSM XML file is not valid UTF-8" }
+            }
+            parse_osm_xml_layer(txt, path)
+        }
+        .OsmPbf => parse_osm_pbf_bytes(raw.view_of(), path)?
+        .MapInfo => {
+            let mif_txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "MapInfo MIF is not valid UTF-8" }
+            }
+            let mid_opt: Option<str> = try std.sys.Fs.read_text(rd_replace_ext(path, ".mid"))
+            parse_mapinfo_mif_mid(mif_txt, mid_opt ?? "", path)
+        }
+        .CityJson => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "CityJSON is not valid UTF-8" }
+            }
+            parse_cityjson_layer(txt, path)?
+        }
+        .CityGml => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "CityGML is not valid UTF-8" }
+            }
+            parse_citygml_layer(txt, path)
+        }
+        .Dxf => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "DXF is not valid UTF-8" }
+            }
+            parse_dxf_layer(txt, path)
+        }
+        .Xlsx => parse_xlsx_bytes(raw.view_of(), path)?
         _ => fail TerrioError.Unsupported { feature: "vector driver for ${FormatId.name(fmt)}" }
     }
 }
@@ -260,6 +312,86 @@ pub fn write_vector_file(path: str, layer: VectorLayer) needs { std.sys.Fs } fai
         let text = to_gml_layer(layer)
         std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
             std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write GML file: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".gpx") {
+        let text = to_gpx_layer(layer)
+        std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write GPX file: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".topojson") {
+        let text = to_topojson_layer(layer)
+        std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write TopoJSON file: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".esrijson") {
+        let text = to_esrijson_layer(layer)
+        std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write EsriJSON file: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".esripbf") {
+        let bytes = to_esripbf_bytes(layer)
+        std.sys.Fs.write(path, bytes) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write EsriPBF file: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".osm.pbf") {
+        let bytes = to_osm_pbf_bytes(layer)
+        std.sys.Fs.write(path, bytes) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write OSM PBF file: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".osm") {
+        let text = to_osm_xml_layer(layer)
+        std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write OSM XML file: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".mif") || lower.ends_with(".tab") {
+        let (mif, mid) = to_mapinfo_mif_mid(layer)
+        std.sys.Fs.write(path, std.bytes.of_str(mif)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write MapInfo MIF: $kind" }
+        }
+        std.sys.Fs.write(rd_replace_ext(path, ".mid"), std.bytes.of_str(mid)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write MapInfo MID: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".city.json") || lower.ends_with(".cityjson") {
+        let text = to_cityjson_layer(layer)
+        std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write CityJSON: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".citygml") {
+        let text = to_citygml_layer(layer)
+        std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write CityGML: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".dxf") {
+        let text = to_dxf_layer(layer)
+        std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write DXF: $kind" }
+        }
+        return
+    }
+    if lower.ends_with(".xlsx") {
+        let bytes = to_xlsx_bytes(layer)?
+        std.sys.Fs.write(path, bytes) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write XLSX: $kind" }
         }
         return
     }

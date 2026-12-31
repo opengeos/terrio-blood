@@ -81,6 +81,10 @@ pub fn detect_format_bytes(buf: [u8]) -> FormatId {
         if buf[0] == 'E' && buf[1] == 'N' && buf[2] == 'V' && buf[3] == 'I' {
             return .Envi
         }
+        // ZIP / OOXML XLSX archive ("PK\x03\x04")
+        if buf[0] == 'P' && buf[1] == 'K' && buf[2] == 3 && buf[3] == 4 {
+            return .Xlsx
+        }
     }
     // FlatGeobuf: "fgb\x03fgb\x00" (or version byte)
     let fgb_sig: [u8; 3] = ['f', 'g', 'b']
@@ -117,6 +121,15 @@ pub fn detect_format_bytes(buf: [u8]) -> FormatId {
             let lo = std.text.ascii_lower_str(head_str)
             if lo.contains("<kml") || lo.contains("opengis.net/kml") {
                 return .Kml
+            }
+            if lo.contains("<gpx") || lo.contains("topografix.com/gpx") {
+                return .Gpx
+            }
+            if lo.contains("<osm") {
+                return .Osm
+            }
+            if lo.contains("citygml") || lo.contains("<core:citymodel") {
+                return .CityGml
             }
             if lo.contains("opengis.net/gml") || lo.contains("<gml:") || lo.contains("<wfs:featurecollection") {
                 return .Gml
@@ -174,6 +187,28 @@ pub fn detect_format_path(path: str) -> FormatId {
         .Xyz
     } else if lower.ends_with(".vrt") {
         .Vrt
+    } else if lower.ends_with(".topojson") {
+        .TopoJson
+    } else if lower.ends_with(".esrijson") {
+        .EsriJson
+    } else if lower.ends_with(".esripbf") || lower.ends_with(".pbf.esri") {
+        .EsriPbf
+    } else if lower.ends_with(".city.json") || lower.ends_with(".cityjson") {
+        .CityJson
+    } else if lower.ends_with(".citygml") {
+        .CityGml
+    } else if lower.ends_with(".gpx") {
+        .Gpx
+    } else if lower.ends_with(".osm.pbf") {
+        .OsmPbf
+    } else if lower.ends_with(".osm") {
+        .Osm
+    } else if lower.ends_with(".mif") || lower.ends_with(".tab") {
+        .MapInfo
+    } else if lower.ends_with(".dxf") {
+        .Dxf
+    } else if lower.ends_with(".xlsx") {
+        .Xlsx
     } else if lower.ends_with(".geojson") || lower.ends_with(".geojsonl") || lower.ends_with(".json") {
         .GeoJson
     } else if lower.ends_with(".gpkg") {
@@ -214,6 +249,9 @@ pub fn detect_format(path: str, head: [u8]) -> FormatId {
     }
     if by_magic is .GeoPackage && by_ext is .MbTiles {
         return .MbTiles
+    }
+    if by_magic is .GeoJson && (by_ext is .TopoJson | .EsriJson | .CityJson) {
+        return by_ext
     }
     if !(by_magic is .Unknown) {
         return by_magic
@@ -261,6 +299,17 @@ pub fn known_formats() -> Vec<FormatId> {
         .FlatGeobuf,
         .Kml,
         .Gml,
+        .Gpx,
+        .TopoJson,
+        .EsriJson,
+        .EsriPbf,
+        .Osm,
+        .OsmPbf,
+        .MapInfo,
+        .CityJson,
+        .CityGml,
+        .Dxf,
+        .Xlsx,
         .MbTiles,
         .Las,
         .Laz,

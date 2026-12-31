@@ -33,6 +33,18 @@ priv fn usage_text() -> str {
       terrio raster-tile <S> <D>  Generate Web Mercator XYZ/TMS raster tiles (`--zoom`, `--tile-size`, `--tms`)
       terrio raster-retile <S> D  Retile raster into overlapping grid tiles (`--tile-width`, `--tile-height`, `--overlap`)
       terrio tile-index <IN...>   Create vector footprint tile index (`-o <OUT>`)
+      terrio overlay <OP> <A> <B> D Polygon overlay (clip, intersection, union, difference)
+      terrio dissolve <SRC> <DST> Dissolve polygons (`--field NAME`)
+      terrio spatial-join <L> <R> D Spatial join (`--predicate intersects|contains|within|nearest`, `--left`)
+      terrio singlepart <SRC> <DST> Explode multipart geometries and collections into singlepart features
+      terrio vertices <SRC> <DST> Extract all geometry vertices as Point features
+      terrio lineref <MODE> <SRC> Linear referencing (`locate`, `interpolate`, `substring`)
+      terrio gpkg-validate <PATH> Validate OGC GeoPackage schema and geometry blobs
+      terrio gpkg-tables <PATH>   List registered GeoPackage tables and row counts
+      terrio gpkg-repack <PATH>   Compact/vacuum a GeoPackage file (`[-o OUT]`)
+      terrio gpkg-edit <PATH>     Edit GeoPackage layers in place (`--add-geojson`, `--delete-where`, `--set`, `--drop-table`, `--rename-to`)
+      terrio wfs <URL> ...        Fetch features from a WFS 2.0 endpoint (`--type-name`, `--bbox`, `--count`, `-o`)
+      terrio ogc-api <URL> ...    Fetch features from an OGC API Features endpoint (`--collection`, `--bbox`, `--limit`, `-o`)
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
       terrio stac info <FILE|URL> Inspect a STAC Item or FeatureCollection JSON
       terrio stac search <URL>    Query a STAC API endpoint (`--collections`, `--bbox`, `--datetime`, `--limit`)
@@ -178,6 +190,42 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     if cmd == "tile-index" {
         return run_tile_index_cmd(sub_args)
+    }
+    if cmd == "overlay" {
+        return run_overlay_cmd(sub_args)
+    }
+    if cmd == "dissolve" {
+        return run_dissolve_cmd(sub_args)
+    }
+    if cmd == "spatial-join" {
+        return run_spatial_join_cmd(sub_args)
+    }
+    if cmd == "singlepart" {
+        return run_singlepart_cmd(sub_args)
+    }
+    if cmd == "vertices" {
+        return run_vertices_cmd(sub_args)
+    }
+    if cmd == "lineref" {
+        return run_lineref_cmd(sub_args)
+    }
+    if cmd == "gpkg-validate" {
+        return run_gpkg_validate_cmd(sub_args)
+    }
+    if cmd == "gpkg-tables" {
+        return run_gpkg_tables_cmd(sub_args)
+    }
+    if cmd == "gpkg-repack" {
+        return run_gpkg_repack_cmd(sub_args)
+    }
+    if cmd == "gpkg-edit" {
+        return run_gpkg_edit_cmd(sub_args)
+    }
+    if cmd == "wfs" {
+        return run_wfs_cmd(sub_args)
+    }
+    if cmd == "ogc-api" {
+        return run_ogc_api_cmd(sub_args)
     }
     if cmd == "cog" {
         return run_cog_cmd(sub_args)
