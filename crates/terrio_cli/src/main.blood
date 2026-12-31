@@ -50,6 +50,16 @@ priv fn usage_text() -> str {
       terrio pc-filter <S> <D>    Filter/thin point clouds (`--bounds`, `--min-z`, `--max-z`, `--class`, `--voxel-size`)
       terrio pc-grid <S> <D>      Grid point cloud to GeoTIFF (`--resolution`, `--stat min|max|mean|idw|count`)
       terrio pc-query <SRC> ...   Spatial query point cloud via COPC octree, KD-tree, or VPC (`--bounds`, `--point`, `--radius`, `--knn`)
+      terrio mdinfo <PATH>        Inspect NetCDF-3/4, HDF5, HDF4, GRIB2, or Zarr v2/v3 multidimensional stores
+      terrio mdread <PATH> ...    Slice/transpose N-D array (`--var`, `--slice`, `--transpose`, `-o`)
+      terrio mdconvert <S> <D>    Convert between NetCDF-4/HDF5, HDF4, GRIB2, and Zarr v3 (`--codec`)
+      terrio mdmosaic <IN...>     Mosaic N-D datasets along a named dimension (`--dim`, `-o`)
+      terrio mdcreate <DST> ...   Create an N-D multidimensional dataset (`--shape`, `--dims`, `--fill`)
+      terrio mdwrite <DST> ...    Write values into an N-D dataset (`--shape`, `--values`, `--dims`)
+      terrio mdappend <DST> ...   Append slices along a named dimension (`--from`, `--dim`)
+      terrio hsinfo <PATH>        Inspect hyperspectral ENVI cube wavelength metadata
+      terrio hsextract <S> ...    Extract spectral bands, wavelength range, or pixel spectrum (`-o`)
+      terrio hsexport <S> <D>     Export hyperspectral RGB composite or spectral index (`--mode rgb|ndvi|ndwi|nbr|ndre`)
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
       terrio stac info <FILE|URL> Inspect a STAC Item or FeatureCollection JSON
       terrio stac search <URL>    Query a STAC API endpoint (`--collections`, `--bbox`, `--datetime`, `--limit`)
@@ -246,6 +256,36 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     if cmd == "pc-query" {
         return run_pc_query_cmd(sub_args)
+    }
+    if cmd == "mdinfo" {
+        return run_mdinfo_cmd(sub_args)
+    }
+    if cmd == "mdread" {
+        return run_mdread_cmd(sub_args)
+    }
+    if cmd == "mdconvert" {
+        return run_mdconvert_cmd(sub_args)
+    }
+    if cmd == "mdmosaic" {
+        return run_mdmosaic_cmd(sub_args)
+    }
+    if cmd == "mdcreate" {
+        return run_mdcreate_cmd(sub_args)
+    }
+    if cmd == "mdwrite" {
+        return run_mdwrite_cmd(sub_args)
+    }
+    if cmd == "mdappend" {
+        return run_mdappend_cmd(sub_args)
+    }
+    if cmd == "hsinfo" {
+        return run_hsinfo_cmd(sub_args)
+    }
+    if cmd == "hsextract" {
+        return run_hsextract_cmd(sub_args)
+    }
+    if cmd == "hsexport" {
+        return run_hsexport_cmd(sub_args)
     }
     if cmd == "cog" {
         return run_cog_cmd(sub_args)

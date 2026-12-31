@@ -1,0 +1,514 @@
+// Multidimensional & Hyperspectral CLI subcommands:
+// `mdinfo`, `mdread`, `mdconvert`, `mdmosaic`, `mdcreate`, `mdwrite`, `mdappend`,
+// `hsinfo`, `hsextract`, `hsexport`.
+
+namespace terrio_cli
+
+priv fn md_parse_u64_csv(s: str, flag: str) -> Vec<u64> fails { terrio.TerrioError } {
+    let out: Vec<u64> = []
+    for tok in s.split(",") {
+        let t = tok.trim()
+        if t.is_empty() { continue }
+        let v: Option<u64> = try std.num.parse_u64(t)
+        let .Some(n) = v else {
+            fail terrio.TerrioError.InvalidArgument { message: "invalid integer in $flag: `$t`" }
+        }
+        out.push(n)
+    }
+    out
+}
+
+priv fn md_parse_f64_csv(s: str, flag: str) -> Vec<f64> fails { terrio.TerrioError } {
+    let out: Vec<f64> = []
+    for tok in s.split(",") {
+        let t = tok.trim()
+        if t.is_empty() { continue }
+        let v: Option<f64> = try std.num.parse_f64(t)
+        let .Some(x) = v else {
+            fail terrio.TerrioError.InvalidArgument { message: "invalid number in $flag: `$t`" }
+        }
+        out.push(x)
+    }
+    out
+}
+
+priv fn md_parse_str_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in s.split(",") {
+        let t = tok.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn md_read_group(path: str) -> terrio.MdGroup needs { std.sys.Fs } fails { terrio.TerrioError } {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".zarr") || low.ends_with(".zarr/") {
+        let arr = terrio.read_zarr_nd(path, "data")?
+        return terrio.MdGroup { name: "/", dims: arr.dims.clone(), arrays: [arr], subgroups: [], attrs: [] }
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: path.clone(), message: "read failed: $kind" }
+    }
+    let fmt = terrio.detect_format(path, raw.view_of())
+    match fmt {
+        .NetCdf => terrio.read_netcdf_group_bytes(raw.view_of())?
+        .Hdf5 => terrio.read_hdf5_bytes(raw.view_of())?
+        .Hdf4 => terrio.read_hdf4_bytes(raw.view_of())?
+        .Grib => {
+            let (g, _) = terrio.read_grib2_bytes(raw.view_of())?
+            g
+        }
+        _ => fail terrio.TerrioError.Unsupported { feature: "multidim read for ${terrio.FormatId.name(fmt)}" }
+    }
+}
+
+priv fn md_write_group(path: str, group: terrio.MdGroup, codec: str = "zstd") needs { std.sys.Fs } fails { terrio.TerrioError } {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".zarr") {
+        if group.arrays.len() == 0 {
+            fail terrio.TerrioError.InvalidArgument { message: "cannot write empty MdGroup to Zarr" }
+        }
+        let arr = group.arrays[0]
+        let shape = terrio.MdArray.shape(arr)
+        let inner: Vec<u64> = if codec == "sharded" {
+            let ic: Vec<u64> = []
+            for s in shape { ic.push(std.num.max(1u64, s / 2)) }
+            ic
+        } else { [] }
+        let real_codec = if codec == "sharded" { "zstd" } else { codec }
+        terrio.write_zarr_nd(path, arr, shape, real_codec, inner)?
+        return
+    }
+    let bytes: Vec<u8> = if low.ends_with(".hdf") || low.ends_with(".hdf4") || low.ends_with(".h4") {
+        terrio.write_hdf4_bytes(group)
+    } else if low.ends_with(".grib") || low.ends_with(".grib2") || low.ends_with(".grb2") {
+        if group.arrays.len() == 0 { fail terrio.TerrioError.InvalidArgument { message: "no array for GRIB2" } }
+        let bb = terrio.Bounds2 { min_x: -180.0, min_y: -90.0, max_x: 180.0, max_y: 90.0 }
+        terrio.write_grib2_bytes(group.arrays[0], bb, 16)?
+    } else {
+        terrio.write_hdf5_bytes(group, true)
+    }
+    std.sys.Fs.write(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: path.clone(), message: "write failed: $kind" }
+    }
+}
+
+priv fn md_find_array(group: terrio.MdGroup, var_opt: Option<str>) -> terrio.MdArray fails { terrio.TerrioError } {
+    if group.arrays.len() == 0 {
+        fail terrio.TerrioError.Format { message: "multidimensional dataset contains no arrays" }
+    }
+    if var_opt is .Some(vname) {
+        let found: Option<u64> = for i in 0u64..group.arrays.len() {
+            if group.arrays[i].name == vname { break .Some(i) }
+        } else { .None }
+        let .Some(idx) = found else {
+            fail terrio.TerrioError.InvalidArgument { message: "variable `$vname` not found" }
+        }
+        return group.arrays[idx].clone()
+    }
+    group.arrays[0].clone()
+}
+
+pub fn format_md_group_info(path: str, fmt_name: str, group: terrio.MdGroup) -> str {
+    let out = "Path:        $path\nFormat:      $fmt_name\nKind:        Multidim\nArrays:      ${group.arrays.len()}\n"
+    for arr in group.arrays {
+        let dstr = "("
+        for i in 0u64..arr.dims.len() {
+            if i > 0 { dstr.push(", ") }
+            dstr.push("${arr.dims[i].name}=${arr.dims[i].size}")
+        }
+        dstr.push(")")
+        out.push("  - ${arr.name}: $dstr ${arr.dtype} [${arr.data.len()} values]\n")
+    }
+    out
+}
+
+pub fn run_mdinfo_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio mdinfo <PATH>`")
+        return 2
+    }
+    let out = try {
+        let group = md_read_group(args[0])?
+        let fmt = terrio.detect_format_path(args[0])
+        format_md_group_info(args[0], terrio.FormatId.name(fmt), group)
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(out)
+}
+
+priv fn md_parse_slice_spec(spec: str, arr: terrio.MdArray) -> Vec<(u64, u64, u64)> fails { terrio.TerrioError } {
+    let parts: Vec<str> = []
+    for p in spec.split(",") { parts.push(p.trim().clone()) }
+    if parts.len() != arr.dims.len() {
+        fail terrio.TerrioError.InvalidArgument { message: "--slice requires ${arr.dims.len()} comma-separated ranges" }
+    }
+    let ranges: Vec<(u64, u64, u64)> = []
+    for d in 0u64..parts.len() {
+        let p = parts[d]
+        let sz = arr.dims[d].size
+        if p == ":" || p == "*" {
+            ranges.push((0, sz, 1))
+        } else {
+            let segs: Vec<str> = []
+            for s in p.split(":") { segs.push(s.trim().clone()) }
+            if segs.len() == 1 {
+                let idx_o: Option<u64> = try std.num.parse_u64(segs[0])
+                let .Some(idx) = idx_o else { fail terrio.TerrioError.InvalidArgument { message: "bad slice index `$p`" } }
+                ranges.push((idx, idx + 1, 1))
+            } else {
+                let st: u64 = if segs[0].is_empty() { 0 } else {
+                    let v: Option<u64> = try std.num.parse_u64(segs[0])
+                    let .Some(n) = v else { fail terrio.TerrioError.InvalidArgument { message: "bad slice start `$p`" } }
+                    n
+                }
+                let sp: u64 = if segs[1].is_empty() { sz } else {
+                    let v: Option<u64> = try std.num.parse_u64(segs[1])
+                    let .Some(n) = v else { fail terrio.TerrioError.InvalidArgument { message: "bad slice stop `$p`" } }
+                    n
+                }
+                let step: u64 = if segs.len() >= 3 && !segs[2].is_empty() {
+                    let v: Option<u64> = try std.num.parse_u64(segs[2])
+                    let .Some(n) = v else { fail terrio.TerrioError.InvalidArgument { message: "bad slice step `$p`" } }
+                    n
+                } else { 1 }
+                ranges.push((st, sp, step))
+            }
+        }
+    }
+    ranges
+}
+
+pub fn run_mdread_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let var_opt: Option<str> = .None
+    let slice_opt: Option<str> = .None
+    let trans_opt: Option<str> = .None
+    let out_opt: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--var" && i + 1 < args.len() { var_opt = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--slice" && i + 1 < args.len() { slice_opt = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--transpose" && i + 1 < args.len() { trans_opt = .Some(args[i + 1].clone()); i += 2 }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len() { out_opt = .Some(args[i + 1].clone()); i += 2 }
+        else { pos.push(a.clone()); i += 1 }
+    }
+    if pos.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio mdread <PATH> [--var NAME] [--slice S0,S1,...] [--transpose P0,P1,...] [-o OUT.tif]`")
+        return 2
+    }
+    let msg = try {
+        let group = md_read_group(pos[0])?
+        let arr = md_find_array(group, var_opt)?
+        if slice_opt is .Some(sp) {
+            let ranges = md_parse_slice_spec(sp, arr)?
+            arr = terrio.MdArray.slice(arr, ranges)?
+        }
+        if trans_opt is .Some(tp) {
+            let perm = md_parse_u64_csv(tp, "--transpose")?
+            arr = terrio.MdArray.transpose(arr, perm)?
+        }
+        if out_opt is .Some(dst) {
+            let gt = terrio.GeoTransform.north_up(0.0, arr.dims[arr.dims.len() - 2].size.to_f64(), 1.0, 1.0)?
+            let r = terrio.MdArray.to_raster(arr, gt, .None)?
+            terrio.write_raster_file(dst, r)?
+            "Wrote ${arr.name} (${arr.data.len()} values) to $dst\n"
+        } else {
+            let sh = terrio.MdArray.shape(arr)
+            let s = "Variable: ${arr.name}\nShape:    ${sh.len()}D ["
+            for k in 0u64..sh.len() {
+                if k > 0 { s.push(", ") }
+                s.push("${arr.dims[k].name}=${sh[k]}")
+            }
+            s.push("]\nCount:    ${arr.data.len()}\n")
+            if arr.data.len() > 0 {
+                s.push("First:    ${fmt_f64_trim(arr.data[0], 6)}\n")
+            }
+            s
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(msg)
+}
+
+pub fn run_mdconvert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let codec = "zstd"
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--codec" && i + 1 < args.len() { codec = args[i + 1].clone(); i += 2 }
+        else { pos.push(a.clone()); i += 1 }
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio mdconvert <SRC> <DST> [--codec zstd|blosc|lz4|bz2|gzip|sharded]`")
+        return 2
+    }
+    let msg = try {
+        let group = md_read_group(pos[0])?
+        md_write_group(pos[1], group, codec)?
+        "Converted ${group.arrays.len()} array(s) from ${pos[0]} to ${pos[1]}\n"
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(msg)
+}
+
+pub fn run_mdmosaic_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let dim_name = "time"
+    let var_opt: Option<str> = .None
+    let out_opt: Option<str> = .None
+    let inputs: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--dim" && i + 1 < args.len() { dim_name = args[i + 1].clone(); i += 2 }
+        else if a == "--var" && i + 1 < args.len() { var_opt = .Some(args[i + 1].clone()); i += 2 }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len() { out_opt = .Some(args[i + 1].clone()); i += 2 }
+        else { inputs.push(a.clone()); i += 1 }
+    }
+    let .Some(dst) = out_opt else {
+        std.sys.Stdio.eprintln("error: usage `terrio mdmosaic <IN1> <IN2> ... --dim <DIM> [-var NAME] -o <DST>`")
+        return 2
+    }
+    let msg = try {
+        let arrs: Vec<terrio.MdArray> = []
+        for p in inputs {
+            let g = md_read_group(p)?
+            arrs.push(md_find_array(g, var_opt)?)
+        }
+        let merged = terrio.md_mosaic(arrs, dim_name)?
+        let out_g = terrio.MdGroup { name: "/", dims: merged.dims.clone(), arrays: [merged.clone()], subgroups: [], attrs: [] }
+        md_write_group(dst, out_g)?
+        "Mosaicked ${inputs.len()} datasets along `$dim_name` (${merged.data.len()} values) -> $dst\n"
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(msg)
+}
+
+pub fn run_mdcreate_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let vname = "data"
+    let shape_s = ""
+    let dims_s = ""
+    let fill = 0.0
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--var" && i + 1 < args.len() { vname = args[i + 1].clone(); i += 2 }
+        else if a == "--shape" && i + 1 < args.len() { shape_s = args[i + 1].clone(); i += 2 }
+        else if a == "--dims" && i + 1 < args.len() { dims_s = args[i + 1].clone(); i += 2 }
+        else if a == "--fill" && i + 1 < args.len() {
+            let fv: Option<f64> = try std.num.parse_f64(args[i + 1])
+            fill = fv ?? 0.0
+            i += 2
+        } else { pos.push(a.clone()); i += 1 }
+    }
+    if pos.len() != 1 || shape_s.is_empty() {
+        std.sys.Stdio.eprintln("error: usage `terrio mdcreate <DST> --shape D0,D1,... [--var NAME] [--dims d0,d1,...] [--fill V]`")
+        return 2
+    }
+    let msg = try {
+        let shape = md_parse_u64_csv(shape_s, "--shape")?
+        let dnames = md_parse_str_csv(dims_s)
+        let dims: Vec<terrio.MdDim> = []
+        for d in 0u64..shape.len() {
+            let dn = if d < dnames.len() { dnames[d].clone() } else { "dim_$d" }
+            dims.push(terrio.MdDim { name: dn, size: shape[d] })
+        }
+        let tot = terrio.md_total_elems(shape)?
+        let arr = terrio.MdArray { name: vname, dims: dims.clone(), dtype: .F32, data: Vec.filled(tot, fill), nodata: .Some(fill), attrs: [] }
+        md_write_group(pos[0], terrio.MdGroup { name: "/", dims, arrays: [arr], subgroups: [], attrs: [] })?
+        "Created multidimensional dataset ${pos[0]} ($tot elements)\n"
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(msg)
+}
+
+pub fn run_mdwrite_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let vname = "data"
+    let shape_s = ""
+    let dims_s = ""
+    let vals_s = ""
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--var" && i + 1 < args.len() { vname = args[i + 1].clone(); i += 2 }
+        else if a == "--shape" && i + 1 < args.len() { shape_s = args[i + 1].clone(); i += 2 }
+        else if a == "--dims" && i + 1 < args.len() { dims_s = args[i + 1].clone(); i += 2 }
+        else if a == "--values" && i + 1 < args.len() { vals_s = args[i + 1].clone(); i += 2 }
+        else { pos.push(a.clone()); i += 1 }
+    }
+    if pos.len() != 1 || shape_s.is_empty() || vals_s.is_empty() {
+        std.sys.Stdio.eprintln("error: usage `terrio mdwrite <DST> --shape D0,D1,... --values V0,V1,... [--var NAME] [--dims d0,d1,...]`")
+        return 2
+    }
+    let msg = try {
+        let shape = md_parse_u64_csv(shape_s, "--shape")?
+        let vals = md_parse_f64_csv(vals_s, "--values")?
+        let tot = terrio.md_total_elems(shape)?
+        if vals.len() != tot {
+            fail terrio.TerrioError.InvalidArgument { message: "value count ${vals.len()} != shape product $tot" }
+        }
+        let dnames = md_parse_str_csv(dims_s)
+        let dims: Vec<terrio.MdDim> = []
+        for d in 0u64..shape.len() {
+            let dn = if d < dnames.len() { dnames[d].clone() } else { "dim_$d" }
+            dims.push(terrio.MdDim { name: dn, size: shape[d] })
+        }
+        let arr = terrio.MdArray { name: vname, dims: dims.clone(), dtype: .F32, data: vals, nodata: .None, attrs: [] }
+        md_write_group(pos[0], terrio.MdGroup { name: "/", dims, arrays: [arr], subgroups: [], attrs: [] })?
+        "Wrote $tot values to ${pos[0]}\n"
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(msg)
+}
+
+pub fn run_mdappend_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let dim_name = "time"
+    let var_opt: Option<str> = .None
+    let src_opt: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--dim" && i + 1 < args.len() { dim_name = args[i + 1].clone(); i += 2 }
+        else if a == "--var" && i + 1 < args.len() { var_opt = .Some(args[i + 1].clone()); i += 2 }
+        else if a == "--from" && i + 1 < args.len() { src_opt = .Some(args[i + 1].clone()); i += 2 }
+        else { pos.push(a.clone()); i += 1 }
+    }
+    let .Some(src) = src_opt else {
+        std.sys.Stdio.eprintln("error: usage `terrio mdappend <DST> --from <SRC> --dim <DIM> [--var NAME]`")
+        return 2
+    }
+    if pos.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio mdappend <DST> --from <SRC> --dim <DIM> [--var NAME]`")
+        return 2
+    }
+    let msg = try {
+        let g1 = md_read_group(pos[0])?
+        let g2 = md_read_group(src)?
+        let a1 = md_find_array(g1, var_opt)?
+        let a2 = md_find_array(g2, var_opt)?
+        let merged = terrio.md_mosaic([a1, a2], dim_name)?
+        md_write_group(pos[0], terrio.MdGroup { name: "/", dims: merged.dims.clone(), arrays: [merged.clone()], subgroups: [], attrs: [] })?
+        "Appended $src along `$dim_name` into ${pos[0]} (total ${merged.data.len()} values)\n"
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(msg)
+}
+
+pub fn run_hsinfo_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio hsinfo <ENVI_PATH>`")
+        return 2
+    }
+    let out = try {
+        let cube = terrio.read_hyperspectral_envi(args[0])?
+        terrio.hs_info_summary(cube)
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(out)
+}
+
+pub fn run_hsextract_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let min_nm: Option<f64> = .None
+    let max_nm: Option<f64> = .None
+    let bands_s = ""
+    let pixel: Option<(u64, u64)> = .None
+    let out_opt: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--min-nm" && i + 1 < args.len() { min_nm = try std.num.parse_f64(args[i + 1]); i += 2 }
+        else if a == "--max-nm" && i + 1 < args.len() { max_nm = try std.num.parse_f64(args[i + 1]); i += 2 }
+        else if a == "--bands" && i + 1 < args.len() { bands_s = args[i + 1].clone(); i += 2 }
+        else if a == "--pixel" && i + 2 < args.len() {
+            let c_o: Option<u64> = try std.num.parse_u64(args[i + 1])
+            let r_o: Option<u64> = try std.num.parse_u64(args[i + 2])
+            if c_o is .Some(c) && r_o is .Some(r) { pixel = .Some((c, r)) }
+            i += 3
+        } else if (a == "-o" || a == "--output") && i + 1 < args.len() { out_opt = .Some(args[i + 1].clone()); i += 2 }
+        else { pos.push(a.clone()); i += 1 }
+    }
+    if pos.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio hsextract <SRC> (--pixel C R | --min-nm A --max-nm B | --bands 1,2,3) [-o DST]`")
+        return 2
+    }
+    let out = try {
+        let cube = terrio.read_hyperspectral_envi(pos[0])?
+        if pixel is .Some((c, r)) {
+            let prof = terrio.hs_spectral_profile(cube, c, r)?
+            let s = "wavelength_nm,value\n"
+            for (wl, v) in prof { s.push("${fmt_f64_trim(wl, 2)},${fmt_f64_trim(v, 6)}\n") }
+            if out_opt is .Some(dst) {
+                std.sys.Fs.write(dst, std.bytes.of_str(s)) catch {
+                    std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: dst, message: "write failed: $kind" }
+                }
+                "Wrote spectral profile (${prof.len()} bands) to $dst\n"
+            } else { s }
+        } else {
+            let sub = if !bands_s.is_empty() {
+                let b1 = md_parse_u64_csv(bands_s, "--bands")?
+                let b0: Vec<u64> = []
+                for b in b1 { if b > 0 { b0.push(b - 1) } }
+                terrio.hs_subset_band_indices(cube, b0)?
+            } else if min_nm is .Some(lo) && max_nm is .Some(hi) {
+                terrio.hs_subset_wavelengths(cube, lo, hi)?
+            } else {
+                fail terrio.TerrioError.InvalidArgument { message: "specify --pixel C R, --bands, or --min-nm/--max-nm" }
+            }
+            let .Some(dst) = out_opt else {
+                fail terrio.TerrioError.InvalidArgument { message: "band extraction requires -o <DST>" }
+            }
+            if std.text.ascii_lower_str(dst).ends_with(".tif") {
+                terrio.write_raster_file(dst, sub.raster)?
+            } else {
+                terrio.write_hyperspectral_envi(dst, sub)?
+            }
+            "Extracted ${sub.raster.band_count} band(s) to $dst\n"
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(out)
+}
+
+pub fn run_hsexport_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let mode = "rgb"
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--mode" && i + 1 < args.len() { mode = args[i + 1].clone(); i += 2 }
+        else { pos.push(a.clone()); i += 1 }
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio hsexport <SRC> <DST.tif> [--mode rgb|ndvi|ndwi|nbr|ndre]`")
+        return 2
+    }
+    let msg = try {
+        let cube = terrio.read_hyperspectral_envi(pos[0])?
+        let out_r = if std.text.ascii_lower_str(mode) == "rgb" {
+            terrio.hs_export_rgb(cube)?
+        } else {
+            terrio.hs_spectral_index(cube, mode)?
+        }
+        terrio.write_raster_file(pos[1], out_r)?
+        "Exported hyperspectral `$mode` (${out_r.width}x${out_r.height}, ${out_r.band_count} band(s)) to ${pos[1]}\n"
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(msg)
+}

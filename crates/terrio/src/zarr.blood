@@ -72,7 +72,7 @@ pub fn parse_zarr_v2_meta(text: str) -> ZarrMeta fails { TerrioError } {
     if (c.get_field("compressor") catch { e => fail TerrioError.Format { message: "Zarr v2 compressor error: $e" } }) is .Some(comp_c) {
         if (try comp_c.kind()) is .Ok(.Object) {
             codec = (try comp_c.str_or("id", "none")).ok() ?? "none"
-            if codec != "none" && codec != "zstd" && codec != "zlib" && codec != "gzip" {
+            if codec != "none" && codec != "zstd" && codec != "zlib" && codec != "gzip" && codec != "blosc" && codec != "lz4" && codec != "bz2" {
                 unsupported_codec = .Some(codec.clone())
             }
         }
@@ -127,7 +127,7 @@ pub fn parse_zarr_v3_meta(text: str) -> ZarrMeta fails { TerrioError } {
                         unsupported_codec = .Some("bytes(endian=$end_str)")
                     }
                 }
-            } else if nm == "zstd" || nm == "zlib" || nm == "gzip" {
+            } else if nm == "zstd" || nm == "zlib" || nm == "gzip" || nm == "blosc" || nm == "lz4" || nm == "bz2" || nm == "sharding_indexed" || nm == "transpose" || nm == "bitround" {
                 codec = nm
             } else if !nm.is_empty() {
                 unsupported_codec = .Some(nm)
@@ -230,42 +230,11 @@ priv fn zarr_chunk_rel_path(meta: ZarrMeta, cy: u64, cx: u64) -> str {
 }
 
 priv fn zarr_compress_chunk(codec: str, raw: [u8]) -> Vec<u8> fails { TerrioError } {
-    if codec == "zstd" {
-        std.compress.zstd.compress(raw)
-    } else if codec == "zlib" {
-        std.compress.deflate.deflate_zlib(raw)
-    } else if codec == "gzip" {
-        std.compress.gzip.compress(raw)
-    } else if codec == "none" || codec == "bytes" {
-        let out: Vec<u8> = Vec.with_capacity(raw.len())
-        out.push_bytes(raw)
-        out
-    } else {
-        fail TerrioError.Unsupported { feature: "Zarr compression codec `$codec`" }
-    }
+    md_compress_codec(codec, raw, 4)?
 }
 
 priv fn zarr_decompress_chunk(codec: str, raw: [u8], expected_bytes: u64) -> Vec<u8> fails { TerrioError } {
-    if codec == "zstd" {
-        std.compress.zstd.decompress(raw, expected_bytes + 1024) catch {
-            e => fail TerrioError.Format { message: "Zarr zstd decode failed: $e" }
-        }
-    } else if codec == "zlib" {
-        let zopts = std.compress.deflate.Options { max_out: expected_bytes + 1024, ..std.compress.deflate.Options.default() }
-        std.compress.deflate.inflate_zlib(raw, zopts) catch {
-            e => fail TerrioError.Format { message: "Zarr zlib decode failed: $e" }
-        }
-    } else if codec == "gzip" {
-        std.compress.gzip.decompress(raw, expected_bytes + 1024) catch {
-            e => fail TerrioError.Format { message: "Zarr gzip decode failed: $e" }
-        }
-    } else if codec == "bytes" || codec == "none" {
-        let out: Vec<u8> = Vec.with_capacity(raw.len())
-        out.push_bytes(raw)
-        out
-    } else {
-        fail TerrioError.Unsupported { feature: "Zarr codec `$codec`" }
-    }
+    md_decompress_codec(codec, raw, expected_bytes)?
 }
 
 priv fn zarr_encode_val(mut out: std.bytes.Bytes, v: f64, dt: ZarrDtype) {

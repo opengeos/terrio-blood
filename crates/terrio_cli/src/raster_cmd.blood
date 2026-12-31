@@ -112,6 +112,15 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Cli
         return write_out(out)
     }
     if fmt is .NetCdf {
+        if raw.len() >= 4 && raw[0] == 0x89 && raw[1] == 'H' && raw[2] == 'D' && raw[3] == 'F' {
+            let grp = terrio.read_hdf5_bytes(raw.view_of()) catch {
+                e => {
+                    std.sys.Stdio.eprintln(sanitize_terminal_str("error parsing NetCDF-4/HDF5 $path: $e"))
+                    return 1
+                }
+            }
+            return write_out(format_md_group_info(path, "NetCDF-4/HDF5", grp))
+        }
         let nc = terrio.parse_netcdf_bytes(raw.view_of()) catch {
             e => {
                 std.sys.Stdio.eprintln(sanitize_terminal_str("error parsing NetCDF $path: $e"))
@@ -119,6 +128,25 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Cli
             }
         }
         return write_out(format_netcdf_info(path, byte_size, nc))
+    }
+    if fmt is .Hdf5 | .Hdf4 | .Grib {
+        let out = try {
+            let grp = match fmt {
+                .Hdf5 => terrio.read_hdf5_bytes(raw.view_of())?
+                .Hdf4 => terrio.read_hdf4_bytes(raw.view_of())?
+                _ => {
+                    let (g, _) = terrio.read_grib2_bytes(raw.view_of())?
+                    g
+                }
+            }
+            format_md_group_info(path, terrio.FormatId.name(fmt), grp)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln(sanitize_terminal_str("error parsing multidimensional $path: $e"))
+                return 1
+            }
+        }
+        return write_out(out)
     }
     if fmt is .GeoTiff | .BigTiff {
         let out = try {

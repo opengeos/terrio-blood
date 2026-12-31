@@ -1,0 +1,1007 @@
+// Phase 10 Multidimensional Container Drivers (pure Blood, zero WASM imports):
+// 1. NetCDF-4 / HDF5 (\x89HDF\r\n\x1a\n) Superblock v2/v3, OHDR v2, Deflate+Shuffle filters
+// 2. HDF4 (\x0e\x03\x13\x01) DD/DDH tag-ref SDS container
+// 3. GRIB2 (WMO Edition 2 Sections 0-8, simple packing + bitmap)
+
+namespace terrio
+
+priv const H5_UNDEF: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// ============================================================================
+// 1. HDF5 / NetCDF-4 Reader & Writer
+// ============================================================================
+
+priv fn h5_be_u16(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+priv fn h5_be_u32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+priv fn h5_be_u64(b: [u8], off: u64) -> u64 {
+    (h5_be_u32(b, off).to_u64() << 32) | h5_be_u32(b, off + 4).to_u64()
+}
+
+priv fn h5_push_be_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn h5_push_be_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xFF).to_u8())
+    out.push_byte(((v >> 16) & 0xFF).to_u8())
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn h5_push_be_u64(mut out: std.bytes.Bytes, v: u64) {
+    h5_push_be_u32(mut out, ((v >> 32) & 0xFFFF_FFFF).to_u32())
+    h5_push_be_u32(mut out, (v & 0xFFFF_FFFF).to_u32())
+}
+
+/// HDF5 Jenkins lookup3 checksum (used on Superblock v2/v3 and OHDR v2).
+@overflow(wrap)
+priv fn h5_checksum(data: [u8]) -> u32 {
+    let len = data.len()
+    let a: u32 = 0xDEAD_BEEF + len.to_u32()
+    let b: u32 = a
+    let c: u32 = a
+    let i: u64 = 0
+    while i + 12 < len {
+        a += std.bytes.load_u32_le(data, i)
+        b += std.bytes.load_u32_le(data, i + 4)
+        c += std.bytes.load_u32_le(data, i + 8)
+        a -= c; a = a ^ ((c << 4) | (c >> 28)); c += b
+        b -= a; b = b ^ ((a << 6) | (a >> 26)); a += c
+        c -= b; c = c ^ ((b << 8) | (b >> 24)); b += a
+        a -= c; a = a ^ ((c << 16) | (c >> 16)); c += b
+        b -= a; b = b ^ ((a << 19) | (a >> 13)); a += c
+        c -= b; c = c ^ ((b << 4) | (b >> 28)); b += a
+        i += 12
+    }
+    let rem = len - i
+    if rem > 0 {
+        let tail: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for k in 0u64..rem { tail[k] = data[i + k] }
+        a += std.bytes.load_u32_le(tail, 0)
+        b += std.bytes.load_u32_le(tail, 4)
+        c += std.bytes.load_u32_le(tail, 8)
+        c = c ^ b; c -= (b << 14) | (b >> 18)
+        a = a ^ c; a -= (c << 11) | (c >> 21)
+        b = b ^ a; b -= (a << 25) | (a >> 7)
+        c = c ^ b; c -= (b << 16) | (b >> 16)
+        a = a ^ c; a -= (c << 4) | (c >> 28)
+        b = b ^ a; b -= (a << 14) | (a >> 18)
+        c = c ^ b; c -= (b << 24) | (b >> 8)
+    }
+    c
+}
+
+priv fn h5_encode_dtype_msg(pt: PixelType) -> Vec<u8> {
+    // HDF5 Datatype message (v1): class+version(4 bytes), size(u32 LE), properties
+    let m = std.bytes.Bytes.new()
+    let esz = PixelType.byte_size(pt).to_u32()
+    match pt {
+        .F32 | .F64 => {
+            // Class 1 (floating-point), version 1, LE (bit0=0, pad0=0, mantissa norm=2<<4 = 0x20)
+            m.push_byte(0x11)
+            m.push_byte(0x20)
+            m.push_byte(0x1F)
+            m.push_byte(0x00)
+            m.push_u32_le(esz)
+            // 12-byte float properties: bit_offset=0, bit_precision, exp_loc, exp_size, mant_loc, mant_size, exp_bias
+            m.push_u16_le(0)
+            m.push_u16_le((esz * 8).to_u16())
+            if pt is .F32 {
+                m.push_byte(23); m.push_byte(8); m.push_byte(0); m.push_byte(23)
+                m.push_u32_le(127)
+            } else {
+                m.push_byte(52); m.push_byte(11); m.push_byte(0); m.push_byte(52)
+                m.push_u32_le(1023)
+            }
+        }
+        _ => {
+            // Class 0 (fixed-point integer), version 1, LE, signed bit (bit 3 = 0x08)
+            let is_signed = pt is .I8 | .I16 | .I32 | .I64
+            m.push_byte(0x10)
+            m.push_byte(if is_signed { 0x08 } else { 0x00 })
+            m.push_byte(0x00)
+            m.push_byte(0x00)
+            m.push_u32_le(esz)
+            m.push_u16_le(0)
+            m.push_u16_le((esz * 8).to_u16())
+        }
+    }
+    std.bytes.Bytes.into_vec(move m)
+}
+
+priv fn h5_decode_dtype_msg(msg: [u8]) -> PixelType {
+    if msg.len() < 8 { return .F32 }
+    let cls = msg[0] & 0x0F
+    let bf0 = msg[1]
+    let sz = std.bytes.load_u32_le(msg, 4)
+    if cls == 1 {
+        if sz == 8 { .F64 } else { .F32 }
+    } else {
+        let is_signed = (bf0 & 0x08) != 0
+        if sz == 1 { if is_signed { .I8 } else { .U8 } }
+        else if sz == 2 { if is_signed { .I16 } else { .U16 } }
+        else if sz == 4 { if is_signed { .I32 } else { .U32 } }
+        else { if is_signed { .I64 } else { .U64 } }
+    }
+}
+
+priv fn h5_encode_ohdr(messages: Vec<(u8, Vec<u8>)>) -> Vec<u8> {
+    // OHDR v2: "OHDR"(4) + version=2(1) + flags=0x02(u32 chunk0 size)(1) + chunk0_size(4) + msgs + checksum(4)
+    let body = std.bytes.Bytes.new()
+    for (mtype, mdata) in messages {
+        body.push_byte(mtype)
+        body.push_u16_le(mdata.len().to_u16())
+        body.push_byte(0) // message flags
+        body.push_bytes(mdata.view_of())
+    }
+    let bv = std.bytes.Bytes.into_vec(move body)
+    let out = std.bytes.Bytes.with_capacity(10 + bv.len() + 4)
+    out.push_str("OHDR")
+    out.push_byte(2) // version 2
+    out.push_byte(0x02) // flags: 4-byte chunk0 size
+    out.push_u32_le(bv.len().to_u32())
+    out.push_bytes(bv.view_of())
+    let pre = std.bytes.Bytes.into_vec(move out)
+    let chk = h5_checksum(pre.view_of())
+    let fin = std.bytes.Bytes.with_capacity(pre.len() + 4)
+    fin.push_bytes(pre.view_of())
+    fin.push_u32_le(chk)
+    std.bytes.Bytes.into_vec(move fin)
+}
+
+priv fn h5_encode_attr_msg(name: str, value: str) -> Vec<u8> {
+    // Simplified HDF5 Attribute message (v3, UTF-8 string value)
+    let nb = std.bytes.of_str(name)
+    let vb = std.bytes.of_str(value)
+    let m = std.bytes.Bytes.new()
+    m.push_byte(3) // version 3
+    m.push_byte(0) // flags
+    m.push_u16_le(nb.len().to_u16())
+    m.push_u16_le(8) // datatype size (8-byte string dtype header)
+    m.push_u16_le(4) // dataspace size (4-byte scalar dataspace)
+    m.push_byte(1) // UTF-8 encoding
+    m.push_bytes(nb.view_of())
+    // String datatype (class 3, version 1, size = vb.len())
+    m.push_byte(0x13); m.push_byte(0x10); m.push_byte(0); m.push_byte(0)
+    m.push_u32_le(vb.len().to_u32())
+    // Scalar dataspace (v2, rank 0, flags 0, type 0)
+    m.push_byte(2); m.push_byte(0); m.push_byte(0); m.push_byte(0)
+    m.push_bytes(vb.view_of())
+    std.bytes.Bytes.into_vec(move m)
+}
+
+priv fn h5_encode_link_msg(name: str, target_addr: u64) -> Vec<u8> {
+    // HDF5 Link message (v1, hard link): version=1, flags=0x01 (2-byte name len), name_len(u16), name, addr(u64)
+    let nb = std.bytes.of_str(name)
+    let m = std.bytes.Bytes.with_capacity(4 + nb.len() + 8)
+    m.push_byte(1)
+    m.push_byte(0x01) // 2-byte name length, hard link (type 0), no creation order/charset
+    m.push_u16_le(nb.len().to_u16())
+    m.push_bytes(nb.view_of())
+    m.push_u64_le(target_addr)
+    std.bytes.Bytes.into_vec(move m)
+}
+
+priv fn h5_build_ds_msgs(arr: MdArray, blob_len: u64, is_comp: bool, esz: u64, data_addr: u64) -> Vec<(u8, Vec<u8>)> {
+    let msgs: Vec<(u8, Vec<u8>)> = []
+    // 0x01 Dataspace (v2)
+    let dsp = std.bytes.Bytes.new()
+    dsp.push_byte(2) // version 2
+    dsp.push_byte(arr.dims.len().to_u8())
+    dsp.push_byte(0) // flags
+    dsp.push_byte(1) // simple dataspace
+    for d in arr.dims { dsp.push_u64_le(d.size) }
+    msgs.push((0x01, std.bytes.Bytes.into_vec(move dsp)))
+    // 0x03 Datatype
+    msgs.push((0x03, h5_encode_dtype_msg(arr.dtype)))
+    // 0x0B Filter pipeline (if compressed: Shuffle ID=2 + Deflate ID=1)
+    if is_comp {
+        let fp = std.bytes.Bytes.new()
+        fp.push_byte(2) // version 2
+        fp.push_byte(2) // 2 filters: shuffle + deflate
+        // Filter 1: Shuffle (id=2, flags=0, 1 client param = typesize)
+        fp.push_u16_le(2); fp.push_u16_le(0); fp.push_u16_le(1); fp.push_u32_le(esz.to_u32())
+        // Filter 2: Deflate (id=1, flags=0, 1 client param = level 6)
+        fp.push_u16_le(1); fp.push_u16_le(0); fp.push_u16_le(1); fp.push_u32_le(6)
+        msgs.push((0x0B, std.bytes.Bytes.into_vec(move fp)))
+    }
+    // 0x08 Data Layout (v3, class 1 contiguous storing addr + byte_len)
+    let dl = std.bytes.Bytes.new()
+    dl.push_byte(3) // version 3
+    dl.push_byte(1) // class 1 (contiguous; filtered when 0x0B present)
+    dl.push_u64_le(data_addr)
+    dl.push_u64_le(blob_len)
+    msgs.push((0x08, std.bytes.Bytes.into_vec(move dl)))
+    // Dimension names attribute (NetCDF-4 style)
+    let dnames = ""
+    for di in 0u64..arr.dims.len() {
+        if di > 0 { dnames.push(",") }
+        dnames.push(arr.dims[di].name)
+    }
+    msgs.push((0x0C, h5_encode_attr_msg("_dim_names", dnames)))
+    if arr.nodata is .Some(nd) {
+        msgs.push((0x0C, h5_encode_attr_msg("_FillValue", vd_fmt_f64(nd))))
+    }
+    for attr in arr.attrs {
+        msgs.push((0x0C, h5_encode_attr_msg(attr.name, attr.value)))
+    }
+    msgs
+}
+
+/// Encode an `MdGroup` as a valid HDF5 / NetCDF-4 file (`\x89HDF\r\n\x1a\n`, Superblock v2,
+/// OHDR v2 datasets, optional Shuffle + Deflate filter pipeline, and named-dimension attributes).
+pub fn write_hdf5_bytes(group: MdGroup, deflate: bool = true) -> Vec<u8> {
+    let n_arrs = group.arrays.len()
+    let data_blobs: Vec<Vec<u8>> = Vec.with_capacity(n_arrs)
+    let filter_flags: Vec<bool> = Vec.with_capacity(n_arrs)
+    let esz_list: Vec<u64> = Vec.with_capacity(n_arrs)
+
+    for arr in group.arrays {
+        let esz = PixelType.byte_size(arr.dtype)
+        esz_list.push(esz)
+        let raw = std.bytes.Bytes.with_capacity(arr.data.len() * esz)
+        for v in arr.data { md_encode_scalar_le(mut raw, v, arr.dtype) }
+        let rv = std.bytes.Bytes.into_vec(move raw)
+        if deflate && rv.len() > 0 {
+            let shuf = md_byte_shuffle(rv.view_of(), esz)
+            let comp = std.compress.deflate.deflate_zlib(shuf.view_of())
+            data_blobs.push(comp)
+            filter_flags.push(true)
+        } else {
+            data_blobs.push(rv)
+            filter_flags.push(false)
+        }
+    }
+
+    let root_msgs_dummy: Vec<(u8, Vec<u8>)> = []
+    for attr in group.attrs {
+        root_msgs_dummy.push((0x0C, h5_encode_attr_msg(attr.name, attr.value)))
+    }
+    for arr in group.arrays {
+        root_msgs_dummy.push((0x06, h5_encode_link_msg(arr.name, 0)))
+    }
+    let root_ohdr_len = h5_encode_ohdr(root_msgs_dummy).len()
+
+    let ds_ohdrs: Vec<Vec<u8>> = Vec.with_capacity(n_arrs)
+    let ds_addrs: Vec<u64> = Vec.with_capacity(n_arrs)
+    let cur_off: u64 = 48 + root_ohdr_len
+
+    for i in 0u64..n_arrs {
+        let arr = group.arrays[i]
+        let blob_len = data_blobs[i].len()
+        let is_comp = filter_flags[i]
+        ds_addrs.push(cur_off)
+        let dummy_ohdr = h5_encode_ohdr(h5_build_ds_msgs(arr, blob_len, is_comp, esz_list[i], 0))
+        let data_addr = cur_off + dummy_ohdr.len()
+        let real_ohdr = h5_encode_ohdr(h5_build_ds_msgs(arr, blob_len, is_comp, esz_list[i], data_addr))
+        ds_ohdrs.push(real_ohdr)
+        cur_off = data_addr + blob_len
+    }
+
+    // Build real root OHDR with actual dataset addresses
+    let root_msgs: Vec<(u8, Vec<u8>)> = []
+    for attr in group.attrs {
+        root_msgs.push((0x0C, h5_encode_attr_msg(attr.name, attr.value)))
+    }
+    for i in 0u64..n_arrs {
+        root_msgs.push((0x06, h5_encode_link_msg(group.arrays[i].name, ds_addrs[i])))
+    }
+    let root_ohdr = h5_encode_ohdr(root_msgs)
+    let eof_addr = cur_off
+
+    // Build 48-byte Superblock v2
+    let sb = std.bytes.Bytes.with_capacity(48)
+    sb.push_byte(0x89); sb.push_str("HDF"); sb.push_byte(0x0D); sb.push_byte(0x0A); sb.push_byte(0x1A); sb.push_byte(0x0A)
+    sb.push_byte(2) // superblock version 2
+    sb.push_byte(8) // sizeof offsets
+    sb.push_byte(8) // sizeof lengths
+    sb.push_byte(0) // consistency flags
+    sb.push_u64_le(0) // base address
+    sb.push_u64_le(H5_UNDEF) // superblock extension
+    sb.push_u64_le(eof_addr)
+    sb.push_u64_le(48) // root group OHDR address
+    let sb_pre = std.bytes.Bytes.into_vec(move sb)
+    let sb_chk = h5_checksum(sb_pre.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(eof_addr)
+    out.push_bytes(sb_pre.view_of())
+    out.push_u32_le(sb_chk)
+    out.push_bytes(root_ohdr.view_of())
+    for i in 0u64..n_arrs {
+        out.push_bytes(ds_ohdrs[i].view_of())
+        out.push_bytes(data_blobs[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn h5_parse_ohdr_msgs(b: [u8], off: u64) -> Vec<(u8, Vec<u8>)> fails { TerrioError } {
+    if off + 10 > b.len() || b[off] != 'O' || b[off + 1] != 'H' || b[off + 2] != 'D' || b[off + 3] != 'R' {
+        fail TerrioError.Format { message: "HDF5 missing OHDR signature at offset $off" }
+    }
+    let flags = b[off + 5]
+    let pos = off + 6
+    if (flags & 0x20) != 0 { pos += 16 } // timestamps
+    if (flags & 0x10) != 0 { pos += 4 } // non-default attr phase change
+    let sz_code = flags & 0x03
+    let chunk0_sz: u64 = if sz_code == 0 {
+        let v = b[pos].to_u64(); pos += 1; v
+    } else if sz_code == 1 {
+        let v = std.bytes.load_u16_le(b, pos).to_u64(); pos += 2; v
+    } else if sz_code == 2 {
+        let v = std.bytes.load_u32_le(b, pos).to_u64(); pos += 4; v
+    } else {
+        let v = std.bytes.load_u64_le(b, pos); pos += 8; v
+    }
+    let end = std.num.min(pos + chunk0_sz, b.len())
+    let has_order = (flags & 0x04) != 0
+    let msgs: Vec<(u8, Vec<u8>)> = []
+    while pos + 4 <= end {
+        let mtype = b[pos]
+        let mlen = std.bytes.load_u16_le(b, pos + 1).to_u64()
+        pos += 4
+        if has_order { pos += 2 }
+        if pos + mlen > end { break }
+        msgs.push((mtype, b[pos..(pos + mlen)].to_vec()))
+        pos += mlen
+    }
+    msgs
+}
+
+priv fn h5_parse_attr_msg(m: [u8]) -> Option<MdAttr> {
+    if m.len() < 9 || m[0] != 3 { return .None }
+    let nlen = std.bytes.load_u16_le(m, 2).to_u64()
+    let dt_sz = std.bytes.load_u16_le(m, 4).to_u64()
+    let ds_sz = std.bytes.load_u16_le(m, 6).to_u64()
+    let p = 9u64
+    if p + nlen + dt_sz + ds_sz > m.len() { return .None }
+    let name = (try std.text.from_utf8_slice(m[p..(p + nlen)])).ok() ?? ""
+    let voff = p + nlen + dt_sz + ds_sz
+    let val = (try std.text.from_utf8_slice(m[voff..m.len()])).ok() ?? ""
+    .Some(MdAttr { name, value: val })
+}
+
+priv fn h5_parse_dataset(b: [u8], name: str, off: u64) -> MdArray fails { TerrioError } {
+    let msgs = h5_parse_ohdr_msgs(b, off)?
+    let shape: Vec<u64> = []
+    let pt: PixelType = .F32
+    let data_addr: u64 = 0
+    let data_len: u64 = 0
+    let has_deflate = false
+    let shuffle_sz: u64 = 0
+    let dim_names: Vec<str> = []
+    let nodata: Option<f64> = .None
+    let attrs: Vec<MdAttr> = []
+
+    for (mt, mv) in msgs {
+        let sl = mv.view_of()
+        if mt == 0x01 && sl.len() >= 4 {
+            let ver = sl[0]
+            let rank = sl[1].to_u64()
+            let doff: u64 = if ver == 2 { 4 } else { 8 }
+            for d in 0u64..rank {
+                if doff + d * 8 + 8 <= sl.len() {
+                    shape.push(std.bytes.load_u64_le(sl, doff + d * 8))
+                }
+            }
+        } else if mt == 0x03 {
+            pt = h5_decode_dtype_msg(sl)
+        } else if mt == 0x08 && sl.len() >= 18 {
+            if sl[0] == 3 && sl[1] == 1 {
+                data_addr = std.bytes.load_u64_le(sl, 2)
+                data_len = std.bytes.load_u64_le(sl, 10)
+            }
+        } else if mt == 0x0B && sl.len() >= 2 && sl[0] == 2 {
+            let nf = sl[1].to_u64()
+            let fp = 2u64
+            for _ in 0u64..nf {
+                if fp + 6 > sl.len() { break }
+                let fid = std.bytes.load_u16_le(sl, fp)
+                let nparms = std.bytes.load_u16_le(sl, fp + 4).to_u64()
+                fp += 6
+                if fid == 1 { has_deflate = true }
+                if fid == 2 && nparms >= 1 && fp + 4 <= sl.len() {
+                    shuffle_sz = std.bytes.load_u32_le(sl, fp).to_u64()
+                }
+                fp += nparms * 4
+            }
+        } else if mt == 0x0C {
+            if h5_parse_attr_msg(sl) is .Some(a) {
+                if a.name == "_dim_names" {
+                    for part in a.value.split(",") {
+                        let t = part.trim()
+                        if !t.is_empty() { dim_names.push(t.clone()) }
+                    }
+                } else if a.name == "_FillValue" {
+                    let nv: Option<f64> = try std.num.parse_f64(a.value)
+                    nodata = nv
+                } else {
+                    attrs.push(a)
+                }
+            }
+        }
+    }
+
+    let tot = md_total_elems(shape)?
+    let esz = PixelType.byte_size(pt)
+    let raw_bytes: Vec<u8> = if data_addr > 0 && data_addr + data_len <= b.len() {
+        let slice = b[data_addr..(data_addr + data_len)]
+        let inflated = if has_deflate {
+            let zopts = std.compress.deflate.Options { max_out: tot * esz + 1024, ..std.compress.deflate.Options.default() }
+            std.compress.deflate.inflate_zlib(slice, zopts) catch {
+                e => fail TerrioError.Format { message: "HDF5 deflate decode failed: $e" }
+            }
+        } else {
+            slice.to_vec()
+        }
+        if shuffle_sz > 1 {
+            md_byte_unshuffle(inflated.view_of(), shuffle_sz)
+        } else {
+            inflated
+        }
+    } else {
+        Vec.filled(tot * esz, 0)
+    }
+
+    let data: Vec<f64> = Vec.with_capacity(tot)
+    let rv = raw_bytes.view_of()
+    for i in 0u64..tot {
+        if (i + 1) * esz <= rv.len() {
+            data.push(md_decode_scalar_le(rv, i * esz, pt))
+        } else {
+            data.push(nodata ?? 0.0)
+        }
+    }
+    let dims: Vec<MdDim> = Vec.with_capacity(shape.len())
+    for d in 0u64..shape.len() {
+        let dn = if d < dim_names.len() { dim_names[d].clone() } else { "dim_$d" }
+        dims.push(MdDim { name: dn, size: shape[d] })
+    }
+    MdArray { name: name.clone(), dims, dtype: pt, data, nodata, attrs }
+}
+
+/// Parse an HDF5 / NetCDF-4 byte buffer (`\x89HDF\r\n\x1a\n`, Superblock v2/v3) into an `MdGroup`.
+pub fn read_hdf5_bytes(b: [u8]) -> MdGroup fails { TerrioError } {
+    if b.len() < 48 || b[0] != 0x89 || b[1] != 'H' || b[2] != 'D' || b[3] != 'F' {
+        fail TerrioError.Format { message: "invalid HDF5 signature" }
+    }
+    let sb_ver = b[8]
+    if sb_ver != 2 && sb_ver != 3 {
+        fail TerrioError.Unsupported { feature: "HDF5 superblock version $sb_ver (v2 and v3 supported)" }
+    }
+    let root_addr = std.bytes.load_u64_le(b, 36)
+    let root_msgs = h5_parse_ohdr_msgs(b, root_addr)?
+    let attrs: Vec<MdAttr> = []
+    let arrays: Vec<MdArray> = []
+    for (mt, mv) in root_msgs {
+        let sl = mv.view_of()
+        if mt == 0x0C {
+            if h5_parse_attr_msg(sl) is .Some(a) { attrs.push(a) }
+        } else if mt == 0x06 && sl.len() >= 4 {
+            let lflags = sl[1]
+            let lsz_code = lflags & 0x03
+            let p = 2u64
+            let nlen: u64 = if lsz_code == 0 { let v = sl[p].to_u64(); p += 1; v }
+                else if lsz_code == 1 { let v = std.bytes.load_u16_le(sl, p).to_u64(); p += 2; v }
+                else if lsz_code == 2 { let v = std.bytes.load_u32_le(sl, p).to_u64(); p += 4; v }
+                else { let v = std.bytes.load_u64_le(sl, p); p += 8; v }
+            if p + nlen + 8 <= sl.len() {
+                let lname = (try std.text.from_utf8_slice(sl[p..(p + nlen)])).ok() ?? "dataset"
+                let taddr = std.bytes.load_u64_le(sl, p + nlen)
+                if taddr + 4 <= b.len() && b[taddr] == 'O' && b[taddr + 1] == 'H' {
+                    arrays.push(h5_parse_dataset(b, lname, taddr)?)
+                }
+            }
+        }
+    }
+    MdGroup { name: "/", dims: [], arrays, subgroups: [], attrs }
+}
+
+/// Read either NetCDF-3 (`CDF\x01`/`\x02`) or NetCDF-4 / HDF5 (`\x89HDF\r\n\x1a\n`) into an `MdGroup`.
+pub fn read_netcdf_group_bytes(b: [u8]) -> MdGroup fails { TerrioError } {
+    if b.len() >= 4 && b[0] == 0x89 && b[1] == 'H' && b[2] == 'D' && b[3] == 'F' {
+        return read_hdf5_bytes(b)?
+    }
+    let nc = parse_netcdf_bytes(b)?
+    let g_dims: Vec<MdDim> = []
+    for d in nc.dimensions { g_dims.push(MdDim { name: d.name.clone(), size: d.length }) }
+    let g_attrs: Vec<MdAttr> = []
+    for a in nc.global_attrs { g_attrs.push(MdAttr { name: a.name.clone(), value: a.text_value.clone() }) }
+    let arrays: Vec<MdArray> = []
+    for v in nc.variables {
+        let vals = read_netcdf_var_f64(b, nc, v.name)?
+        let vdims: Vec<MdDim> = []
+        for did in v.dim_ids {
+            vdims.push(MdDim { name: nc.dimensions[did].name.clone(), size: nc.dimensions[did].length })
+        }
+        let vattrs: Vec<MdAttr> = []
+        for a in v.attributes { vattrs.push(MdAttr { name: a.name.clone(), value: a.text_value.clone() }) }
+        let pt: PixelType = match v.nc_type {
+            .Byte => .I8
+            .Char => .U8
+            .Short => .I16
+            .Int => .I32
+            .Float => .F32
+            .Double => .F64
+        }
+        arrays.push(MdArray { name: v.name.clone(), dims: vdims, dtype: pt, data: vals, nodata: .None, attrs: vattrs })
+    }
+    MdGroup { name: "/", dims: g_dims, arrays, subgroups: [], attrs: g_attrs }
+}
+
+// ============================================================================
+// 2. HDF4 (\x0e\x03\x13\x01) DD/DDH Scientific Dataset Container
+// ============================================================================
+
+priv const HDF4_DFTAG_SDD: u16 = 701
+priv const HDF4_DFTAG_SD: u16 = 702
+priv const HDF4_DFTAG_SDL: u16 = 704
+
+/// Encode an `MdGroup` as an HDF4 (`\x0e\x03\x13\x01`) DD/DDH Scientific Dataset file.
+pub fn write_hdf4_bytes(group: MdGroup) -> Vec<u8> {
+    let n_arrs = group.arrays.len()
+    let n_dd = (n_arrs * 3).to_u16()
+    let ddh_off: u64 = 4
+    let dd_table_bytes = 6 + n_dd.to_u64() * 12
+    let data_start = ddh_off + dd_table_bytes
+
+    // Pre-build payloads for each dataset (SDL label, SDD dims, SD data)
+    let dd_entries: Vec<(u16, u16, u32, u32)> = []
+    let payloads = std.bytes.Bytes.new()
+    let cur = data_start
+
+    for i in 0u64..n_arrs {
+        let arr = group.arrays[i]
+        let ref_id = (i + 1).to_u16()
+
+        // SDL (704): "name|dim0,dim1,..."
+        let lbl = "${arr.name}|"
+        for d in 0u64..arr.dims.len() {
+            if d > 0 { lbl.push(",") }
+            lbl.push(arr.dims[d].name)
+        }
+        let lb = std.bytes.of_str(lbl)
+        dd_entries.push((HDF4_DFTAG_SDL, ref_id, cur.to_u32(), lb.len().to_u32()))
+        payloads.push_bytes(lb.view_of())
+        cur += lb.len()
+
+        // SDD (701): rank(u16 BE), dim_sizes(u32 BE[]), dtype_code(u8: 5=f32, 6=f64, 22=i16, 24=i32, 21=u8)
+        let sdd = std.bytes.Bytes.new()
+        h5_push_be_u16(mut sdd, arr.dims.len().to_u16())
+        for d in arr.dims { h5_push_be_u32(mut sdd, d.size.to_u32()) }
+        let dt_code: u8 = match arr.dtype {
+            .F64 => 6
+            .I16 => 22
+            .I32 => 24
+            .U8 => 21
+            _ => 5
+        }
+        sdd.push_byte(dt_code)
+        let sdd_v = std.bytes.Bytes.into_vec(move sdd)
+        dd_entries.push((HDF4_DFTAG_SDD, ref_id, cur.to_u32(), sdd_v.len().to_u32()))
+        payloads.push_bytes(sdd_v.view_of())
+        cur += sdd_v.len()
+
+        // SD (702): numeric values in big-endian
+        let sd = std.bytes.Bytes.new()
+        for v in arr.data {
+            if dt_code == 6 {
+                h5_push_be_u64(mut sd, std.f64.to_bits(v))
+            } else if dt_code == 22 {
+                h5_push_be_u16(mut sd, std.f64.round(v).to_i16().to_u16())
+            } else if dt_code == 24 {
+                h5_push_be_u32(mut sd, std.f64.round(v).to_i32().to_u32())
+            } else if dt_code == 21 {
+                sd.push_byte(std.f64.clamp(std.f64.round(v), 0.0, 255.0).to_u8())
+            } else {
+                h5_push_be_u32(mut sd, std.f32.to_bits(v.to_f32()))
+            }
+        }
+        let sd_v = std.bytes.Bytes.into_vec(move sd)
+        dd_entries.push((HDF4_DFTAG_SD, ref_id, cur.to_u32(), sd_v.len().to_u32()))
+        payloads.push_bytes(sd_v.view_of())
+        cur += sd_v.len()
+    }
+
+    let pay_v = std.bytes.Bytes.into_vec(move payloads)
+    let out = std.bytes.Bytes.with_capacity(data_start + pay_v.len())
+    // 4-byte HDF4 magic
+    out.push_byte(0x0E); out.push_byte(0x03); out.push_byte(0x13); out.push_byte(0x01)
+    // DDH header
+    h5_push_be_u16(mut out, n_dd)
+    h5_push_be_u32(mut out, 0) // next DDH = 0
+    for (tag, r, off, len) in dd_entries {
+        h5_push_be_u16(mut out, tag)
+        h5_push_be_u16(mut out, r)
+        h5_push_be_u32(mut out, off)
+        h5_push_be_u32(mut out, len)
+    }
+    out.push_bytes(pay_v.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse an HDF4 (`\x0e\x03\x13\x01`) DD/DDH Scientific Dataset container into an `MdGroup`.
+pub fn read_hdf4_bytes(b: [u8]) -> MdGroup fails { TerrioError } {
+    if b.len() < 10 || b[0] != 0x0E || b[1] != 0x03 || b[2] != 0x13 || b[3] != 0x01 {
+        fail TerrioError.Format { message: "invalid HDF4 magic bytes" }
+    }
+    let labels: Map<u16, str> = Map.new()
+    let sdds: Map<u16, (Vec<u64>, u8)> = Map.new()
+    let sds: Vec<(u16, u64, u64)> = []
+
+    let ddh_off: u64 = 4
+    let guard: u64 = 0
+    while ddh_off > 0 && ddh_off + 6 <= b.len() && guard < 1024 {
+        guard += 1
+        let n_dd = h5_be_u16(b, ddh_off).to_u64()
+        let next_ddh = h5_be_u32(b, ddh_off + 2).to_u64()
+        let pos = ddh_off + 6
+        for _ in 0u64..n_dd {
+            if pos + 12 > b.len() { break }
+            let tag = h5_be_u16(b, pos)
+            let ref_id = h5_be_u16(b, pos + 2)
+            let off = h5_be_u32(b, pos + 4).to_u64()
+            let len = h5_be_u32(b, pos + 8).to_u64()
+            pos += 12
+            if off > b.len() || len > b.len() - off { continue }
+            if tag == HDF4_DFTAG_SDL {
+                let s = (try std.text.from_utf8_slice(b[off..(off + len)])).ok() ?? ""
+                labels.insert(ref_id, s)
+            } else if tag == HDF4_DFTAG_SDD && len >= 3 {
+                let rank = h5_be_u16(b, off).to_u64()
+                let sh: Vec<u64> = []
+                let p = off + 2
+                for _ in 0u64..rank {
+                    if p + 4 <= off + len { sh.push(h5_be_u32(b, p).to_u64()); p += 4 }
+                }
+                let dtc = if p < off + len { b[p] } else { 5 }
+                sdds.insert(ref_id, (sh, dtc))
+            } else if tag == HDF4_DFTAG_SD {
+                sds.push((ref_id, off, len))
+            }
+        }
+        ddh_off = next_ddh
+    }
+
+    let arrays: Vec<MdArray> = []
+    for (ref_id, off, len) in sds {
+        let (shape, dtc): (Vec<u64>, u8) = if sdds.get_view(ref_id) is .Some(v) {
+            v.to_owned()
+        } else {
+            let dsh: Vec<u64> = [len / 4]
+            (dsh, 5u8)
+        }
+        let raw_lbl = if labels.get_view(ref_id) is .Some(lv) { lv.to_owned() } else { "sds_$ref_id" }
+        let name = raw_lbl.clone()
+        let dnames: Vec<str> = []
+        let parts: Vec<str> = []
+        for p in raw_lbl.split("|") { parts.push(p.clone()) }
+        if parts.len() >= 2 {
+            name = parts[0].clone()
+            for dn in parts[1].split(",") {
+                let t = dn.trim()
+                if !t.is_empty() { dnames.push(t.clone()) }
+            }
+        }
+        let tot = md_total_elems(shape)?
+        let pt: PixelType = match dtc {
+            6 => .F64
+            22 => .I16
+            24 => .I32
+            21 => .U8
+            _ => .F32
+        }
+        let esz = PixelType.byte_size(pt)
+        let vals: Vec<f64> = Vec.with_capacity(tot)
+        for i in 0u64..tot {
+            let p = off + i * esz
+            if p + esz > off + len { vals.push(0.0); continue }
+            let v: f64 = match dtc {
+                6 => std.f64.from_bits(h5_be_u64(b, p))
+                22 => h5_be_u16(b, p).to_i16().to_f64()
+                24 => h5_be_u32(b, p).to_i32().to_f64()
+                21 => b[p].to_f64()
+                _ => std.f32.from_bits(h5_be_u32(b, p)).to_f64()
+            }
+            vals.push(v)
+        }
+        let dims: Vec<MdDim> = []
+        for d in 0u64..shape.len() {
+            let dn = if d < dnames.len() { dnames[d].clone() } else { "dim_$d" }
+            dims.push(MdDim { name: dn, size: shape[d] })
+        }
+        arrays.push(MdArray { name, dims, dtype: pt, data: vals, nodata: .None, attrs: [] })
+    }
+    MdGroup { name: "/", dims: [], arrays, subgroups: [], attrs: [] }
+}
+
+// ============================================================================
+// 3. WMO GRIB2 (Edition 2, Sections 0-8, Template 3.0 Lat/Lon, Template 5.0 Simple Packing)
+// ============================================================================
+
+/// Encode a 2D `MdArray` (shape `[nj, ni]`) over geographic `bounds` as a WMO GRIB2 message.
+pub fn write_grib2_bytes(arr: MdArray, bounds: Bounds2, bits_per_val: u8 = 16) -> Vec<u8> fails { TerrioError } {
+    if arr.dims.len() != 2 {
+        fail TerrioError.InvalidArgument { message: "GRIB2 requires a 2D (lat, lon) array" }
+    }
+    let nj = arr.dims[0].size
+    let ni = arr.dims[1].size
+    let n = nj * ni
+    let nbits = std.num.max(1u8, std.num.min(bits_per_val, 24u8))
+
+    // Compute min/max over finite non-nodata values
+    let vmin = std.f64.INFINITY
+    let vmax = std.f64.NEG_INFINITY
+    let has_missing = false
+    for i in 0u64..n {
+        let v = arr.data[i]
+        let is_nd = !std.f64.is_finite(v) || (arr.nodata is .Some(nd) && std.f64.abs(v - nd) < 1.0e-9)
+        if is_nd {
+            has_missing = true
+        } else {
+            if v < vmin { vmin = v }
+            if v > vmax { vmax = v }
+        }
+    }
+    if !std.f64.is_finite(vmin) { vmin = 0.0; vmax = 0.0 }
+    let ref_f32 = vmin.to_f32()
+    let ref_v = ref_f32.to_f64()
+    let span = vmax - ref_v
+    let max_int = ((1u64 << nbits.to_u64()) - 1).to_f64()
+    // Choose decimal scale D=0 and binary scale E so `span / 2^E <= max_int`
+    let e_exp: i16 = 0
+    if span > 0.0 && max_int > 0.0 {
+        let ratio = span / max_int
+        e_exp = std.f64.ceil(std.f64.log2(ratio)).to_i16()
+    }
+    let scale = std.f64.pow(2.0, e_exp.to_f64())
+
+    // Build bitmap (if missing values exist) and bit-packed Section 7 data
+    let bitmap_bytes: Vec<u8> = []
+    let valid_count: u32 = 0
+    let bit_buf = std.bytes.Bytes.new()
+    let acc: u64 = 0
+    let acc_bits: u64 = 0
+
+    if has_missing {
+        let bm_len = (n + 7) / 8
+        bitmap_bytes = Vec.filled(bm_len, 0)
+    }
+    for i in 0u64..n {
+        let v = arr.data[i]
+        let is_nd = !std.f64.is_finite(v) || (arr.nodata is .Some(nd) && std.f64.abs(v - nd) < 1.0e-9)
+        if is_nd { continue }
+        if has_missing {
+            bitmap_bytes[i / 8] = bitmap_bytes[i / 8] | (1u8 << (7 - (i % 8)).to_u8())
+        }
+        valid_count += 1
+        let q = if span == 0.0 { 0u64 } else {
+            std.f64.clamp(std.f64.round((v - ref_v) / scale), 0.0, max_int).to_u64()
+        }
+        acc = (acc << nbits.to_u64()) | q
+        acc_bits += nbits.to_u64()
+        while acc_bits >= 8 {
+            acc_bits -= 8
+            bit_buf.push_byte(((acc >> acc_bits) & 0xFF).to_u8())
+        }
+    }
+    if acc_bits > 0 {
+        bit_buf.push_byte(((acc << (8 - acc_bits)) & 0xFF).to_u8())
+    }
+    let packed = std.bytes.Bytes.into_vec(move bit_buf)
+
+    // Assemble Sections 1, 3, 4, 5, 6, 7
+    let sec1 = std.bytes.Bytes.new()
+    h5_push_be_u32(mut sec1, 21)
+    sec1.push_byte(1)
+    h5_push_be_u16(mut sec1, 7) // NCEP
+    h5_push_be_u16(mut sec1, 0)
+    sec1.push_byte(2); sec1.push_byte(1); sec1.push_byte(1) // tables, ref time sig
+    h5_push_be_u16(mut sec1, 2026); sec1.push_byte(1); sec1.push_byte(1); sec1.push_byte(0); sec1.push_byte(0); sec1.push_byte(0)
+    sec1.push_byte(0); sec1.push_byte(0)
+
+    let sec3 = std.bytes.Bytes.new()
+    h5_push_be_u32(mut sec3, 72)
+    sec3.push_byte(3)
+    sec3.push_byte(0) // source
+    h5_push_be_u32(mut sec3, n.to_u32())
+    sec3.push_byte(0); sec3.push_byte(0)
+    h5_push_be_u16(mut sec3, 0) // Template 3.0 Lat/Lon
+    sec3.push_byte(6) // spherical earth
+    for _ in 0..15 { sec3.push_byte(0) } // shape of earth params (15 bytes -> offset 30)
+    h5_push_be_u32(mut sec3, ni.to_u32())
+    h5_push_be_u32(mut sec3, nj.to_u32())
+    h5_push_be_u32(mut sec3, 0); h5_push_be_u32(mut sec3, 0xFFFF_FFFF)
+    let la1 = std.f64.round(bounds.max_y * 1_000_000.0).to_i32()
+    let lo1 = std.f64.round(bounds.min_x * 1_000_000.0).to_i32()
+    let la2 = std.f64.round(bounds.min_y * 1_000_000.0).to_i32()
+    let lo2 = std.f64.round(bounds.max_x * 1_000_000.0).to_i32()
+    let di = if ni > 1 { std.f64.round((bounds.max_x - bounds.min_x) / (ni - 1).to_f64() * 1_000_000.0).to_u32() } else { 0u32 }
+    let dj = if nj > 1 { std.f64.round((bounds.max_y - bounds.min_y) / (nj - 1).to_f64() * 1_000_000.0).to_u32() } else { 0u32 }
+    h5_push_be_u32(mut sec3, la1.to_u32())
+    h5_push_be_u32(mut sec3, lo1.to_u32())
+    sec3.push_byte(0x30) // resolution flags
+    h5_push_be_u32(mut sec3, la2.to_u32())
+    h5_push_be_u32(mut sec3, lo2.to_u32())
+    h5_push_be_u32(mut sec3, di)
+    h5_push_be_u32(mut sec3, dj)
+    sec3.push_byte(0x00) // scanning mode (+i, -j)
+
+    let sec4 = std.bytes.Bytes.new()
+    h5_push_be_u32(mut sec4, 34)
+    sec4.push_byte(4)
+    h5_push_be_u16(mut sec4, 0); h5_push_be_u16(mut sec4, 0) // Template 4.0
+    sec4.push_byte(0); sec4.push_byte(0) // param cat=0 (temp), num=0
+    for _ in 0..23 { sec4.push_byte(0) }
+
+    let sec5 = std.bytes.Bytes.new()
+    h5_push_be_u32(mut sec5, 21)
+    sec5.push_byte(5)
+    h5_push_be_u32(mut sec5, valid_count)
+    h5_push_be_u16(mut sec5, 0) // Template 5.0 simple packing
+    h5_push_be_u32(mut sec5, std.f32.to_bits(ref_f32))
+    // GRIB2 sign-magnitude i16 for E and D
+    let e_sm: u16 = if e_exp < 0 { 0x8000u16 | ((-e_exp).to_u16()) } else { e_exp.to_u16() }
+    h5_push_be_u16(mut sec5, e_sm)
+    h5_push_be_u16(mut sec5, 0) // D = 0
+    sec5.push_byte(nbits)
+    sec5.push_byte(0) // original field = floating point
+
+    let sec6 = std.bytes.Bytes.new()
+    h5_push_be_u32(mut sec6, (6 + bitmap_bytes.len()).to_u32())
+    sec6.push_byte(6)
+    sec6.push_byte(if has_missing { 0 } else { 255 })
+    if has_missing { sec6.push_bytes(bitmap_bytes.view_of()) }
+
+    let sec7 = std.bytes.Bytes.new()
+    h5_push_be_u32(mut sec7, (5 + packed.len()).to_u32())
+    sec7.push_byte(7)
+    sec7.push_bytes(packed.view_of())
+
+    let s1 = std.bytes.Bytes.into_vec(move sec1)
+    let s3 = std.bytes.Bytes.into_vec(move sec3)
+    let s4 = std.bytes.Bytes.into_vec(move sec4)
+    let s5 = std.bytes.Bytes.into_vec(move sec5)
+    let s6 = std.bytes.Bytes.into_vec(move sec6)
+    let s7 = std.bytes.Bytes.into_vec(move sec7)
+    let total_len: u64 = 16 + s1.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4
+
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_str("GRIB")
+    out.push_byte(0); out.push_byte(0)
+    out.push_byte(0) // discipline 0 (meteorological)
+    out.push_byte(2) // edition 2
+    h5_push_be_u64(mut out, total_len)
+    out.push_bytes(s1.view_of())
+    out.push_bytes(s3.view_of())
+    out.push_bytes(s4.view_of())
+    out.push_bytes(s5.view_of())
+    out.push_bytes(s6.view_of())
+    out.push_bytes(s7.view_of())
+    out.push_str("7777")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn grib_sign_mag_i16(raw: u16) -> i16 {
+    if (raw & 0x8000) != 0 {
+        -((raw & 0x7FFF).to_i16())
+    } else {
+        raw.to_i16()
+    }
+}
+
+/// Parse one or more WMO GRIB2 messages from raw bytes into an `MdGroup` and the geographic `Bounds2`.
+pub fn read_grib2_bytes(b: [u8]) -> (MdGroup, Bounds2) fails { TerrioError } {
+    if b.len() < 16 || b[0] != 'G' || b[1] != 'R' || b[2] != 'I' || b[3] != 'B' {
+        fail TerrioError.Format { message: "invalid GRIB2 magic bytes" }
+    }
+    let arrays: Vec<MdArray> = []
+    let out_bounds = Bounds2 { min_x: -180.0, min_y: -90.0, max_x: 180.0, max_y: 90.0 }
+    let pos: u64 = 0
+    let msg_idx: u64 = 0
+
+    while pos + 16 <= b.len() && b[pos] == 'G' && b[pos + 1] == 'R' && b[pos + 2] == 'I' && b[pos + 3] == 'B' {
+        let edition = b[pos + 7]
+        if edition != 2 {
+            fail TerrioError.Unsupported { feature: "GRIB edition $edition (only GRIB2 supported)" }
+        }
+        let msg_len = h5_be_u64(b, pos + 8)
+        if msg_len < 20 || pos + msg_len > b.len() {
+            fail TerrioError.Format { message: "GRIB2 message $msg_idx truncated" }
+        }
+        let msg_end = pos + msg_len
+        let sp = pos + 16
+        let ni: u64 = 1; let nj: u64 = 1
+        let ref_v = 0.0; let e_exp: i16 = 0; let d_exp: i16 = 0; let nbits: u64 = 0
+        let bitmap: Vec<u8> = []
+        let has_bm = false
+        let param_cat: u8 = 0; let param_num: u8 = 0
+
+        while sp + 4 <= msg_end {
+            if b[sp] == '7' && b[sp + 1] == '7' && b[sp + 2] == '7' && b[sp + 3] == '7' { break }
+            if sp + 5 > msg_end { break }
+            let slen = h5_be_u32(b, sp).to_u64()
+            let snum = b[sp + 4]
+            if slen < 5 || sp + slen > msg_end { break }
+            if snum == 3 && slen >= 71 {
+                ni = h5_be_u32(b, sp + 30).to_u64()
+                nj = h5_be_u32(b, sp + 34).to_u64()
+                let la1 = h5_be_u32(b, sp + 46).to_i32().to_f64() / 1_000_000.0
+                let lo1 = h5_be_u32(b, sp + 50).to_i32().to_f64() / 1_000_000.0
+                let la2 = h5_be_u32(b, sp + 55).to_i32().to_f64() / 1_000_000.0
+                let lo2 = h5_be_u32(b, sp + 59).to_i32().to_f64() / 1_000_000.0
+                out_bounds = Bounds2 {
+                    min_x: std.f64.min(lo1, lo2)
+                    min_y: std.f64.min(la1, la2)
+                    max_x: std.f64.max(lo1, lo2)
+                    max_y: std.f64.max(la1, la2)
+                }
+            } else if snum == 4 && slen >= 11 {
+                param_cat = b[sp + 9]
+                param_num = b[sp + 10]
+            } else if snum == 5 && slen >= 20 {
+                ref_v = std.f32.from_bits(h5_be_u32(b, sp + 11)).to_f64()
+                e_exp = grib_sign_mag_i16(h5_be_u16(b, sp + 15))
+                d_exp = grib_sign_mag_i16(h5_be_u16(b, sp + 17))
+                nbits = b[sp + 19].to_u64()
+            } else if snum == 6 && slen >= 6 {
+                has_bm = b[sp + 5] == 0
+                if has_bm { bitmap = b[(sp + 6)..(sp + slen)].to_vec() }
+            } else if snum == 7 {
+                let n = ni * nj
+                let bscale = std.f64.pow(2.0, e_exp.to_f64())
+                let dscale = std.f64.pow(10.0, (-d_exp).to_f64())
+                let nd = -9999.0
+                let vals: Vec<f64> = Vec.with_capacity(n)
+                let bit_pos: u64 = 0
+                let pdata = b[(sp + 5)..(sp + slen)]
+                for idx in 0u64..n {
+                    if has_bm {
+                        let byte_i = idx / 8
+                        let bit_i = 7 - (idx % 8)
+                        let present = byte_i < bitmap.len() && ((bitmap[byte_i] >> bit_i.to_u8()) & 1) != 0
+                        if !present {
+                            vals.push(nd)
+                            continue
+                        }
+                    }
+                    let q: u64 = 0
+                    for _ in 0u64..nbits {
+                        let bi = bit_pos / 8
+                        let sh = 7 - (bit_pos % 8)
+                        let bit = if bi < pdata.len() { ((pdata[bi] >> sh.to_u8()) & 1).to_u64() } else { 0 }
+                        q = (q << 1) | bit
+                        bit_pos += 1
+                    }
+                    vals.push((ref_v + q.to_f64() * bscale) * dscale)
+                }
+                let dims: Vec<MdDim> = [
+                    MdDim { name: "lat", size: nj }
+                    MdDim { name: "lon", size: ni }
+                ]
+                let vname = "grib_msg_${msg_idx}_p${param_cat}_${param_num}"
+                arrays.push(MdArray {
+                    name: vname
+                    dims
+                    dtype: .F32
+                    data: vals
+                    nodata: if has_bm { .Some(nd) } else { .None }
+                    attrs: [MdAttr { name: "grib2_param", value: "$param_cat:$param_num" }]
+                })
+            }
+            sp += slen
+        }
+        pos = msg_end
+        msg_idx += 1
+    }
+    (MdGroup { name: "/", dims: [], arrays, subgroups: [], attrs: [] }, out_bounds)
+}

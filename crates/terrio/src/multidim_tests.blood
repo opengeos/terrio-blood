@@ -1,0 +1,188 @@
+// Phase 10 tests: General N-D (>2D) arrays, hyperslab slicing, transposition, N-D mosaicking,
+// Zarr v3 sharding_indexed + blosc/lz4/bz2/bitround codecs, HDF5/NetCDF-4, HDF4, GRIB2, and Hyperspectral.
+
+namespace terrio
+
+test "Phase 10: General 3D/4D MdArray slice, transpose, and md_mosaic along named dimensions" {
+    // 3D array (time=2, y=3, x=4) with values t*100 + y*10 + x
+    let vals: Vec<f64> = []
+    for t in 0u64..2 {
+        for y in 0u64..3 {
+            for x in 0u64..4 {
+                vals.push((t * 100 + y * 10 + x).to_f64())
+            }
+        }
+    }
+    let arr = MdArray {
+        name: "temp"
+        dims: [
+            MdDim { name: "time", size: 2, coords: [10.0, 20.0] }
+            MdDim { name: "y", size: 3, coords: [0.0, 1.0, 2.0] }
+            MdDim { name: "x", size: 4, coords: [0.0, 1.0, 2.0, 3.0] }
+        ]
+        dtype: .F32
+        data: vals
+    }
+    // Hyperslab slice: time[1:2], y[0:3:2], x[1:4:2] -> shape (1, 2, 2)
+    let sl = MdArray.slice(arr, [(1, 2, 1), (0, 3, 2), (1, 4, 2)])?
+    assert MdArray.shape(sl) == [1, 2, 2]
+    assert sl.dims[0].coords == [20.0]
+    assert std.f64.abs(sl.data[0] - 101.0) < 1.0e-9
+    assert std.f64.abs(sl.data[1] - 103.0) < 1.0e-9
+    assert std.f64.abs(sl.data[2] - 121.0) < 1.0e-9
+    assert std.f64.abs(sl.data[3] - 123.0) < 1.0e-9
+
+    // Transpose (time, y, x) -> (x, time, y), perm = [2, 0, 1]
+    let tr = MdArray.transpose(arr, [2, 0, 1])?
+    assert MdArray.shape(tr) == [4, 2, 3]
+    assert tr.dims[0].name == "x" && tr.dims[1].name == "time" && tr.dims[2].name == "y"
+    // Element at (x=3, t=1, y=2) = 123.0
+    assert std.f64.abs(tr.data[3 * 6 + 1 * 3 + 2] - 123.0) < 1.0e-9
+
+    // Mosaic two 3D arrays along `time` -> shape (4, 3, 4)
+    let mos = md_mosaic([arr.clone(), arr], "time")?
+    assert MdArray.shape(mos) == [4, 3, 4]
+    assert mos.dims[0].coords.len() == 4
+    assert std.f64.abs(mos.data[2 * 12 + 2 * 4 + 3] - 23.0) < 1.0e-9
+}
+
+test "Phase 10: Zarr v3 N-D sharding_indexed, Blosc1, LZ4, BZ2, and bitround codecs" {
+    // Bitround test
+    let br32 = zarr_bitround_f32(3.14159265f32, 8)
+    assert std.f64.abs(br32.to_f64() - 3.14159265) < 0.02
+    let br64 = zarr_bitround_f64(3.141592653589793, 12)
+    assert std.f64.abs(br64 - 3.141592653589793) < 0.002
+
+    // Codec round-trips (Blosc LZ4+shuffle, Blosc Zstd, LZ4, BZ2)
+    let sample: Vec<u8> = Vec.with_capacity(256)
+    for i in 0u64..256 { sample.push(((i * 3) & 0xFF).to_u8()) }
+    for codec in ["blosc", "lz4", "bz2", "zstd", "gzip", "zlib"] {
+        let enc = md_compress_codec(codec, sample.view_of(), 4)?
+        let dec = md_decompress_codec(codec, enc.view_of(), 1024)?
+        assert dec.len() == sample.len()
+        assert dec[0] == sample[0] && dec[127] == sample[127] && dec[255] == sample[255]
+    }
+    let bl_zstd = zarr_blosc_compress(sample.view_of(), 4, "zstd", 1)?
+    let bl_dec = zarr_blosc_decompress(bl_zstd.view_of(), 1024)?
+    assert bl_dec == sample
+
+    // 3D Zarr v3 with sharding_indexed + blosc via MemFs
+    provide { std.sys.MemFs } {
+        let vals: Vec<f64> = []
+        for i in 0u64..64 { vals.push(i.to_f64() * 1.5) }
+        let arr3 = MdArray {
+            name: "cube"
+            dims: [MdDim { name: "t", size: 4 }, MdDim { name: "y", size: 4 }, MdDim { name: "x", size: 4 }]
+            dtype: .F32
+            data: vals.clone()
+        }
+        write_zarr_nd("/p10/sharded.zarr", arr3, [4, 4, 4], "blosc", [2, 2, 2])?
+        let rt = read_zarr_nd("/p10/sharded.zarr", "cube")?
+        assert MdArray.shape(rt) == [4, 4, 4]
+        assert rt.dims[0].name == "t" && rt.dims[2].name == "x"
+        for i in 0u64..64 {
+            assert std.f64.abs(rt.data[i] - vals[i]) < 1.0e-4
+        }
+    }
+}
+
+test "Phase 10: NetCDF-4/HDF5 (with Shuffle+Deflate), HDF4, and WMO GRIB2 round-trips" {
+    let vals: Vec<f64> = []
+    for i in 0u64..24 { vals.push(270.0 + i.to_f64() * 0.5) }
+    let arr3 = MdArray {
+        name: "t2m"
+        dims: [MdDim { name: "time", size: 2 }, MdDim { name: "lat", size: 3 }, MdDim { name: "lon", size: 4 }]
+        dtype: .F32
+        data: vals
+        nodata: .Some(-9999.0)
+        attrs: [MdAttr { name: "units", value: "K" }]
+    }
+    let grp = MdGroup {
+        name: "/"
+        dims: arr3.dims.clone()
+        arrays: [arr3]
+        attrs: [MdAttr { name: "Conventions", value: "CF-1.8" }]
+    }
+
+    // HDF5 / NetCDF-4 round-trip
+    let h5 = write_hdf5_bytes(grp, true)
+    assert detect_format_bytes(h5.view_of()) is .Hdf5
+    assert detect_format("era5.nc4", h5.view_of()) is .NetCdf
+    let h5_rt = read_netcdf_group_bytes(h5.view_of())?
+    assert h5_rt.arrays.len() == 1
+    assert h5_rt.arrays[0].name == "t2m"
+    assert MdArray.shape(h5_rt.arrays[0]) == [2, 3, 4]
+    assert h5_rt.arrays[0].dims[0].name == "time"
+    assert std.f64.abs(h5_rt.arrays[0].data[17] - (270.0 + 17.0 * 0.5)) < 1.0e-4
+
+    // HDF4 round-trip
+    let h4 = write_hdf4_bytes(grp)
+    assert detect_format_bytes(h4.view_of()) is .Hdf4
+    let h4_rt = read_hdf4_bytes(h4.view_of())?
+    assert h4_rt.arrays.len() == 1 && h4_rt.arrays[0].name == "t2m"
+    assert MdArray.shape(h4_rt.arrays[0]) == [2, 3, 4]
+    assert std.f64.abs(h4_rt.arrays[0].data[10] - 275.0) < 1.0e-4
+
+    // GRIB2 round-trip (with nodata bitmap)
+    let g2_arr = MdArray {
+        name: "sst"
+        dims: [MdDim { name: "lat", size: 3 }, MdDim { name: "lon", size: 4 }]
+        dtype: .F32
+        data: [280.0, 281.5, -9999.0, 283.0, 284.0, 285.5, 286.0, 287.0, 288.0, 289.0, 290.0, 291.5]
+        nodata: .Some(-9999.0)
+    }
+    let bb = Bounds2 { min_x: -10.0, min_y: 40.0, max_x: 20.0, max_y: 55.0 }
+    let grib = write_grib2_bytes(g2_arr, bb, 16)?
+    assert detect_format_bytes(grib.view_of()) is .Grib
+    let (g2_rt, bb_rt) = read_grib2_bytes(grib.view_of())?
+    assert g2_rt.arrays.len() == 1
+    assert MdArray.shape(g2_rt.arrays[0]) == [3, 4]
+    assert std.f64.abs(bb_rt.min_x - (-10.0)) < 1.0e-4
+    assert std.f64.abs(g2_rt.arrays[0].data[0] - 280.0) < 0.01
+    assert std.f64.abs(g2_rt.arrays[0].data[2] - (-9999.0)) < 1.0e-4
+    assert std.f64.abs(g2_rt.arrays[0].data[11] - 291.5) < 0.01
+}
+
+test "Phase 10: Hyperspectral ENVI cube read/write, wavelength subset, profile, RGB, and NDVI" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p10_hs")?
+        // 5-band cube (470nm B, 550nm G, 660nm R, 860nm NIR, 1400nm bad water-vapor band), 2x2 pixels
+        let gt = GeoTransform.north_up(500000.0, 4000000.0, 10.0, 10.0)?
+        let data: Vec<f64> = [
+            0.05, 0.06, 0.07, 0.08, // 470nm
+            0.10, 0.11, 0.12, 0.13, // 550nm
+            0.08, 0.09, 0.10, 0.11, // 660nm (Red)
+            0.40, 0.45, 0.50, 0.55, // 860nm (NIR)
+            0.00, 0.00, 0.00, 0.00, // 1400nm (bad)
+        ]
+        let r = make_driver_raster(2, 2, 5, .F32, gt, .Some("EPSG:32617"), .None, move data)
+        let cube = HyperspectralCube {
+            raster: r
+            wavelengths_nm: [470.0, 550.0, 660.0, 860.0, 1400.0]
+            fwhm_nm: [10.0, 10.0, 10.0, 10.0, 15.0]
+            bad_bands: [false, false, false, false, true]
+            wavelength_units: "Nanometers"
+            sensor: "AVIRIS-NG"
+        }
+        write_hyperspectral_envi("/p10_hs/scene.bsq", cube)?
+        let rt = read_hyperspectral_envi("/p10_hs/scene.bsq")?
+        assert rt.sensor == "AVIRIS-NG"
+        assert rt.wavelengths_nm.len() == 5
+        assert rt.bad_bands[4]
+
+        // Wavelength subset 500..900nm -> 3 good bands (550, 660, 860)
+        let sub = hs_subset_wavelengths(rt, 500.0, 900.0)?
+        assert sub.raster.band_count == 3
+
+        // Spectral profile skips bad band -> 4 entries
+        let prof = hs_spectral_profile(rt, 0, 0)?
+        assert prof.len() == 4
+        assert std.f64.abs(prof[3].0 - 860.0) < 1.0e-6
+
+        // RGB composite & NDVI: (0.40 - 0.08) / (0.40 + 0.08) = 0.6667
+        let rgb = hs_export_rgb(rt)?
+        assert rgb.band_count == 3
+        let ndvi = hs_spectral_index(rt, "ndvi")?
+        assert std.f64.abs(ndvi.data[0] - (0.32 / 0.48)) < 1.0e-4
+    }
+}

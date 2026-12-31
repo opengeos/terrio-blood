@@ -209,6 +209,9 @@ pub enum FormatId {
     Vpc
     Zarr
     NetCdf
+    Hdf5
+    Hdf4
+    Grib
     Csv
     Unknown
 }
@@ -258,6 +261,9 @@ pub fn FormatId.name(fmt: FormatId) -> str {
         .Vpc => "VPC"
         .Zarr => "Zarr"
         .NetCdf => "NetCDF"
+        .Hdf5 => "HDF5"
+        .Hdf4 => "HDF4"
+        .Grib => "GRIB2"
         .Csv => "CSV"
         .Unknown => "Unknown"
     }
@@ -268,7 +274,7 @@ pub fn FormatId.driver_kind(fmt: FormatId) -> DriverKind {
         .GeoTiff | .BigTiff | .MbTiles | .Png | .Jpeg | .Webp | .Jp2 | .AaiGrid | .SrtmHgt | .Dted | .Envi | .Ehdr | .Hfa | .Saga | .PcRaster | .Xyz | .Vrt => .Raster
         .GeoJson | .GeoPackage | .GeoParquet | .Shapefile | .FlatGeobuf | .Kml | .Gml | .Gpx | .TopoJson | .EsriJson | .EsriPbf | .Osm | .OsmPbf | .MapInfo | .CityJson | .CityGml | .Dxf | .Xlsx | .Csv => .Vector
         .Las | .Laz | .Ply | .E57 | .Ept | .Vpc => .PointCloud
-        .Zarr | .NetCdf => .Multidim
+        .Zarr | .NetCdf | .Hdf5 | .Hdf4 | .Grib => .Multidim
         .Unknown => .Unknown
     }
 }
