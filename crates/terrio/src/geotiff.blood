@@ -661,6 +661,9 @@ priv fn decompress_block(src: [u8], compression: u64, expected: u64, samples: u6
             }
             let npix = img.w.to_u64() * img.h.to_u64()
             let ch = if samples == 0 { 4u64 } else { samples }
+            if npix == 0 || ch > MAX_BLOCK_BYTES / npix || (expected > 0 && npix * ch > expected) {
+                fail TerrioError.Format { message: "TIFF lossy codec decoded dimensions exceed expected block size" }
+            }
             let out: Vec<u8> = Vec.with_capacity(npix * ch)
             for p in 0u64..npix {
                 let base = p * 4

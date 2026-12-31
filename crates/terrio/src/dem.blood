@@ -180,14 +180,18 @@ pub fn dem_hillshade(buf: RasterBuffer, opts: DemOptions) -> RasterBuffer fails 
                     std.f64.atan2(dz_dy, -dz_dx)
                 }
                 let shade = if opts.multidirectional {
-                    let s225 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos((360.0 - 225.0 + 90.0) * deg2rad - aspect_rad)
-                    let s270 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos((360.0 - 270.0 + 90.0) * deg2rad - aspect_rad)
-                    let s315 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos((360.0 - 315.0 + 90.0) * deg2rad - aspect_rad)
-                    let s360 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos((360.0 - 360.0 + 90.0) * deg2rad - aspect_rad)
-                    let w225 = std.f64.sin(aspect_rad - 225.0 * deg2rad)
-                    let w270 = std.f64.sin(aspect_rad - 270.0 * deg2rad)
-                    let w315 = std.f64.sin(aspect_rad - 315.0 * deg2rad)
-                    let w360 = std.f64.sin(aspect_rad - 360.0 * deg2rad)
+                    let az225 = (360.0 - 225.0 + 90.0) * deg2rad
+                    let az270 = (360.0 - 270.0 + 90.0) * deg2rad
+                    let az315 = (360.0 - 315.0 + 90.0) * deg2rad
+                    let az360 = (360.0 - 360.0 + 90.0) * deg2rad
+                    let s225 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos(az225 - aspect_rad)
+                    let s270 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos(az270 - aspect_rad)
+                    let s315 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos(az315 - aspect_rad)
+                    let s360 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos(az360 - aspect_rad)
+                    let w225 = std.f64.sin(aspect_rad - az225)
+                    let w270 = std.f64.sin(aspect_rad - az270)
+                    let w315 = std.f64.sin(aspect_rad - az315)
+                    let w360 = std.f64.sin(aspect_rad - az360)
                     let denom = w225 * w225 + w270 * w270 + w315 * w315 + w360 * w360
                     if denom > 1e-12 {
                         (w225 * w225 * std.f64.max(0.0, s225) + w270 * w270 * std.f64.max(0.0, s270) + w315 * w315 * std.f64.max(0.0, s315) + w360 * w360 * std.f64.max(0.0, s360)) / denom
@@ -619,20 +623,29 @@ pub fn dem_contours(buf: RasterBuffer, opts: ContourOptions) -> VectorLayer fail
     let levels: Vec<f64> = if opts.fixed_levels.len() > 0 {
         opts.fixed_levels.clone()
     } else {
-        if opts.interval <= 0.0 || !std.f64.is_finite(opts.interval) {
-            fail TerrioError.InvalidArgument { message: "contour interval must be positive and finite" }
+        if opts.interval <= 0.0 || !std.f64.is_finite(opts.interval) || !std.f64.is_finite(opts.offset) {
+            fail TerrioError.InvalidArgument { message: "contour interval and offset must be positive/finite" }
         }
         let st = compute_band_stats(buf, 0)?
         if st.valid_count == 0 {
             return VectorLayer { name: "contours", crs_spec: buf.crs_spec.clone(), features: [] }
         }
-        let k_start = std.f64.ceil((st.min - opts.offset) / opts.interval).to_i64()
-        let k_end = std.f64.floor((st.max - opts.offset) / opts.interval).to_i64()
+        let ks_f = std.f64.ceil((st.min - opts.offset) / opts.interval)
+        let ke_f = std.f64.floor((st.max - opts.offset) / opts.interval)
+        if !std.f64.is_finite(ks_f) || !std.f64.is_finite(ke_f) || std.f64.abs(ks_f) > 1.0e15 || std.f64.abs(ke_f) > 1.0e15 {
+            fail TerrioError.InvalidArgument { message: "contour interval too small for elevation range" }
+        }
         let ls: Vec<f64> = []
-        let k = k_start
-        while k <= k_end && ls.len() < 10_000 {
-            ls.push(opts.offset + k.to_f64() * opts.interval)
-            k += 1
+        if ke_f >= ks_f {
+            let span = ke_f - ks_f
+            let count: u64 = if !std.f64.is_finite(span) || span >= 9_999.0 {
+                10_000
+            } else {
+                span.to_u64() + 1
+            }
+            for idx in 0u64..count {
+                ls.push(opts.offset + (ks_f + idx.to_f64()) * opts.interval)
+            }
         }
         ls
     }
