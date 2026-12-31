@@ -12,5 +12,10 @@ Package {
         Dep { name: "xml", source: .Blood }
         Dep { name: "snappy", source: .Blood }
         Dep { name: "cache", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "lz4", source: .Blood }
+        Dep { name: "proto", source: .Blood }
     ]
 }

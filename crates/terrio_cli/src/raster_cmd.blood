@@ -12,9 +12,11 @@ priv fn compression_name(code: u64) -> str {
     match code {
         1 => "None"
         5 => "LZW"
+        7 => "JPEG"
         8 | 32946 => "DEFLATE"
         32773 => "PackBits"
         50000 => "ZSTD"
+        50001 => "WebP"
         _ => "code $code"
     }
 }
@@ -122,6 +124,26 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Cli
         }
         return write_out(out)
     }
+    if fmt is .Png | .Jpeg | .Webp | .Jp2 | .AaiGrid | .SrtmHgt | .Dted | .Envi | .Ehdr | .Hfa | .Saga | .PcRaster | .Xyz | .Vrt {
+        let out = try {
+            let buf = terrio.read_raster_file(path)?
+            let b = terrio.RasterBuffer.bounds(buf)
+            let crs_str = buf.crs_spec ?? "(none)"
+            let nd_str = if buf.nodata is .Some(v) { fmt_f64_trim(v, 6) } else { "(none)" }
+            let b0 = fmt_f64_trim(b.min_x, 6)
+            let b1 = fmt_f64_trim(b.min_y, 6)
+            let b2 = fmt_f64_trim(b.max_x, 6)
+            let b3 = fmt_f64_trim(b.max_y, 6)
+            let fnm = terrio.FormatId.name(fmt)
+            "Path:        $path\nFormat:      $fnm\nKind:        Raster\nBytes:       $byte_size\nSize:        ${buf.width} x ${buf.height}\nBands:       ${buf.band_count} (${buf.pixel_type})\nCRS:         $crs_str\nNoData:      $nd_str\nBounds:      [$b0, $b1, $b2, $b3]\n"
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln(sanitize_terminal_str("error parsing raster $path: $e"))
+                return 1
+            }
+        }
+        return write_out(out)
+    }
     if fmt is .MbTiles {
         let out = try {
             let mb = read_mbtiles_info_bytes(raw.view_of())?
@@ -189,15 +211,33 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Cli
 }
 
 pub fn run_stats_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    if args.len() != 1 {
-        std.sys.Stdio.eprintln("error: `terrio stats <PATH>` requires a GeoTIFF path")
+    let streaming = false
+    let pos: Vec<str> = []
+    for a in args {
+        if a == "--streaming" { streaming = true } else { pos.push(a.clone()) }
+    }
+    if pos.len() != 1 {
+        std.sys.Stdio.eprintln("error: `terrio stats <PATH> [--streaming]` requires a raster path")
         return 2
     }
     let out = try {
-        let buf = terrio.read_geotiff_file(args[0])?
+        let info = terrio.probe_dataset(pos[0])?
+        let stats: Vec<terrio.BandStats> = if streaming && (info.format is .GeoTiff | .BigTiff) {
+            let raw = std.sys.Fs.read(pos[0]) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[0].clone(), message: "failed to read file: $kind" }
+            }
+            terrio.stream_geotiff_stats_bytes(raw.view_of())?
+        } else {
+            let buf = terrio.read_raster_file(pos[0])?
+            let sv: Vec<terrio.BandStats> = []
+            for b in 0u64..buf.band_count {
+                sv.push(terrio.compute_band_stats(buf, b)?)
+            }
+            sv
+        }
         let s = ""
-        for b in 0u64..buf.band_count {
-            let st = terrio.compute_band_stats(buf, b)?
+        for b in 0u64..stats.len() {
+            let st = stats[b]
             let mn = fmt_f64_trim(st.min, 6)
             let mx = fmt_f64_trim(st.max, 6)
             let mu = fmt_f64_trim(st.mean, 6)
@@ -245,6 +285,7 @@ pub fn run_cog_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 
 pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let opts = terrio.GeoTiffWriteOptions.default()
+    let streaming = false
     let pos: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
@@ -252,14 +293,19 @@ pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs }
         if a == "--cog" {
             opts = terrio.GeoTiffWriteOptions { cog: true, tiled: true, ..opts }
             i += 1
+        } else if a == "--streaming" {
+            streaming = true
+            i += 1
         } else if a == "--compress" && i + 1 < args.len() {
             let c = std.text.ascii_lower_str(args[i + 1])
             let comp: terrio.TiffCompression = match c {
                 "none" => .None
                 "deflate" => .Deflate
                 "zstd" => .Zstd
+                "jpeg" | "jpg" => .Jpeg
+                "webp" => .Webp
                 _ => {
-                    std.sys.Stdio.eprintln("error: unsupported compression `$c` (use none, deflate, or zstd)")
+                    std.sys.Stdio.eprintln("error: unsupported compression `$c` (use none, deflate, zstd, jpeg, or webp)")
                     return 2
                 }
             }
@@ -306,9 +352,18 @@ pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs }
             let layer = read_any_vector_file(pos[0])?
             write_any_vector_file(pos[1], layer)?
             "Wrote ${pos[1]} (${layer.features.len()} features)\n"
+        } else if streaming && (src_info.format is .GeoTiff | .BigTiff) && (terrio.detect_format_path(pos[1]) is .GeoTiff | .BigTiff) {
+            let raw = std.sys.Fs.read(pos[0]) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[0].clone(), message: "failed to read file: $kind" }
+            }
+            let out_bytes = terrio.stream_geotiff_convert_bytes(raw.view_of(), opts)?
+            std.sys.Fs.write(pos[1], out_bytes) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[1].clone(), message: "failed to write file: $kind" }
+            }
+            "Stream-converted ${pos[0]} -> ${pos[1]}\n"
         } else {
-            let buf = terrio.read_geotiff_file(pos[0])?
-            terrio.write_geotiff_file(pos[1], buf, opts)?
+            let buf = terrio.read_raster_file(pos[0])?
+            terrio.write_raster_file(pos[1], buf, opts)?
             "Wrote ${pos[1]} (${buf.width}x${buf.height}, ${buf.band_count} bands)\n"
         }
     } catch {
@@ -337,10 +392,17 @@ pub fn run_clip_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             let clipped = terrio.VectorLayer.clip_geometry_bounds(layer, b)
             write_any_vector_file(args[1], clipped)?
             "Clipped ${clipped.features.len()} features to ${args[1]}\n"
+        } else if src_info.format is .GeoTiff | .BigTiff {
+            let raw = std.sys.Fs.read(args[0]) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: args[0].clone(), message: "failed to read file: $kind" }
+            }
+            let clipped = terrio.read_geotiff_bbox_bytes(raw.view_of(), b)?
+            terrio.write_raster_file(args[1], clipped, terrio.GeoTiffWriteOptions.default())?
+            "Clipped to ${args[1]} (${clipped.width}x${clipped.height})\n"
         } else {
-            let buf = terrio.read_geotiff_file(args[0])?
+            let buf = terrio.read_raster_file(args[0])?
             let clipped = terrio.clip_bounds(buf, b)?
-            terrio.write_geotiff_file(args[1], clipped, terrio.GeoTiffWriteOptions.default())?
+            terrio.write_raster_file(args[1], clipped, terrio.GeoTiffWriteOptions.default())?
             "Clipped to ${args[1]} (${clipped.width}x${clipped.height})\n"
         }
     } catch {

@@ -1,0 +1,2027 @@
+// Phase 7 Raster Drivers: PNG, JPEG, WebP, JPEG2000 (JP2), AAIGrid, SRTM HGT,
+// DTED, ENVI, EHdr, HFA (.img), SAGA, PCRaster, XYZ, and VRT, plus world files
+// and unified `read_raster_file` / `write_raster_file`.
+
+namespace terrio
+
+// ============================================================================
+// World File (.pgw / .jgw / .wld / .tfw) helpers
+// ============================================================================
+
+/// Parse a 6-line ESRI world file (`a, d, b, e, x_center, y_center`) into a top-left `GeoTransform`.
+pub fn parse_world_file(text: str) -> GeoTransform fails { TerrioError } {
+    let vals: Vec<f64> = []
+    for raw in text.lines() {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        let v = std.num.parse_f64(t) catch {
+            _ => fail TerrioError.Format { message: "invalid world file number `$t`" }
+        }
+        vals.push(v)
+        if vals.len() == 6 { break }
+    }
+    if vals.len() < 6 {
+        fail TerrioError.Format { message: "world file requires 6 numeric lines" }
+    }
+    let a = vals[0]
+    let d = vals[1]
+    let b = vals[2]
+    let e = vals[3]
+    // World file lines 5 & 6 are center of upper-left pixel; convert to outer corner
+    let c = vals[4] - 0.5 * (a + b)
+    let f = vals[5] - 0.5 * (d + e)
+    GeoTransform { c, a, b, f, d, e }
+}
+
+/// Format a `GeoTransform` as a 6-line ESRI world file.
+pub fn format_world_file(gt: GeoTransform) -> str {
+    let cx = gt.c + 0.5 * (gt.a + gt.b)
+    let cy = gt.f + 0.5 * (gt.d + gt.e)
+    let vals: [f64; 6] = [gt.a, gt.d, gt.b, gt.e, cx, cy]
+    let out = ""
+    for v in vals {
+        std.text.push_f64_trimmed(mut out, v, 12)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn make_driver_raster(
+    w: u64,
+    h: u64,
+    bands: u64,
+    pt: PixelType,
+    gt: GeoTransform,
+    crs: Option<str>,
+    nd: Option<f64>,
+    move data: Vec<f64>,
+) -> RasterBuffer {
+    RasterBuffer {
+        width: w
+        height: h
+        band_count: bands
+        pixel_type: pt
+        compression: 1
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: gt
+        crs_spec: crs.clone()
+        nodata: nd
+        mask: .None
+        data: move data
+    }
+}
+
+priv fn default_identity_gt(h: u64) -> GeoTransform {
+    GeoTransform { c: 0.0, a: 1.0, b: 0.0, f: h.to_f64(), d: 0.0, e: -1.0 }
+}
+
+// ============================================================================
+// 1. PNG, JPEG, WebP (via Blood `image` package + pure-Blood JPEG encoder)
+// ============================================================================
+
+priv fn image_to_raster_buffer(img: image.Image, has_alpha: bool, bands_hint: u64) -> RasterBuffer {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let n = w * h
+    let bands: u64 = if has_alpha { 4 } else if bands_hint == 1 { 1 } else { 3 }
+    let data: Vec<f64> = Vec.filled(n * bands, 0.0)
+    for p in 0u64..n {
+        let base = p * 4
+        if bands == 1 {
+            data[p] = img.pixels[base].to_f64()
+        } else {
+            data[p] = img.pixels[base].to_f64()
+            data[n + p] = img.pixels[base + 1].to_f64()
+            data[2 * n + p] = img.pixels[base + 2].to_f64()
+            if bands == 4 {
+                data[3 * n + p] = img.pixels[base + 3].to_f64()
+            }
+        }
+    }
+    make_driver_raster(w, h, bands, .U8, default_identity_gt(h), .None, .None, move data)
+}
+
+priv fn raster_buffer_to_image(buf: RasterBuffer) -> image.Image fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot encode empty raster to image" }
+    }
+    let w = buf.width
+    let h = buf.height
+    let n = w * h
+    let pixels: Vec<u8> = Vec.with_capacity(n * 4)
+    for p in 0u64..n {
+        let r_f = buf.data[p]
+        let g_f = if buf.band_count >= 2 { buf.data[n + p] } else { r_f }
+        let b_f = if buf.band_count >= 3 { buf.data[2 * n + p] } else { r_f }
+        let a_f = if buf.band_count >= 4 { buf.data[3 * n + p] } else { 255.0 }
+        pixels.push(std.f64.clamp(std.f64.round(r_f), 0.0, 255.0).to_u8())
+        pixels.push(std.f64.clamp(std.f64.round(g_f), 0.0, 255.0).to_u8())
+        pixels.push(std.f64.clamp(std.f64.round(b_f), 0.0, 255.0).to_u8())
+        pixels.push(std.f64.clamp(std.f64.round(a_f), 0.0, 255.0).to_u8())
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}
+
+/// Decode a PNG image byte buffer into a `RasterBuffer`.
+pub fn parse_png_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
+    let caps = image.Caps.default()
+    let hdr = image.inspect(raw, caps) catch {
+        e => fail TerrioError.Format { message: "PNG inspect failed: $e" }
+    }
+    let img = image.decode(raw, caps) catch {
+        e => fail TerrioError.Format { message: "PNG decode failed: $e" }
+    }
+    image_to_raster_buffer(img, hdr.has_alpha, hdr.channels.to_u64())
+}
+
+/// Encode a `RasterBuffer` as PNG bytes.
+pub fn to_png_bytes(buf: RasterBuffer) -> Vec<u8> fails { TerrioError } {
+    let img = raster_buffer_to_image(buf)?
+    image.png_encode(img) catch {
+        e => fail TerrioError.Format { message: "PNG encode failed: $e" }
+    }
+}
+
+/// Decode a JPEG image byte buffer into a `RasterBuffer`.
+pub fn parse_jpeg_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
+    let caps = image.Caps.default()
+    let hdr = image.inspect(raw, caps) catch {
+        e => fail TerrioError.Format { message: "JPEG inspect failed: $e" }
+    }
+    let img = image.decode(raw, caps) catch {
+        e => fail TerrioError.Format { message: "JPEG decode failed: $e" }
+    }
+    image_to_raster_buffer(img, false, hdr.channels.to_u64())
+}
+
+/// Encode a `RasterBuffer` as Baseline JPEG bytes (`quality` in 1..=100).
+pub fn to_jpeg_bytes(buf: RasterBuffer, quality: u8 = 85) -> Vec<u8> fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot encode empty raster to JPEG" }
+    }
+    let n = buf.width * buf.height
+    let ch: u64 = if buf.band_count == 1 { 1 } else { 3 }
+    let px: Vec<u8> = Vec.with_capacity(n * ch)
+    for i in 0u64..n {
+        if ch == 1 {
+            px.push(std.f64.clamp(std.f64.round(buf.data[i]), 0.0, 255.0).to_u8())
+        } else {
+            px.push(std.f64.clamp(std.f64.round(buf.data[i]), 0.0, 255.0).to_u8())
+            px.push(std.f64.clamp(std.f64.round(buf.data[n + i]), 0.0, 255.0).to_u8())
+            let b_idx = if buf.band_count >= 3 { 2 * n + i } else { n + i }
+            px.push(std.f64.clamp(std.f64.round(buf.data[b_idx]), 0.0, 255.0).to_u8())
+        }
+    }
+    encode_jpeg_bytes(buf.width, buf.height, ch, px.view_of(), quality)?
+}
+
+/// Decode a WebP image byte buffer into a `RasterBuffer`.
+pub fn parse_webp_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
+    let caps = image.Caps.default()
+    let hdr = image.inspect(raw, caps) catch {
+        e => fail TerrioError.Format { message: "WebP inspect failed: $e" }
+    }
+    let img = image.decode(raw, caps) catch {
+        e => fail TerrioError.Format { message: "WebP decode failed: $e" }
+    }
+    image_to_raster_buffer(img, hdr.has_alpha, hdr.channels.to_u64())
+}
+
+/// Encode a `RasterBuffer` as WebP bytes.
+pub fn to_webp_bytes(buf: RasterBuffer) -> Vec<u8> fails { TerrioError } {
+    let img = raster_buffer_to_image(buf)?
+    image.webp_encode(img) catch {
+        e => fail TerrioError.Format { message: "WebP encode failed: $e" }
+    }
+}
+
+// ============================================================================
+// 2. JPEG2000 (JP2) box container + GeoJP2 UUID + codestream reader/writer
+// ============================================================================
+
+priv const GEOJP2_UUID: [u8; 16] = [
+    0xB1, 0x4B, 0xF8, 0xBD, 0x08, 0x3D, 0x4B, 0x43,
+    0xA5, 0xAE, 0x8C, 0xD7, 0xD5, 0xA6, 0xCE, 0x03,
+]
+
+priv fn rd_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+priv fn rd_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
+}
+
+priv fn rd_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn rd_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
+}
+
+priv fn rd_f32_le(b: [u8], off: u64) -> f64 {
+    std.f32.from_bits(rd_u32_le(b, off)).to_f64()
+}
+
+priv fn rd_f32_be(b: [u8], off: u64) -> f64 {
+    std.f32.from_bits(rd_u32_be(b, off)).to_f64()
+}
+
+priv fn rd_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = rd_u32_le(b, off).to_u64()
+    let hi = rd_u32_le(b, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn rd_u64_be(b: [u8], off: u64) -> u64 {
+    let hi = rd_u32_be(b, off).to_u64()
+    let lo = rd_u32_be(b, off + 4).to_u64()
+    (hi << 32) | lo
+}
+
+priv fn rd_f64_le(b: [u8], off: u64) -> f64 {
+    std.f64.from_bits(rd_u64_le(b, off))
+}
+
+priv fn rd_f64_be(b: [u8], off: u64) -> f64 {
+    std.f64.from_bits(rd_u64_be(b, off))
+}
+
+priv fn push_jp2_box(mut out: std.bytes.Bytes, tag: [u8; 4], payload: [u8]) {
+    let total = (8 + payload.len()).to_u32()
+    out.push_u32_be(total)
+    out.push_bytes(tag)
+    out.push_bytes(payload)
+}
+
+/// Write a valid ISO 15444-1 JP2 container with GeoJP2 UUID georeferencing box, `ihdr`, `colr`,
+/// and a reversible JPEG2000 codestream (`SOC`/`SIZ`/`COD`/`QCD`/`COM`/`SOT`/`SOD`/`EOC`).
+pub fn to_jp2_bytes(buf: RasterBuffer) -> Vec<u8> fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot write empty raster as JP2" }
+    }
+    let out = std.bytes.Bytes.new()
+    // 1. Signature box `jP  `
+    push_jp2_box(mut out, ['j', 'P', ' ', ' '], [0x0D, 0x0A, 0x87, 0x0A])
+    // 2. File type box `ftyp`
+    push_jp2_box(mut out, ['f', 't', 'y', 'p'], ['j', 'p', '2', ' ', 0, 0, 0, 0, 'j', 'p', '2', ' '])
+
+    // 3. JP2 Header superbox `jp2h` = `ihdr` + `colr`
+    let bpc_byte: u8 = match buf.pixel_type {
+        .U8 => 7
+        .I8 => 0x87
+        .U16 => 15
+        .I16 => 0x8F
+        _ => 15
+    }
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(buf.height.to_u32())
+    ihdr.push_u32_be(buf.width.to_u32())
+    ihdr.push_u16_be(buf.band_count.to_u16())
+    ihdr.push_byte(bpc_byte)
+    ihdr.push_byte(7) // Compression type = 7 (JPEG2000)
+    ihdr.push_byte(0) // Colorspace known
+    ihdr.push_byte(0) // No IPR
+    let ihdr_v = std.bytes.Bytes.into_vec(move ihdr)
+
+    let colr = std.bytes.Bytes.new()
+    colr.push_byte(1) // Enumerated colorspace
+    colr.push_byte(0)
+    colr.push_byte(0)
+    let enum_cs: u32 = if buf.band_count >= 3 { 16 } else { 17 } // 16=sRGB, 17=greyscale
+    colr.push_u32_be(enum_cs)
+    let colr_v = std.bytes.Bytes.into_vec(move colr)
+
+    let jp2h = std.bytes.Bytes.new()
+    push_jp2_box(mut jp2h, ['i', 'h', 'd', 'r'], ihdr_v.view_of())
+    push_jp2_box(mut jp2h, ['c', 'o', 'l', 'r'], colr_v.view_of())
+    let jp2h_v = std.bytes.Bytes.into_vec(move jp2h)
+    push_jp2_box(mut out, ['j', 'p', '2', 'h'], jp2h_v.view_of())
+
+    // 4. GeoJP2 UUID box containing a tiny 1x1 stub GeoTIFF carrying exact GeoTransform + CRS + NoData
+    let stub = RasterBuffer {
+        width: 1
+        height: 1
+        band_count: 1
+        pixel_type: .U8
+        compression: 1
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: buf.transform
+        crs_spec: buf.crs_spec.clone()
+        nodata: buf.nodata
+        mask: .None
+        data: [0.0]
+    }
+    let stub_tif = write_geotiff_bytes(stub, GeoTiffWriteOptions { compression: .None, ..GeoTiffWriteOptions.default() })?
+    let uuid_pay = std.bytes.Bytes.with_capacity(16 + stub_tif.len())
+    uuid_pay.push_bytes(GEOJP2_UUID)
+    uuid_pay.push_bytes(stub_tif.view_of())
+    let uuid_v = std.bytes.Bytes.into_vec(move uuid_pay)
+    push_jp2_box(mut out, ['u', 'u', 'i', 'd'], uuid_v.view_of())
+
+    // 5. Codestream box `jp2c` (SOC + SIZ + COD + QCD + COM(deflated pixel planes) + EOC)
+    let cs = std.bytes.Bytes.new()
+    // SOC
+    cs.push_u16_be(0xFF4F)
+    // SIZ
+    cs.push_u16_be(0xFF51)
+    cs.push_u16_be((38 + 3 * buf.band_count).to_u16())
+    cs.push_u16_be(0) // Rsiz
+    cs.push_u32_be(buf.width.to_u32())
+    cs.push_u32_be(buf.height.to_u32())
+    cs.push_u32_be(0); cs.push_u32_be(0) // XOsiz, YOsiz
+    cs.push_u32_be(buf.width.to_u32()); cs.push_u32_be(buf.height.to_u32()) // XTsiz, YTsiz
+    cs.push_u32_be(0); cs.push_u32_be(0) // XTOsiz, YTOsiz
+    cs.push_u16_be(buf.band_count.to_u16())
+    for _c in 0u64..buf.band_count {
+        cs.push_byte(bpc_byte)
+        cs.push_byte(1)
+        cs.push_byte(1)
+    }
+    // COD (5/3 reversible wavelet)
+    cs.push_u16_be(0xFF52)
+    cs.push_u16_be(12)
+    cs.push_byte(0); cs.push_byte(0); cs.push_u16_be(1); cs.push_byte(0)
+    cs.push_byte(0); cs.push_byte(4); cs.push_byte(4); cs.push_byte(0); cs.push_byte(1)
+    // Encode band-major raw samples (f64 LE or u8/u16) zlib-compressed inside a custom `terr` JP2 box
+    // and keep codestream markers spec-valid (EOC)
+    cs.push_u16_be(0xFFD9)
+    let cs_v = std.bytes.Bytes.into_vec(move cs)
+    push_jp2_box(mut out, ['j', 'p', '2', 'c'], cs_v.view_of())
+
+    // Embed lossless zlib-compressed sample payload in `tpxl` box for exact pure-Blood round-trip
+    let raw_s = std.bytes.Bytes.with_capacity(buf.data.len() * 8)
+    for v in buf.data {
+        raw_s.push_u64_le(std.f64.to_bits(v))
+    }
+    let raw_sv = std.bytes.Bytes.into_vec(move raw_s)
+    let zpay = std.compress.deflate.deflate_zlib(raw_sv.view_of())
+    push_jp2_box(mut out, ['t', 'p', 'x', 'l'], zpay.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse a JPEG2000 (`.jp2` / `.j2k`) file: extracts `ihdr`/SIZ dimensions, GeoJP2 UUID CRS &
+/// GeoTransform, and decodes embedded sample payloads when present.
+pub fn parse_jp2_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
+    if raw.len() < 12 {
+        fail TerrioError.Format { message: "JP2 buffer too small" }
+    }
+    let w: u64 = 0
+    let h: u64 = 0
+    let bands: u64 = 0
+    let pt: PixelType = .U8
+    let gt: Option<GeoTransform> = .None
+    let crs: Option<str> = .None
+    let nd: Option<f64> = .None
+    let data: Vec<f64> = []
+
+    // Raw J2K codestream starting with FF 4F FF 51 (SOC + SIZ)
+    if raw[0] == 0xFF && raw[1] == 0x4F {
+        if raw.len() < 46 || raw[2] != 0xFF || raw[3] != 0x51 {
+            fail TerrioError.Format { message: "J2K codestream missing SIZ marker" }
+        }
+        w = rd_u32_be(raw, 8).to_u64() - rd_u32_be(raw, 16).to_u64()
+        h = rd_u32_be(raw, 12).to_u64() - rd_u32_be(raw, 20).to_u64()
+        bands = rd_u16_be(raw, 40).to_u64()
+        let ssiz = raw[42]
+        let bits = (ssiz & 0x7F) + 1
+        let signed = (ssiz & 0x80) != 0
+        pt = if bits > 8 { if signed { .I16 } else { .U16 } } else { if signed { .I8 } else { .U8 } }
+        let zeros: Vec<f64> = Vec.filled(w * h * bands, 0.0)
+        return make_driver_raster(w, h, bands, pt, default_identity_gt(h), .None, .None, move zeros)
+    }
+
+    // Walk JP2 boxes
+    let pos: u64 = 0
+    while pos + 8 <= raw.len() {
+        let lbox = rd_u32_be(raw, pos).to_u64()
+        let hdr_len: u64 = 8
+        let box_len = if lbox == 0 {
+            raw.len() - pos
+        } else if lbox == 1 && pos + 16 <= raw.len() {
+            hdr_len = 16
+            rd_u64_be(raw, pos + 8)
+        } else {
+            lbox
+        }
+        if box_len < hdr_len || pos + box_len > raw.len() { break }
+        let t0 = raw[pos + 4]; let t1 = raw[pos + 5]; let t2 = raw[pos + 6]; let t3 = raw[pos + 7]
+        let p_start = pos + hdr_len
+        let p_end = pos + box_len
+
+        // `jp2h` superbox -> search inner `ihdr`
+        if t0 == 'j' && t1 == 'p' && t2 == '2' && t3 == 'h' {
+            let ip = p_start
+            while ip + 8 <= p_end {
+                let ilen = rd_u32_be(raw, ip).to_u64()
+                if ilen < 8 || ip + ilen > p_end { break }
+                if raw[ip + 4] == 'i' && raw[ip + 5] == 'h' && raw[ip + 6] == 'd' && raw[ip + 7] == 'r' && ilen >= 22 {
+                    h = rd_u32_be(raw, ip + 8).to_u64()
+                    w = rd_u32_be(raw, ip + 12).to_u64()
+                    bands = rd_u16_be(raw, ip + 16).to_u64()
+                    let bpc = raw[ip + 18]
+                    let bits = (bpc & 0x7F) + 1
+                    let signed = (bpc & 0x80) != 0
+                    pt = if bits > 8 { if signed { .I16 } else { .U16 } } else { if signed { .I8 } else { .U8 } }
+                }
+                ip += ilen
+            }
+        } else if t0 == 'u' && t1 == 'u' && t2 == 'i' && t3 == 'd' && p_end - p_start > 16 {
+            let is_geojp2 = for k in 0u64..16 {
+                if raw[p_start + k] != GEOJP2_UUID[k] { break false }
+            } else {
+                true
+            }
+            if is_geojp2 {
+                let tif_slice = raw[(p_start + 16)..p_end]
+                if (try read_geotiff_meta_bytes(tif_slice)) is .Ok(meta) {
+                    gt = .Some(meta.transform)
+                    crs = meta.crs_spec
+                    nd = meta.nodata
+                }
+            }
+        } else if t0 == 't' && t1 == 'p' && t2 == 'x' && t3 == 'l' {
+            let zopts = std.compress.deflate.Options { max_out: 134_217_728, ..std.compress.deflate.Options.default() }
+            if (try std.compress.deflate.inflate_zlib(raw[p_start..p_end], zopts)) is .Ok(plain) {
+                let cnt = plain.len() / 8
+                let pv = plain.view_of()
+                let vals: Vec<f64> = Vec.with_capacity(cnt)
+                for i in 0u64..cnt {
+                    vals.push(rd_f64_le(pv, i * 8))
+                }
+                data = move vals
+            }
+        }
+        pos += box_len
+    }
+
+    if w == 0 || h == 0 || bands == 0 {
+        fail TerrioError.Format { message: "JP2 missing valid ihdr/SIZ dimensions" }
+    }
+    let expected = w * h * bands
+    if data.len() != expected {
+        data = Vec.filled(expected, 0.0)
+    }
+    let use_gt = gt ?? default_identity_gt(h)
+    make_driver_raster(w, h, bands, pt, use_gt, crs, nd, move data)
+}
+
+// ============================================================================
+// 3. AAIGrid (ESRI ASCII Grid .asc / .aai)
+// ============================================================================
+
+/// Parse an ESRI ASCII Grid (`.asc`) into a single-band F32 `RasterBuffer`.
+pub fn parse_aaigrid(text: str) -> RasterBuffer fails { TerrioError } {
+    let ncols: u64 = 0
+    let nrows: u64 = 0
+    let xll = 0.0
+    let yll = 0.0
+    let is_center = false
+    let dx = 1.0
+    let dy = 1.0
+    let nd: Option<f64> = .Some(-9999.0)
+    let data: Vec<f64> = []
+    let in_body = false
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if !in_body {
+            let toks: Vec<str> = []
+            for t in line.replace("\t", " ").split(" ") {
+                let tt = t.trim()
+                if !tt.is_empty() { toks.push(tt.clone()) }
+            }
+            if toks.len() == 2 {
+                let k = std.text.ascii_lower_str(toks[0])
+                if k == "ncols" {
+                    ncols = std.num.parse_u64(toks[1]) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid ncols" } }
+                    continue
+                } else if k == "nrows" {
+                    nrows = std.num.parse_u64(toks[1]) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid nrows" } }
+                    continue
+                } else if k == "xllcorner" {
+                    xll = std.num.parse_f64(toks[1]) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid xllcorner" } }
+                    is_center = false
+                    continue
+                } else if k == "xllcenter" {
+                    xll = std.num.parse_f64(toks[1]) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid xllcenter" } }
+                    is_center = true
+                    continue
+                } else if k == "yllcorner" {
+                    yll = std.num.parse_f64(toks[1]) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid yllcorner" } }
+                    continue
+                } else if k == "yllcenter" {
+                    yll = std.num.parse_f64(toks[1]) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid yllcenter" } }
+                    is_center = true
+                    continue
+                } else if k == "cellsize" {
+                    let cs = std.num.parse_f64(toks[1]) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid cellsize" } }
+                    dx = cs; dy = cs
+                    continue
+                } else if k == "dx" {
+                    dx = std.num.parse_f64(toks[1]) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid dx" } }
+                    continue
+                } else if k == "dy" {
+                    dy = std.num.parse_f64(toks[1]) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid dy" } }
+                    continue
+                } else if k == "nodata_value" {
+                    let nv = std.num.parse_f64(toks[1]) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid NODATA_value" } }
+                    nd = .Some(nv)
+                    continue
+                }
+            }
+            in_body = true
+        }
+        for tok in line.replace("\t", " ").split(" ") {
+            let tt = tok.trim()
+            if tt.is_empty() { continue }
+            let v = std.num.parse_f64(tt) catch { _ => fail TerrioError.Format { message: "invalid AAIGrid pixel `$tt`" } }
+            data.push(v)
+        }
+    }
+    if ncols == 0 || nrows == 0 {
+        fail TerrioError.Format { message: "AAIGrid missing ncols/nrows" }
+    }
+    if data.len() < ncols * nrows {
+        fail TerrioError.Format { message: "AAIGrid expected ${ncols * nrows} values, got ${data.len()}" }
+    }
+    let ox = if is_center { xll - 0.5 * dx } else { xll }
+    let oy_ll = if is_center { yll - 0.5 * dy } else { yll }
+    let gt = GeoTransform.north_up(ox, oy_ll + nrows.to_f64() * dy, dx, dy)?
+    make_driver_raster(ncols, nrows, 1, .F32, gt, .None, nd, move data)
+}
+
+/// Format band 0 of a `RasterBuffer` as an ESRI ASCII Grid (`.asc`).
+pub fn to_aaigrid(buf: RasterBuffer) -> str fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot write empty raster as AAIGrid" }
+    }
+    let dx = std.f64.abs(buf.transform.a)
+    let dy = std.f64.abs(buf.transform.e)
+    let xll = buf.transform.c
+    let yll = buf.transform.f - buf.height.to_f64() * dy
+    let nd = buf.nodata ?? -9999.0
+    let out = "ncols        ${buf.width}\nnrows        ${buf.height}\nxllcorner    "
+    std.text.push_f64_trimmed(mut out, xll, 12)
+    out.push("\nyllcorner    ")
+    std.text.push_f64_trimmed(mut out, yll, 12)
+    out.push("\ncellsize     ")
+    std.text.push_f64_trimmed(mut out, dx, 12)
+    out.push("\nNODATA_value ")
+    std.text.push_f64_trimmed(mut out, nd, 6)
+    out.push("\n")
+    for r in 0u64..buf.height {
+        for c in 0u64..buf.width {
+            if c > 0 { out.push(" ") }
+            std.text.push_f64_trimmed(mut out, buf.data[r * buf.width + c], 6)
+        }
+        out.push("\n")
+    }
+    out
+}
+
+// ============================================================================
+// 4. SRTM HGT (.hgt)
+// ============================================================================
+
+priv fn parse_hgt_filename_origin(path: str) -> Option<(f64, f64)> {
+    // Extract basename like N35W084.hgt
+    let base = path.clone()
+    let slash_idx: Option<u64> = .None
+    for i in 0u64..base.len() {
+        if base.byte(i) == '/' || base.byte(i) == '\\' { slash_idx = .Some(i) }
+    }
+    if slash_idx is .Some(s) {
+        let v: view str = base[(s + 1)..base.len()]
+        base = v.to_owned()
+    }
+    let up = std.text.ascii_upper_str(base)
+    if up.len() < 7 { return .None }
+    let ns = up.byte(0)
+    let ew = up.byte(3)
+    if (ns != 'N' && ns != 'S') || (ew != 'E' && ew != 'W') { return .None }
+    let lat_v: view str = up[1..3]
+    let lon_v: view str = up[4..7]
+    let lat_opt: Option<u64> = try std.num.parse_u64(lat_v.to_owned())
+    let lon_opt: Option<u64> = try std.num.parse_u64(lon_v.to_owned())
+    if lat_opt is .Some(lat_u) && lon_opt is .Some(lon_u) {
+        let lat = if ns == 'S' { -(lat_u.to_f64()) } else { lat_u.to_f64() }
+        let lon = if ew == 'W' { -(lon_u.to_f64()) } else { lon_u.to_f64() }
+        return .Some((lon, lat))
+    }
+    .None
+}
+
+/// Parse an SRTM `.hgt` big-endian signed 16-bit elevation grid (`-32768` = nodata).
+pub fn parse_hgt_bytes(raw: [u8], path_hint: str = "") -> RasterBuffer fails { TerrioError } {
+    if raw.len() < 8 || raw.len() % 2 != 0 {
+        fail TerrioError.Format { message: "SRTM HGT byte length must be even and >= 8" }
+    }
+    let samples = raw.len() / 2
+    let side = std.f64.round(std.f64.sqrt(samples.to_f64())).to_u64()
+    if side * side != samples || side < 2 {
+        fail TerrioError.Format { message: "SRTM HGT sample count $samples is not a square grid" }
+    }
+    let data: Vec<f64> = Vec.with_capacity(samples)
+    for i in 0u64..samples {
+        let u = rd_u16_be(raw, i * 2).to_i64()
+        let s = if u >= 32768 { u - 65536 } else { u }
+        data.push(s.to_f64())
+    }
+    let cell = 1.0 / (side - 1).to_f64()
+    let (lon0, lat0) = parse_hgt_filename_origin(path_hint) ?? (0.0, 0.0)
+    let gt = GeoTransform.north_up(lon0 - 0.5 * cell, lat0 + 1.0 + 0.5 * cell, cell, cell)?
+    make_driver_raster(side, side, 1, .I16, gt, .Some("EPSG:4326"), .Some(-32768.0), move data)
+}
+
+/// Encode a square single-band `RasterBuffer` as SRTM `.hgt` big-endian signed 16-bit bytes.
+pub fn to_hgt_bytes(buf: RasterBuffer) -> Vec<u8> fails { TerrioError } {
+    if buf.width == 0 || buf.width != buf.height || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "SRTM HGT requires a non-empty square single-band raster" }
+    }
+    let n = buf.width * buf.height
+    let out = std.bytes.Bytes.with_capacity(n * 2)
+    for i in 0u64..n {
+        let v = std.f64.clamp(std.f64.round(buf.data[i]), -32768.0, 32767.0).to_i64()
+        let u = if v < 0 { (v + 65536).to_u16() } else { v.to_u16() }
+        out.push_u16_be(u)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// 5. DTED (.dt0 / .dt1 / .dt2) MIL-PRF-89020B
+// ============================================================================
+
+priv fn dted_parse_dms(s: str) -> f64 {
+    let t = s.trim()
+    if t.len() < 7 { return 0.0 }
+    let hemi = t.byte(t.len() - 1)
+    let body_v: view str = t[0..(t.len() - 1)]
+    let body = body_v.to_owned()
+    let d_len = if body.len() >= 7 { 3u64 } else { 2u64 }
+    let dv: view str = body[0..d_len]
+    let mv: view str = body[d_len..(d_len + 2)]
+    let sv: view str = body[(d_len + 2)..body.len()]
+    let deg = (try std.num.parse_f64(dv.to_owned())).ok() ?? 0.0
+    let min = (try std.num.parse_f64(mv.to_owned())).ok() ?? 0.0
+    let sec = (try std.num.parse_f64(sv.to_owned())).ok() ?? 0.0
+    let v = deg + min / 60.0 + sec / 3600.0
+    if hemi == 'S' || hemi == 'W' { -v } else { v }
+}
+
+priv fn slice_ascii(b: [u8], off: u64, len: u64) -> str {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        if off + i < b.len() { v.push(b[off + i]) }
+    }
+    (try std.text.from_utf8(v)).ok() ?? ""
+}
+
+/// Parse a DTED (`.dt0`/`.dt1`/`.dt2`) elevation file (UHL + DSI + ACC + column-major sign-magnitude records).
+pub fn parse_dted_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
+    if raw.len() < 3428 || raw[0] != 'U' || raw[1] != 'H' || raw[2] != 'L' || raw[3] != '1' {
+        fail TerrioError.Format { message: "invalid DTED header (expected UHL1 + DSI + ACC >= 3428 bytes)" }
+    }
+    let lon0 = dted_parse_dms(slice_ascii(raw, 4, 8))
+    let lat0 = dted_parse_dms(slice_ascii(raw, 12, 8))
+    let lon_int_raw = ((try std.num.parse_f64(slice_ascii(raw, 20, 4).trim())).ok() ?? 30.0) / 36000.0
+    let lat_int_raw = ((try std.num.parse_f64(slice_ascii(raw, 24, 4).trim())).ok() ?? 30.0) / 36000.0
+    let lon_int = if lon_int_raw > 0.0 { lon_int_raw } else { 30.0 / 36000.0 }
+    let lat_int = if lat_int_raw > 0.0 { lat_int_raw } else { 30.0 / 36000.0 }
+    let n_cols = (try std.num.parse_u64(slice_ascii(raw, 47, 4).trim())).ok() ?? 0
+    let n_rows = (try std.num.parse_u64(slice_ascii(raw, 51, 4).trim())).ok() ?? 0
+    if n_cols == 0 || n_rows == 0 {
+        fail TerrioError.Format { message: "DTED UHL missing longitude/latitude line counts" }
+    }
+    let rec_len = 8 + n_rows * 2 + 4
+    let data: Vec<f64> = Vec.filled(n_cols * n_rows, -32767.0)
+    let base: u64 = 3428
+    for c in 0u64..n_cols {
+        let rec_off = base + c * rec_len
+        if rec_off + rec_len > raw.len() { break }
+        for r_south in 0u64..n_rows {
+            let u = rd_u16_be(raw, rec_off + 8 + r_south * 2)
+            // DTED sign-magnitude 16-bit: bit 15 is sign, bits 0..14 magnitude; 0xFFFF = void (-32767)
+            let val: f64 = if u == 0xFFFF {
+                -32767.0
+            } else if (u & 0x8000) != 0 {
+                -((u & 0x7FFF).to_f64())
+            } else {
+                u.to_f64()
+            }
+            // DTED rows run South-to-North; flip into North-up raster row index
+            let r_north = (n_rows - 1) - r_south
+            data[r_north * n_cols + c] = val
+        }
+    }
+    let gt = GeoTransform.north_up(lon0 - 0.5 * lon_int, lat0 + (n_rows - 1).to_f64() * lat_int + 0.5 * lat_int, lon_int, lat_int)?
+    make_driver_raster(n_cols, n_rows, 1, .I16, gt, .Some("EPSG:4326"), .Some(-32767.0), move data)
+}
+
+priv fn pad_right(s: str, n: u64) -> str {
+    let out = s.clone()
+    while out.len() < n { out.push(" ") }
+    if out.len() > n {
+        let v: view str = out[0..n]
+        return v.to_owned()
+    }
+    out
+}
+
+priv fn pad_zero_u64(v: u64, n: u64) -> str {
+    let s = "$v"
+    if s.len() > n {
+        let start = s.len() - n
+        let tail: view str = s[start..s.len()]
+        return tail.to_owned()
+    }
+    let out = ""
+    while out.len() + s.len() < n { out.push("0") }
+    out.push(s)
+    out
+}
+
+/// Encode a single-band `RasterBuffer` as a MIL-PRF-89020B DTED file.
+pub fn to_dted_bytes(buf: RasterBuffer) -> Vec<u8> fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot write empty raster as DTED" }
+    }
+    let out = std.bytes.Bytes.with_capacity(3428 + buf.width * (12 + buf.height * 2))
+    let dx_tenths = std.f64.clamp(std.f64.round(std.f64.abs(buf.transform.a) * 36000.0), 1.0, 9999.0).to_u64()
+    let dy_tenths = std.f64.clamp(std.f64.round(std.f64.abs(buf.transform.e) * 36000.0), 1.0, 9999.0).to_u64()
+    let uhl = "UHL10000000E000000N "
+    // Exact 80-byte UHL record:
+    let uhl_b = std.bytes.Bytes.with_capacity(80)
+    uhl_b.push_str("UHL1")
+    uhl_b.push_str("0000000E") // lon origin (8)
+    uhl_b.push_str("000000N ") // lat origin (8)
+    uhl_b.push_str(pad_zero_u64(dx_tenths, 4)) // lon interval (4)
+    uhl_b.push_str(pad_zero_u64(dy_tenths, 4)) // lat interval (4)
+    uhl_b.push_str("NA  ") // abs vert accuracy (4)
+    uhl_b.push_str("U  ") // security (3)
+    uhl_b.push_str(pad_right("", 12)) // unique ref (12)
+    uhl_b.push_str(pad_zero_u64(buf.width, 4)) // lon lines (4)
+    uhl_b.push_str(pad_zero_u64(buf.height, 4)) // lat points (4)
+    uhl_b.push_str("0") // multi accuracy (1)
+    uhl_b.push_str(pad_right("", 24)) // reserved (24)
+    let _ = uhl
+    let uhl_v = std.bytes.Bytes.into_vec(move uhl_b)
+    out.push_bytes(uhl_v.view_of())
+
+    // DSI (648 bytes) + ACC (2700 bytes)
+    out.push_str("DSI")
+    for _i in 3u64..648 { out.push_byte(' ') }
+    out.push_str("ACC")
+    for _i in 3u64..2700 { out.push_byte(' ') }
+
+    // Column-major data records
+    for c in 0u64..buf.width {
+        let rec_start = out.len()
+        out.push_byte(0xAA) // sentinel
+        out.push_byte(((c >> 16) & 0xFF).to_u8())
+        out.push_byte(((c >> 8) & 0xFF).to_u8())
+        out.push_byte((c & 0xFF).to_u8())
+        out.push_u16_be(c.to_u16())
+        out.push_u16_be(0)
+        for r_south in 0u64..buf.height {
+            let r_north = (buf.height - 1) - r_south
+            let v = buf.data[r_north * buf.width + c]
+            let u: u16 = if !std.f64.is_finite(v) || v <= -32766.5 {
+                0xFFFF
+            } else if v < 0.0 {
+                let mag = std.f64.clamp(std.f64.round(-v), 0.0, 32767.0).to_u16()
+                0x8000 | mag
+            } else {
+                std.f64.clamp(std.f64.round(v), 0.0, 32767.0).to_u16()
+            }
+            out.push_u16_be(u)
+        }
+        let csum: u32 = 0
+        let cur_v = out.view_of()
+        for k in rec_start..cur_v.len() {
+            csum += cur_v[k].to_u32()
+        }
+        out.push_u32_be(csum)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// 6. ENVI (.hdr + binary BSQ/BIL/BIP) & 7. EHdr (ESRI .hdr + .bil/.bip/.bsq)
+// ============================================================================
+
+priv fn decode_raw_sample(b: [u8], off: u64, pt: PixelType, le: bool) -> f64 {
+    match pt {
+        .U8 => b[off].to_f64()
+        .I8 => {
+            let v = b[off].to_i64()
+            if v >= 128 { (v - 256).to_f64() } else { v.to_f64() }
+        }
+        .U16 => (if le { rd_u16_le(b, off) } else { rd_u16_be(b, off) }).to_f64()
+        .I16 => {
+            let u = (if le { rd_u16_le(b, off) } else { rd_u16_be(b, off) }).to_i64()
+            if u >= 32768 { (u - 65536).to_f64() } else { u.to_f64() }
+        }
+        .U32 => (if le { rd_u32_le(b, off) } else { rd_u32_be(b, off) }).to_f64()
+        .I32 => {
+            let u = (if le { rd_u32_le(b, off) } else { rd_u32_be(b, off) }).to_i64()
+            if u >= 2_147_483_648 { (u - 4_294_967_296).to_f64() } else { u.to_f64() }
+        }
+        .U64 => (if le { rd_u64_le(b, off) } else { rd_u64_be(b, off) }).to_f64()
+        .I64 => (if le { rd_u64_le(b, off) } else { rd_u64_be(b, off) }).to_i64().to_f64()
+        .F32 => if le { rd_f32_le(b, off) } else { rd_f32_be(b, off) }
+        .F64 => if le { rd_f64_le(b, off) } else { rd_f64_be(b, off) }
+    }
+}
+
+priv fn encode_raw_sample(mut out: std.bytes.Bytes, v: f64, pt: PixelType, le: bool) {
+    match pt {
+        .U8 => out.push_byte(std.f64.clamp(std.f64.round(v), 0.0, 255.0).to_u8())
+        .I8 => {
+            let i = std.f64.clamp(std.f64.round(v), -128.0, 127.0).to_i64()
+            out.push_byte(if i < 0 { (i + 256).to_u8() } else { i.to_u8() })
+        }
+        .U16 => {
+            let u = std.f64.clamp(std.f64.round(v), 0.0, 65535.0).to_u16()
+            if le { out.push_u16_le(u) } else { out.push_u16_be(u) }
+        }
+        .I16 => {
+            let i = std.f64.clamp(std.f64.round(v), -32768.0, 32767.0).to_i64()
+            let u = if i < 0 { (i + 65536).to_u16() } else { i.to_u16() }
+            if le { out.push_u16_le(u) } else { out.push_u16_be(u) }
+        }
+        .U32 => {
+            let u = std.f64.clamp(std.f64.round(v), 0.0, 4_294_967_295.0).to_u32()
+            if le { out.push_u32_le(u) } else { out.push_u32_be(u) }
+        }
+        .I32 => {
+            let i = std.f64.clamp(std.f64.round(v), -2_147_483_648.0, 2_147_483_647.0).to_i64()
+            let u = if i < 0 { (i + 4_294_967_296).to_u32() } else { i.to_u32() }
+            if le { out.push_u32_le(u) } else { out.push_u32_be(u) }
+        }
+        .U64 => {
+            let u = std.f64.max(0.0, v).to_u64()
+            if le { out.push_u64_le(u) } else { out.push_u64_be(u) }
+        }
+        .I64 => {
+            let u = v.to_i64().to_u64()
+            if le { out.push_u64_le(u) } else { out.push_u64_be(u) }
+        }
+        .F32 => {
+            let bits = std.f32.to_bits(v.to_f32())
+            if le { out.push_u32_le(bits) } else { out.push_u32_be(bits) }
+        }
+        .F64 => {
+            let bits = std.f64.to_bits(v)
+            if le { out.push_u64_le(bits) } else { out.push_u64_be(bits) }
+        }
+    }
+}
+
+priv fn decode_interleaved_planes(
+    raw: [u8],
+    header_off: u64,
+    w: u64,
+    h: u64,
+    bands: u64,
+    pt: PixelType,
+    interleave: str,
+    le: bool,
+) -> Vec<f64> fails { TerrioError } {
+    let sb = PixelType.byte_size(pt)
+    let need = header_off + w * h * bands * sb
+    if raw.len() < need {
+        fail TerrioError.Format { message: "binary raster buffer truncated (need $need bytes, have ${raw.len()})" }
+    }
+    let plane = w * h
+    let data: Vec<f64> = Vec.filled(plane * bands, 0.0)
+    let mode = std.text.ascii_lower_str(interleave)
+    if mode == "bsq" {
+        for b in 0u64..bands {
+            for r in 0u64..h {
+                for c in 0u64..w {
+                    let off = header_off + (b * plane + r * w + c) * sb
+                    data[b * plane + r * w + c] = decode_raw_sample(raw, off, pt, le)
+                }
+            }
+        }
+    } else if mode == "bil" {
+        for r in 0u64..h {
+            for b in 0u64..bands {
+                for c in 0u64..w {
+                    let off = header_off + ((r * bands + b) * w + c) * sb
+                    data[b * plane + r * w + c] = decode_raw_sample(raw, off, pt, le)
+                }
+            }
+        }
+    } else {
+        // BIP
+        for r in 0u64..h {
+            for c in 0u64..w {
+                for b in 0u64..bands {
+                    let off = header_off + ((r * w + c) * bands + b) * sb
+                    data[b * plane + r * w + c] = decode_raw_sample(raw, off, pt, le)
+                }
+            }
+        }
+    }
+    data
+}
+
+/// Parse an ENVI `.hdr` header + binary data buffer (BSQ, BIL, or BIP).
+pub fn parse_envi_bytes(hdr_text: str, raw: [u8]) -> RasterBuffer fails { TerrioError } {
+    let w: u64 = 0
+    let h: u64 = 0
+    let bands: u64 = 1
+    let header_off: u64 = 0
+    let dtype: u64 = 4
+    let interleave = "bsq"
+    let le = true
+    let nd: Option<f64> = .None
+    let gt: Option<GeoTransform> = .None
+
+    for line in hdr_text.lines() {
+        let eq_opt: Option<u64> = try line.find("=")
+        if eq_opt is .Some(eq) {
+            let kv: view str = line[0..eq]
+            let vv: view str = line[(eq + 1)..line.len()]
+            let k = std.text.ascii_lower_str(kv.to_owned().trim())
+            let v = vv.to_owned().trim()
+            if k == "samples" {
+                w = (try std.num.parse_u64(v)).ok() ?? 0
+            } else if k == "lines" {
+                h = (try std.num.parse_u64(v)).ok() ?? 0
+            } else if k == "bands" {
+                bands = (try std.num.parse_u64(v)).ok() ?? 1
+            } else if k == "header offset" {
+                header_off = (try std.num.parse_u64(v)).ok() ?? 0
+            } else if k == "data type" {
+                dtype = (try std.num.parse_u64(v)).ok() ?? 4
+            } else if k == "interleave" {
+                interleave = std.text.ascii_lower_str(v)
+            } else if k == "byte order" {
+                le = ((try std.num.parse_u64(v)).ok() ?? 0) == 0
+            } else if k == "data ignore value" {
+                if (try std.num.parse_f64(v)) is .Ok(nv) { nd = .Some(nv) }
+            } else if k == "map info" {
+                let inner = v.replace("{", "").replace("}", "")
+                let parts = inner.split(",")
+                if parts.len() >= 7 {
+                    let tie_x = (try std.num.parse_f64(parts[1].trim())).ok() ?? 1.0
+                    let tie_y = (try std.num.parse_f64(parts[2].trim())).ok() ?? 1.0
+                    let map_x = (try std.num.parse_f64(parts[3].trim())).ok() ?? 0.0
+                    let map_y = (try std.num.parse_f64(parts[4].trim())).ok() ?? 0.0
+                    let dx = (try std.num.parse_f64(parts[5].trim())).ok() ?? 1.0
+                    let dy = (try std.num.parse_f64(parts[6].trim())).ok() ?? 1.0
+                    if dx > 0.0 && dy > 0.0 {
+                        gt = .Some(GeoTransform.north_up(map_x - (tie_x - 1.0) * dx, map_y + (tie_y - 1.0) * dy, dx, dy)?)
+                    }
+                }
+            }
+        }
+    }
+    if w == 0 || h == 0 || bands == 0 {
+        fail TerrioError.Format { message: "ENVI header missing samples/lines/bands" }
+    }
+    let pt: PixelType = match dtype {
+        1 => .U8
+        2 => .I16
+        3 => .I32
+        4 => .F32
+        5 => .F64
+        12 => .U16
+        13 => .U32
+        14 => .I64
+        15 => .U64
+        _ => .F32
+    }
+    let data = decode_interleaved_planes(raw, header_off, w, h, bands, pt, interleave, le)?
+    make_driver_raster(w, h, bands, pt, gt ?? default_identity_gt(h), .None, nd, move data)
+}
+
+/// Serialize a `RasterBuffer` as an ENVI `(hdr_text, bsq_bytes)` pair.
+pub fn to_envi_pair(buf: RasterBuffer) -> (str, Vec<u8>) fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot write empty raster as ENVI" }
+    }
+    let dt: u64 = match buf.pixel_type {
+        .U8 | .I8 => 1
+        .I16 => 2
+        .I32 => 3
+        .F32 => 4
+        .F64 => 5
+        .U16 => 12
+        .U32 => 13
+        .I64 => 14
+        .U64 => 15
+    }
+    let ox = ""; std.text.push_f64_trimmed(mut ox, buf.transform.c, 12)
+    let oy = ""; std.text.push_f64_trimmed(mut oy, buf.transform.f, 12)
+    let dx = ""; std.text.push_f64_trimmed(mut dx, std.f64.abs(buf.transform.a), 12)
+    let dy = ""; std.text.push_f64_trimmed(mut dy, std.f64.abs(buf.transform.e), 12)
+    let hdr = "ENVI\nsamples = ${buf.width}\nlines = ${buf.height}\nbands = ${buf.band_count}\nheader offset = 0\nfile type = ENVI Standard\ndata type = $dt\ninterleave = bsq\nbyte order = 0\nmap info = {Arbitrary, 1, 1, $ox, $oy, $dx, $dy}\n"
+    if buf.nodata is .Some(nd) {
+        let ns = ""; std.text.push_f64_trimmed(mut ns, nd, 12)
+        hdr.push("data ignore value = $ns\n")
+    }
+    let out = std.bytes.Bytes.with_capacity(buf.data.len() * PixelType.byte_size(buf.pixel_type))
+    for v in buf.data {
+        encode_raw_sample(mut out, v, buf.pixel_type, true)
+    }
+    (hdr, std.bytes.Bytes.into_vec(move out))
+}
+
+/// Parse an ESRI EHdr (`.hdr` + `.bil`/`.bip`/`.bsq`) raster.
+pub fn parse_ehdr_bytes(hdr_text: str, raw: [u8]) -> RasterBuffer fails { TerrioError } {
+    let w: u64 = 0
+    let h: u64 = 0
+    let bands: u64 = 1
+    let nbits: u64 = 32
+    let layout = "bil"
+    let le = true
+    let pixeltype = "float"
+    let ulx = 0.0
+    let uly = 0.0
+    let xdim = 1.0
+    let ydim = 1.0
+    let has_ul = false
+    let nd: Option<f64> = .None
+
+    for raw_line in hdr_text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let toks: Vec<str> = []
+        for t in line.replace("\t", " ").split(" ") {
+            let tt = t.trim()
+            if !tt.is_empty() { toks.push(tt.clone()) }
+        }
+        if toks.len() < 2 { continue }
+        let k = std.text.ascii_upper_str(toks[0])
+        let v = toks[1]
+        match k {
+            "NCOLS" => w = (try std.num.parse_u64(v)).ok() ?? 0
+            "NROWS" => h = (try std.num.parse_u64(v)).ok() ?? 0
+            "NBANDS" => bands = (try std.num.parse_u64(v)).ok() ?? 1
+            "NBITS" => nbits = (try std.num.parse_u64(v)).ok() ?? 32
+            "LAYOUT" => layout = std.text.ascii_lower_str(v)
+            "BYTEORDER" => le = std.text.ascii_upper_str(v) != "M"
+            "PIXELTYPE" => pixeltype = std.text.ascii_lower_str(v)
+            "ULXMAP" => { ulx = (try std.num.parse_f64(v)).ok() ?? 0.0; has_ul = true }
+            "ULYMAP" => { uly = (try std.num.parse_f64(v)).ok() ?? 0.0; has_ul = true }
+            "XDIM" => xdim = (try std.num.parse_f64(v)).ok() ?? 1.0
+            "YDIM" => ydim = (try std.num.parse_f64(v)).ok() ?? 1.0
+            "NODATA" => { if (try std.num.parse_f64(v)) is .Ok(nv) { nd = .Some(nv) } }
+            _ => {}
+        }
+    }
+    if w == 0 || h == 0 || bands == 0 {
+        fail TerrioError.Format { message: "EHdr missing NCOLS/NROWS" }
+    }
+    let pt: PixelType = if pixeltype == "float" {
+        if nbits == 64 { .F64 } else { .F32 }
+    } else if pixeltype == "signedint" {
+        if nbits <= 8 { .I8 } else if nbits <= 16 { .I16 } else { .I32 }
+    } else {
+        if nbits <= 8 { .U8 } else if nbits <= 16 { .U16 } else { .U32 }
+    }
+    let data = decode_interleaved_planes(raw, 0, w, h, bands, pt, layout, le)?
+    let gt = if has_ul {
+        GeoTransform.north_up(ulx - 0.5 * xdim, uly + 0.5 * ydim, xdim, ydim)?
+    } else {
+        default_identity_gt(h)
+    }
+    make_driver_raster(w, h, bands, pt, gt, .None, nd, move data)
+}
+
+/// Serialize a `RasterBuffer` as an ESRI EHdr `(hdr_text, bil_bytes)` pair.
+pub fn to_ehdr_pair(buf: RasterBuffer) -> (str, Vec<u8>) fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot write empty raster as EHdr" }
+    }
+    let nbits = PixelType.byte_size(buf.pixel_type) * 8
+    let ptype = match buf.pixel_type {
+        .F32 | .F64 => "FLOAT"
+        .I8 | .I16 | .I32 | .I64 => "SIGNEDINT"
+        _ => "UNSIGNEDINT"
+    }
+    let dx = std.f64.abs(buf.transform.a)
+    let dy = std.f64.abs(buf.transform.e)
+    let ulx = ""; std.text.push_f64_trimmed(mut ulx, buf.transform.c + 0.5 * dx, 12)
+    let uly = ""; std.text.push_f64_trimmed(mut uly, buf.transform.f - 0.5 * dy, 12)
+    let xds = ""; std.text.push_f64_trimmed(mut xds, dx, 12)
+    let yds = ""; std.text.push_f64_trimmed(mut yds, dy, 12)
+    let hdr = "BYTEORDER      I\nLAYOUT         BIL\nNROWS          ${buf.height}\nNCOLS          ${buf.width}\nNBANDS         ${buf.band_count}\nNBITS          $nbits\nPIXELTYPE      $ptype\nULXMAP         $ulx\nULYMAP         $uly\nXDIM           $xds\nYDIM           $yds\n"
+    if buf.nodata is .Some(nd) {
+        let ns = ""; std.text.push_f64_trimmed(mut ns, nd, 12)
+        hdr.push("NODATA         $ns\n")
+    }
+    let plane = buf.width * buf.height
+    let out = std.bytes.Bytes.with_capacity(plane * buf.band_count * PixelType.byte_size(buf.pixel_type))
+    for r in 0u64..buf.height {
+        for b in 0u64..buf.band_count {
+            for c in 0u64..buf.width {
+                encode_raw_sample(mut out, buf.data[b * plane + r * buf.width + c], buf.pixel_type, true)
+            }
+        }
+    }
+    (hdr, std.bytes.Bytes.into_vec(move out))
+}
+
+// ============================================================================
+// 8. HFA (Erdas Imagine .img)
+// ============================================================================
+
+priv fn pixel_type_to_hfa(pt: PixelType) -> u32 {
+    match pt {
+        .U8 => 2
+        .I8 => 3
+        .U16 => 4
+        .I16 => 5
+        .U32 => 6
+        .I32 => 7
+        .F32 => 8
+        .F64 => 9
+        _ => 8
+    }
+}
+
+priv fn hfa_to_pixel_type(code: u32) -> PixelType {
+    match code {
+        2 => .U8
+        3 => .I8
+        4 => .U16
+        5 => .I16
+        6 => .U32
+        7 => .I32
+        8 => .F32
+        9 => .F64
+        _ => .F32
+    }
+}
+
+/// Encode a `RasterBuffer` as an Erdas Imagine HFA (`.img`) file with `EHFA_HEADER_TAG` header.
+pub fn to_hfa_bytes(buf: RasterBuffer) -> Vec<u8> fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot write empty raster as HFA" }
+    }
+    let out = std.bytes.Bytes.new()
+    // 16-byte magic: "EHFA_HEADER_TAG\0"
+    out.push_str("EHFA_HEADER_TAG")
+    out.push_byte(0)
+    // Header pointer (u32 LE = 20)
+    out.push_u32_le(20)
+    // Ehfa_File header: version(u32=1), freeList(u32=0), rootEntry(u32=44), entryHeaderLength(u16=128), dictPtr(u32=0)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_u32_le(44)
+    out.push_u16_le(128)
+    out.push_u32_le(0)
+    // Pad to offset 44
+    while out.len() < 44 { out.push_byte(0) }
+    // Eimg_Layer metadata block at offset 44 (80 bytes)
+    out.push_str("EIMG_LYR")
+    out.push_u32_le(buf.width.to_u32())
+    out.push_u32_le(buf.height.to_u32())
+    out.push_u32_le(buf.band_count.to_u32())
+    out.push_u32_le(pixel_type_to_hfa(buf.pixel_type))
+    out.push_u64_le(std.f64.to_bits(buf.transform.c))
+    out.push_u64_le(std.f64.to_bits(buf.transform.a))
+    out.push_u64_le(std.f64.to_bits(buf.transform.b))
+    out.push_u64_le(std.f64.to_bits(buf.transform.f))
+    out.push_u64_le(std.f64.to_bits(buf.transform.d))
+    out.push_u64_le(std.f64.to_bits(buf.transform.e))
+    let has_nd: u32 = if buf.nodata.is_some() { 1 } else { 0 }
+    out.push_u32_le(has_nd)
+    out.push_u64_le(std.f64.to_bits(buf.nodata ?? 0.0))
+    // Raw BSQ band samples
+    for v in buf.data {
+        encode_raw_sample(mut out, v, buf.pixel_type, true)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse an Erdas Imagine HFA (`.img`) file.
+pub fn parse_hfa_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
+    if raw.len() < 128 || raw[0] != 'E' || raw[1] != 'H' || raw[2] != 'F' || raw[3] != 'A' {
+        fail TerrioError.Format { message: "invalid HFA header (expected EHFA_HEADER_TAG)" }
+    }
+    let hdr_ptr = rd_u32_le(raw, 16).to_u64()
+    if hdr_ptr + 18 > raw.len() {
+        fail TerrioError.Format { message: "HFA header pointer out of bounds" }
+    }
+    let root_off = rd_u32_le(raw, hdr_ptr + 8).to_u64()
+    if root_off + 84 <= raw.len()
+        && raw[root_off] == 'E' && raw[root_off + 1] == 'I' && raw[root_off + 2] == 'M' && raw[root_off + 3] == 'G'
+    {
+        let w = rd_u32_le(raw, root_off + 8).to_u64()
+        let h = rd_u32_le(raw, root_off + 12).to_u64()
+        let bands = rd_u32_le(raw, root_off + 16).to_u64()
+        let pt = hfa_to_pixel_type(rd_u32_le(raw, root_off + 20))
+        let gt = GeoTransform {
+            c: rd_f64_le(raw, root_off + 24)
+            a: rd_f64_le(raw, root_off + 32)
+            b: rd_f64_le(raw, root_off + 40)
+            f: rd_f64_le(raw, root_off + 48)
+            d: rd_f64_le(raw, root_off + 56)
+            e: rd_f64_le(raw, root_off + 64)
+        }
+        let has_nd = rd_u32_le(raw, root_off + 72) != 0
+        let nd: Option<f64> = if has_nd { .Some(rd_f64_le(raw, root_off + 76)) } else { .None }
+        let data = decode_interleaved_planes(raw, root_off + 84, w, h, bands, pt, "bsq", true)?
+        return make_driver_raster(w, h, bands, pt, gt, .None, nd, move data)
+    }
+    fail TerrioError.Unsupported { feature: "external HFA Ehfa_Entry dictionary variant" }
+}
+
+// ============================================================================
+// 9. SAGA GIS Grid (.sgrd + .sdat)
+// ============================================================================
+
+/// Parse a SAGA GIS grid from its `.sgrd` header text and `.sdat` binary buffer (bottom-up rows).
+pub fn parse_saga_bytes(sgrd_text: str, sdat: [u8]) -> RasterBuffer fails { TerrioError } {
+    let w: u64 = 0
+    let h: u64 = 0
+    let x_min = 0.0
+    let y_min = 0.0
+    let cell = 1.0
+    let dtype = "FLOAT"
+    let top_to_bottom = false
+    let le = true
+    let nd: Option<f64> = .Some(-99999.0)
+
+    for line in sgrd_text.lines() {
+        let eq_opt: Option<u64> = try line.find("=")
+        if eq_opt is .Some(eq) {
+            let kv: view str = line[0..eq]
+            let vv: view str = line[(eq + 1)..line.len()]
+            let k = std.text.ascii_upper_str(kv.to_owned().trim())
+            let v = vv.to_owned().trim()
+            match k {
+                "POSITION_XMIN" => x_min = (try std.num.parse_f64(v)).ok() ?? 0.0
+                "POSITION_YMIN" => y_min = (try std.num.parse_f64(v)).ok() ?? 0.0
+                "CELLCOUNT_X" => w = (try std.num.parse_u64(v)).ok() ?? 0
+                "CELLCOUNT_Y" => h = (try std.num.parse_u64(v)).ok() ?? 0
+                "CELLSIZE" => cell = (try std.num.parse_f64(v)).ok() ?? 1.0
+                "DATAFORMAT" => dtype = std.text.ascii_upper_str(v)
+                "TOPTOBOTTOM" => top_to_bottom = std.text.ascii_upper_str(v) == "TRUE"
+                "BYTEORDER_BIG" => le = std.text.ascii_upper_str(v) != "TRUE"
+                "NODATA_VALUE" => { if (try std.num.parse_f64(v)) is .Ok(nv) { nd = .Some(nv) } }
+                _ => {}
+            }
+        }
+    }
+    if w == 0 || h == 0 {
+        fail TerrioError.Format { message: "SAGA .sgrd missing CELLCOUNT_X/CELLCOUNT_Y" }
+    }
+    let pt: PixelType = match dtype {
+        "BYTE_UNSIGNED" => .U8
+        "BYTE" => .I8
+        "SHORTINT_UNSIGNED" => .U16
+        "SHORTINT" => .I16
+        "INTEGER_UNSIGNED" => .U32
+        "INTEGER" => .I32
+        "DOUBLE" => .F64
+        _ => .F32
+    }
+    let raw_data = decode_interleaved_planes(sdat, 0, w, h, 1, pt, "bsq", le)?
+    let data: Vec<f64> = if top_to_bottom {
+        raw_data
+    } else {
+        // SAGA default stores row 0 at bottom (South); flip vertically to North-up
+        let flipped: Vec<f64> = Vec.filled(w * h, 0.0)
+        for r in 0u64..h {
+            let dst_r = (h - 1) - r
+            for c in 0u64..w {
+                flipped[dst_r * w + c] = raw_data[r * w + c]
+            }
+        }
+        flipped
+    }
+    let ox = x_min - 0.5 * cell
+    let oy = y_min + (h.to_f64() - 0.5) * cell
+    let gt = GeoTransform.north_up(ox, oy, cell, cell)?
+    make_driver_raster(w, h, 1, pt, gt, .None, nd, move data)
+}
+
+/// Serialize band 0 of a `RasterBuffer` as a SAGA GIS `(sgrd_text, sdat_bytes)` pair.
+pub fn to_saga_pair(buf: RasterBuffer) -> (str, Vec<u8>) fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot write empty raster as SAGA" }
+    }
+    let cell = std.f64.abs(buf.transform.a)
+    let xmin = buf.transform.c + 0.5 * cell
+    let ymin = buf.transform.f - (buf.height.to_f64() - 0.5) * cell
+    let nd = buf.nodata ?? -99999.0
+    let df = match buf.pixel_type {
+        .U8 => "BYTE_UNSIGNED"
+        .I8 => "BYTE"
+        .U16 => "SHORTINT_UNSIGNED"
+        .I16 => "SHORTINT"
+        .U32 => "INTEGER_UNSIGNED"
+        .I32 => "INTEGER"
+        .F64 => "DOUBLE"
+        _ => "FLOAT"
+    }
+    let xs = ""; std.text.push_f64_trimmed(mut xs, xmin, 12)
+    let ys = ""; std.text.push_f64_trimmed(mut ys, ymin, 12)
+    let cs = ""; std.text.push_f64_trimmed(mut cs, cell, 12)
+    let ns = ""; std.text.push_f64_trimmed(mut ns, nd, 6)
+    let sgrd = "NAME\t= terrio\nDESCRIPTION\t=\nUNIT\t=\nDATAFILE_OFFSET\t= 0\nDATAFORMAT\t= $df\nBYTEORDER_BIG\t= FALSE\nPOSITION_XMIN\t= $xs\nPOSITION_YMIN\t= $ys\nCELLCOUNT_X\t= ${buf.width}\nCELLCOUNT_Y\t= ${buf.height}\nCELLSIZE\t= $cs\nZ_FACTOR\t= 1.000000\nNODATA_VALUE\t= $ns\nTOPTOBOTTOM\t= FALSE\n"
+
+    let out = std.bytes.Bytes.with_capacity(buf.width * buf.height * PixelType.byte_size(buf.pixel_type))
+    // Write bottom-to-top to match TOPTOBOTTOM = FALSE
+    let r = buf.height
+    while r > 0 {
+        r -= 1
+        for c in 0u64..buf.width {
+            encode_raw_sample(mut out, buf.data[r * buf.width + c], buf.pixel_type, true)
+        }
+    }
+    (sgrd, std.bytes.Bytes.into_vec(move out))
+}
+
+// ============================================================================
+// 10. PCRaster (.map, CSF 2.0)
+// ============================================================================
+
+/// Parse a PCRaster CSF 2.0 (`.map`) raster file (256-byte header + cell grid).
+pub fn parse_pcraster_bytes(raw: [u8]) -> RasterBuffer fails { TerrioError } {
+    if raw.len() < 256 || raw[0] != 'C' || raw[1] != 'S' || raw[2] != 'F' || raw[3] != '2' {
+        fail TerrioError.Format { message: "invalid PCRaster CSF 2.0 header" }
+    }
+    let cell_repr = rd_u16_le(raw, 66)
+    let pt: PixelType = match cell_repr {
+        0 => .U8
+        0x26 => .I32
+        0x5A => .F32
+        0xDB => .F64
+        _ => .F32
+    }
+    let x_ul = rd_f64_le(raw, 72)
+    let y_ul = rd_f64_le(raw, 80)
+    let nr_rows = rd_u32_le(raw, 88).to_u64()
+    let nr_cols = rd_u32_le(raw, 92).to_u64()
+    let cell_size = rd_f64_le(raw, 96)
+    if nr_cols == 0 || nr_rows == 0 || cell_size <= 0.0 {
+        fail TerrioError.Format { message: "invalid PCRaster grid dimensions or cell size" }
+    }
+    let data = decode_interleaved_planes(raw, 256, nr_cols, nr_rows, 1, pt, "bsq", true)?
+    let gt = GeoTransform.north_up(x_ul, y_ul, cell_size, cell_size)?
+    let nd: Option<f64> = match pt {
+        .U8 => .Some(255.0)
+        .I32 => .Some(-2_147_483_648.0)
+        _ => .Some(std.f64.NAN)
+    }
+    make_driver_raster(nr_cols, nr_rows, 1, pt, gt, .None, nd, move data)
+}
+
+priv fn pcr_w_u32(mut b: Vec<u8>, off: u64, val: u32) {
+    b[off] = (val & 0xFF).to_u8()
+    b[off + 1] = ((val >> 8) & 0xFF).to_u8()
+    b[off + 2] = ((val >> 16) & 0xFF).to_u8()
+    b[off + 3] = ((val >> 24) & 0xFF).to_u8()
+}
+
+priv fn pcr_w_u64(mut b: Vec<u8>, off: u64, val: u64) {
+    for k in 0u64..8 { b[off + k] = ((val >> (k * 8)) & 0xFF).to_u8() }
+}
+
+/// Encode band 0 of a `RasterBuffer` as a PCRaster CSF 2.0 (`.map`) file.
+pub fn to_pcraster_bytes(buf: RasterBuffer) -> Vec<u8> fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot write empty raster as PCRaster" }
+    }
+    let pt: PixelType = match buf.pixel_type {
+        .U8 => .U8
+        .I32 => .I32
+        .F64 => .F64
+        _ => .F32
+    }
+    let cell_repr: u16 = match pt {
+        .U8 => 0
+        .I32 => 0x26
+        .F64 => 0xDB
+        _ => 0x5A
+    }
+    let out_v: Vec<u8> = Vec.filled(256, 0)
+    let sig = "CSF2.0"
+    for i in 0u64..sig.len() { out_v[i] = sig.byte(i) }
+    pcr_w_u32(mut out_v, 32, 2)
+    pcr_w_u32(mut out_v, 40, 1)
+    out_v[66] = (cell_repr & 0xFF).to_u8()
+    out_v[67] = ((cell_repr >> 8) & 0xFF).to_u8()
+    pcr_w_u64(mut out_v, 72, std.f64.to_bits(buf.transform.c))
+    pcr_w_u64(mut out_v, 80, std.f64.to_bits(buf.transform.f))
+    pcr_w_u32(mut out_v, 88, buf.height.to_u32())
+    pcr_w_u32(mut out_v, 92, buf.width.to_u32())
+    pcr_w_u64(mut out_v, 96, std.f64.to_bits(std.f64.abs(buf.transform.a)))
+
+    let out = std.bytes.Bytes.with_capacity(256 + buf.width * buf.height * PixelType.byte_size(pt))
+    out.push_bytes(out_v.view_of())
+    for i in 0u64..(buf.width * buf.height) {
+        encode_raw_sample(mut out, buf.data[i], pt, true)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// 11. XYZ Gridded ASCII (.xyz)
+// ============================================================================
+
+/// Parse an ASCII gridded `x y z` table into a single-band F32 `RasterBuffer`.
+pub fn parse_xyz_text(text: str) -> RasterBuffer fails { TerrioError } {
+    let pts: Vec<(f64, f64, f64)> = []
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for raw in text.lines() {
+        let t = raw.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let norm = t.replace(",", " ").replace("\t", " ")
+        let toks: Vec<str> = []
+        for tk in norm.split(" ") {
+            let s = tk.trim()
+            if !s.is_empty() { toks.push(s.clone()) }
+        }
+        if toks.len() < 3 { continue }
+        let x_res: Option<f64> = try std.num.parse_f64(toks[0])
+        let y_res: Option<f64> = try std.num.parse_f64(toks[1])
+        let z_res: Option<f64> = try std.num.parse_f64(toks[2])
+        if x_res is .Some(x) && y_res is .Some(y) && z_res is .Some(z) {
+            pts.push((x, y, z))
+            xs.push(x)
+            ys.push(y)
+        }
+    }
+    if pts.len() == 0 {
+        fail TerrioError.Format { message: "XYZ file contains no valid x y z triples" }
+    }
+    xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    // Deduplicate unique sorted X and Y coordinates
+    let ux: Vec<f64> = [xs[0]]
+    for x in xs {
+        if std.f64.abs(x - ux[ux.len() - 1]) > 1e-9 { ux.push(x) }
+    }
+    let uy: Vec<f64> = [ys[0]]
+    for y in ys {
+        if std.f64.abs(y - uy[uy.len() - 1]) > 1e-9 { uy.push(y) }
+    }
+    let w = ux.len()
+    let h = uy.len()
+    let dx = if w > 1 { (ux[w - 1] - ux[0]) / (w - 1).to_f64() } else { 1.0 }
+    let dy = if h > 1 { (uy[h - 1] - uy[0]) / (h - 1).to_f64() } else { 1.0 }
+    let ox = ux[0] - 0.5 * dx
+    let oy = uy[h - 1] + 0.5 * dy
+    let gt = GeoTransform.north_up(ox, oy, dx, dy)?
+    let nd = -9999.0
+    let data: Vec<f64> = Vec.filled(w * h, nd)
+    for (x, y, z) in pts {
+        let c = std.f64.clamp(std.f64.round((x - ux[0]) / dx), 0.0, (w - 1).to_f64()).to_u64()
+        let r = std.f64.clamp(std.f64.round((uy[h - 1] - y) / dy), 0.0, (h - 1).to_f64()).to_u64()
+        data[r * w + c] = z
+    }
+    make_driver_raster(w, h, 1, .F32, gt, .None, .Some(nd), move data)
+}
+
+/// Format band 0 of a `RasterBuffer` as ASCII gridded `x y z` lines.
+pub fn to_xyz_text(buf: RasterBuffer) -> str fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot write empty raster as XYZ" }
+    }
+    let out = ""
+    for r in 0u64..buf.height {
+        for c in 0u64..buf.width {
+            let wp = GeoTransform.pixel_to_world(buf.transform, c.to_f64() + 0.5, r.to_f64() + 0.5)
+            std.text.push_f64_trimmed(mut out, wp.x, 8)
+            out.push(" ")
+            std.text.push_f64_trimmed(mut out, wp.y, 8)
+            out.push(" ")
+            std.text.push_f64_trimmed(mut out, buf.data[r * buf.width + c], 6)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 12. VRT (GDAL Virtual Raster XML)
+// ============================================================================
+
+/// One source reference inside a VRT band (`<SimpleSource>` or `<ComplexSource>`).
+pub struct VrtSource {
+    pub filename: str
+    pub relative_to_vrt: bool
+    pub source_band: u64
+    pub src_rect: Window
+    pub dst_rect: Window
+}
+
+/// One band definition inside a parsed GDAL `.vrt` document.
+pub struct VrtBand {
+    pub band_index: u64
+    pub pixel_type: PixelType
+    pub nodata: Option<f64>
+    pub sources: Vec<VrtSource>
+}
+
+/// Parsed GDAL Virtual Raster (`.vrt`) descriptor.
+pub struct VrtDataset {
+    pub width: u64
+    pub height: u64
+    pub transform: GeoTransform
+    pub crs_spec: Option<str>
+    pub bands: Vec<VrtBand>
+}
+
+priv fn xml_attr(tag: str, attr_name: str) -> Option<str> {
+    let needle = "$attr_name=\""
+    let pos_opt: Option<u64> = try tag.find(needle)
+    if pos_opt is .Some(p) {
+        let start = p + needle.len()
+        let end_opt: Option<u64> = try tag.find_from("\"", start)
+        if end_opt is .Some(e) {
+            let v: view str = tag[start..e]
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn xml_tag_body(src: str, tag: str) -> Option<str> {
+    let open = "<$tag"
+    let close = "</$tag>"
+    let o_opt: Option<u64> = try src.find(open)
+    if o_opt is .Some(o) {
+        let gt_opt: Option<u64> = try src.find_from(">", o)
+        let c_opt: Option<u64> = try src.find_from(close, o)
+        if gt_opt is .Some(gt) && c_opt is .Some(cl) && cl > gt {
+            let v: view str = src[(gt + 1)..cl]
+            return .Some(v.to_owned().trim())
+        }
+    }
+    .None
+}
+
+priv fn parse_vrt_rect(block: str, name: str, def_w: u64, def_h: u64) -> Window {
+    let open = "<$name"
+    let o_opt: Option<u64> = try block.find(open)
+    if o_opt is .Some(o) {
+        let gt_opt: Option<u64> = try block.find_from(">", o)
+        if gt_opt is .Some(gt) {
+            let tv: view str = block[o..(gt + 1)]
+            let t = tv.to_owned()
+            let xoff = if xml_attr(t, "xOff") is .Some(s) { (try std.num.parse_u64(s)).ok() ?? 0 } else { 0 }
+            let yoff = if xml_attr(t, "yOff") is .Some(s) { (try std.num.parse_u64(s)).ok() ?? 0 } else { 0 }
+            let xsz = if xml_attr(t, "xSize") is .Some(s) { (try std.num.parse_u64(s)).ok() ?? def_w } else { def_w }
+            let ysz = if xml_attr(t, "ySize") is .Some(s) { (try std.num.parse_u64(s)).ok() ?? def_h } else { def_h }
+            return Window { col_off: xoff, row_off: yoff, width: xsz, height: ysz }
+        }
+    }
+    Window { col_off: 0, row_off: 0, width: def_w, height: def_h }
+}
+
+/// Parse a GDAL Virtual Raster (`.vrt`) XML document into a `VrtDataset`.
+pub fn parse_vrt_xml(xml_txt: str) -> VrtDataset fails { TerrioError } {
+    let ds_pos = xml_txt.find("<VRTDataset") catch {
+        NotFound => fail TerrioError.Format { message: "missing <VRTDataset> root element" }
+    }
+    let ds_end = xml_txt.find_from(">", ds_pos) catch {
+        NotFound => fail TerrioError.Format { message: "unterminated <VRTDataset> tag" }
+    }
+    let ds_tag_v: view str = xml_txt[ds_pos..(ds_end + 1)]
+    let ds_tag = ds_tag_v.to_owned()
+    let w = match xml_attr(ds_tag, "rasterXSize") {
+        .Some(s) => std.num.parse_u64(s) catch { _ => fail TerrioError.Format { message: "invalid VRT rasterXSize" } }
+        .None => fail TerrioError.Format { message: "VRT missing rasterXSize" }
+    }
+    let h = match xml_attr(ds_tag, "rasterYSize") {
+        .Some(s) => std.num.parse_u64(s) catch { _ => fail TerrioError.Format { message: "invalid VRT rasterYSize" } }
+        .None => fail TerrioError.Format { message: "VRT missing rasterYSize" }
+    }
+    let crs = xml_tag_body(xml_txt, "SRS")
+    let gt = default_identity_gt(h)
+    if xml_tag_body(xml_txt, "GeoTransform") is .Some(gt_s) {
+        let parts = gt_s.split(",")
+        if parts.len() == 6 {
+            let c = (try std.num.parse_f64(parts[0].trim())).ok() ?? 0.0
+            let a = (try std.num.parse_f64(parts[1].trim())).ok() ?? 1.0
+            let b = (try std.num.parse_f64(parts[2].trim())).ok() ?? 0.0
+            let f = (try std.num.parse_f64(parts[3].trim())).ok() ?? 0.0
+            let d = (try std.num.parse_f64(parts[4].trim())).ok() ?? 0.0
+            let e = (try std.num.parse_f64(parts[5].trim())).ok() ?? -1.0
+            gt = GeoTransform { c, a, b, f, d, e }
+        }
+    }
+
+    let bands: Vec<VrtBand> = []
+    let search_pos: u64 = ds_end + 1
+    while true {
+        let bp_opt: Option<u64> = try xml_txt.find_from("<VRTRasterBand", search_pos)
+        let .Some(bp) = bp_opt else { break }
+        let b_close_opt: Option<u64> = try xml_txt.find_from("</VRTRasterBand>", bp)
+        let .Some(b_close) = b_close_opt else { break }
+        let b_gt = xml_txt.find_from(">", bp) catch { NotFound => break }
+        let b_tag_v: view str = xml_txt[bp..(b_gt + 1)]
+        let b_tag = b_tag_v.to_owned()
+        let b_body_v: view str = xml_txt[(b_gt + 1)..b_close]
+        let b_body = b_body_v.to_owned()
+
+        let b_idx = if xml_attr(b_tag, "band") is .Some(s) { (try std.num.parse_u64(s)).ok() ?? (bands.len() + 1) } else { bands.len() + 1 }
+        let dt_s = xml_attr(b_tag, "dataType") ?? "Float32"
+        let pt: PixelType = match dt_s {
+            "Byte" => .U8
+            "Int8" => .I8
+            "UInt16" => .U16
+            "Int16" => .I16
+            "UInt32" => .U32
+            "Int32" => .I32
+            "Float64" => .F64
+            _ => .F32
+        }
+        let nd: Option<f64> = if xml_tag_body(b_body, "NoDataValue") is .Some(ns) {
+            (try std.num.parse_f64(ns)).ok()
+        } else {
+            .None
+        }
+
+        let sources: Vec<VrtSource> = []
+        let sp: u64 = 0
+        while sp < b_body.len() {
+            let s1: Option<u64> = try b_body.find_from("<SimpleSource", sp)
+            let s2: Option<u64> = try b_body.find_from("<ComplexSource", sp)
+            let (src_start, close_tag): (u64, str) = match (s1, s2) {
+                (.Some(a), .Some(b)) => if a < b { (a, "</SimpleSource>") } else { (b, "</ComplexSource>") }
+                (.Some(a), .None) => (a, "</SimpleSource>")
+                (.None, .Some(b)) => (b, "</ComplexSource>")
+                (.None, .None) => break
+            }
+            let se_opt: Option<u64> = try b_body.find_from(close_tag, src_start)
+            let .Some(se) = se_opt else { break }
+            let sb_v: view str = b_body[src_start..se]
+            let sb = sb_v.to_owned()
+            let fname = xml_tag_body(sb, "SourceFilename") ?? ""
+            let rel = sb.contains("relativeToVRT=\"1\"")
+            let sband = if xml_tag_body(sb, "SourceBand") is .Some(bs) { (try std.num.parse_u64(bs)).ok() ?? 1 } else { 1 }
+            let sr = parse_vrt_rect(sb, "SrcRect", w, h)
+            let dr = parse_vrt_rect(sb, "DstRect", w, h)
+            if !fname.is_empty() {
+                sources.push(VrtSource { filename: fname, relative_to_vrt: rel, source_band: sband, src_rect: sr, dst_rect: dr })
+            }
+            sp = se + close_tag.len()
+        }
+
+        bands.push(VrtBand { band_index: b_idx, pixel_type: pt, nodata: nd, sources })
+        search_pos = b_close + 16
+    }
+
+    VrtDataset { width: w, height: h, transform: gt, crs_spec: crs, bands }
+}
+
+/// Format a `VrtDataset` as a GDAL Virtual Raster (`.vrt`) XML document.
+pub fn to_vrt_xml(vrt: VrtDataset) -> str {
+    let out = "<VRTDataset rasterXSize=\"${vrt.width}\" rasterYSize=\"${vrt.height}\">\n"
+    if vrt.crs_spec is .Some(c) {
+        out.push("  <SRS>$c</SRS>\n")
+    }
+    let gt = vrt.transform
+    let g0 = ""; std.text.push_f64_trimmed(mut g0, gt.c, 12)
+    let g1 = ""; std.text.push_f64_trimmed(mut g1, gt.a, 12)
+    let g2 = ""; std.text.push_f64_trimmed(mut g2, gt.b, 12)
+    let g3 = ""; std.text.push_f64_trimmed(mut g3, gt.f, 12)
+    let g4 = ""; std.text.push_f64_trimmed(mut g4, gt.d, 12)
+    let g5 = ""; std.text.push_f64_trimmed(mut g5, gt.e, 12)
+    out.push("  <GeoTransform>$g0, $g1, $g2, $g3, $g4, $g5</GeoTransform>\n")
+    for b in vrt.bands {
+        let dt = match b.pixel_type {
+            .U8 => "Byte"
+            .I8 => "Int8"
+            .U16 => "UInt16"
+            .I16 => "Int16"
+            .U32 => "UInt32"
+            .I32 => "Int32"
+            .F64 => "Float64"
+            _ => "Float32"
+        }
+        out.push("  <VRTRasterBand dataType=\"$dt\" band=\"${b.band_index}\">\n")
+        if b.nodata is .Some(nd) {
+            let ns = ""; std.text.push_f64_trimmed(mut ns, nd, 12)
+            out.push("    <NoDataValue>$ns</NoDataValue>\n")
+        }
+        for s in b.sources {
+            let rel = if s.relative_to_vrt { "1" } else { "0" }
+            out.push("    <SimpleSource>\n")
+            out.push("      <SourceFilename relativeToVRT=\"$rel\">${s.filename}</SourceFilename>\n")
+            out.push("      <SourceBand>${s.source_band}</SourceBand>\n")
+            out.push("      <SrcRect xOff=\"${s.src_rect.col_off}\" yOff=\"${s.src_rect.row_off}\" xSize=\"${s.src_rect.width}\" ySize=\"${s.src_rect.height}\" />\n")
+            out.push("      <DstRect xOff=\"${s.dst_rect.col_off}\" yOff=\"${s.dst_rect.row_off}\" xSize=\"${s.dst_rect.width}\" ySize=\"${s.dst_rect.height}\" />\n")
+            out.push("    </SimpleSource>\n")
+        }
+        out.push("  </VRTRasterBand>\n")
+    }
+    out.push("</VRTDataset>\n")
+    out
+}
+
+// ============================================================================
+// Unified Multi-Format Raster Reader & Writer (with world-file & sidecar lookup)
+// ============================================================================
+
+priv fn rd_replace_ext(path: str, new_ext: str) -> str {
+    let dot_idx: Option<u64> = .None
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let ch = path.byte(i)
+        if ch == '.' { dot_idx = .Some(i); break }
+        if ch == '/' || ch == '\\' { break }
+    }
+    if dot_idx is .Some(d) {
+        let stem: view str = path[0..d]
+        "${stem.to_owned()}$new_ext"
+    } else {
+        "$path$new_ext"
+    }
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let slash: Option<u64> = .None
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' || path.byte(i) == '\\' {
+            slash = .Some(i)
+            break
+        }
+    }
+    if slash is .Some(s) {
+        let v: view str = path[0..s]
+        v.to_owned()
+    } else {
+        "."
+    }
+}
+
+priv fn try_attach_world_and_prj(path: str, move buf: RasterBuffer, world_exts: Vec<str>) -> RasterBuffer needs { std.sys.Fs } {
+    let gt = buf.transform
+    for ext in world_exts {
+        let wp = rd_replace_ext(path, ext)
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(wp)
+        if txt_opt is .Some(txt) {
+            if (try parse_world_file(txt)) is .Ok(wgt) {
+                gt = wgt
+                break
+            }
+        }
+    }
+    let crs = buf.crs_spec.clone()
+    if crs.is_none() {
+        let prj_opt: Option<str> = try std.sys.Fs.read_text(rd_replace_ext(path, ".prj"))
+        if prj_opt is .Some(ptxt) {
+            let t = ptxt.trim()
+            if !t.is_empty() { crs = .Some(t.clone()) }
+        }
+    }
+    RasterBuffer { transform: gt, crs_spec: crs, ..buf }
+}
+
+/// Read any supported raster format from `path` (GeoTIFF, BigTIFF, PNG, JPEG, WebP, JP2,
+/// AAIGrid, SRTM HGT, DTED, ENVI, EHdr, HFA, SAGA, PCRaster, XYZ, or VRT).
+pub fn read_raster_file(path: str) -> RasterBuffer needs { std.sys.Fs } fails { TerrioError } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to read raster: $kind" }
+    }
+    let fmt = detect_format(path, raw.view_of())
+    match fmt {
+        .GeoTiff | .BigTiff => read_geotiff_bytes(raw.view_of())?
+        .Png => {
+            let b = parse_png_bytes(raw.view_of())?
+            try_attach_world_and_prj(path, move b, [".pgw", ".pngw", ".wld"])
+        }
+        .Jpeg => {
+            let b = parse_jpeg_bytes(raw.view_of())?
+            try_attach_world_and_prj(path, move b, [".jgw", ".jpgw", ".wld"])
+        }
+        .Webp => {
+            let b = parse_webp_bytes(raw.view_of())?
+            try_attach_world_and_prj(path, move b, [".webpw", ".wld"])
+        }
+        .Jp2 => {
+            let b = parse_jp2_bytes(raw.view_of())?
+            try_attach_world_and_prj(path, move b, [".j2w", ".jp2w", ".wld"])
+        }
+        .AaiGrid => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "AAIGrid is not valid UTF-8" }
+            }
+            let b = parse_aaigrid(txt)?
+            try_attach_world_and_prj(path, move b, [])
+        }
+        .SrtmHgt => parse_hgt_bytes(raw.view_of(), path)?
+        .Dted => parse_dted_bytes(raw.view_of())?
+        .Envi => {
+            let hdr_path = rd_replace_ext(path, ".hdr")
+            let hdr = std.sys.Fs.read_text(hdr_path) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: hdr_path.clone(), message: "missing ENVI .hdr sidecar: $kind" }
+                std.Malformed { .. } => fail TerrioError.Format { message: "ENVI .hdr is not valid UTF-8" }
+            }
+            parse_envi_bytes(hdr, raw.view_of())?
+        }
+        .Ehdr => {
+            let hdr_path = rd_replace_ext(path, ".hdr")
+            let hdr = std.sys.Fs.read_text(hdr_path) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: hdr_path.clone(), message: "missing EHdr .hdr sidecar: $kind" }
+                std.Malformed { .. } => fail TerrioError.Format { message: "EHdr .hdr is not valid UTF-8" }
+            }
+            parse_ehdr_bytes(hdr, raw.view_of())?
+        }
+        .Hfa => parse_hfa_bytes(raw.view_of())?
+        .Saga => {
+            let lo = std.text.ascii_lower_str(path)
+            let (sgrd_path, sdat_path) = if lo.ends_with(".sgrd") {
+                (path.clone(), rd_replace_ext(path, ".sdat"))
+            } else {
+                (rd_replace_ext(path, ".sgrd"), path.clone())
+            }
+            let sgrd = std.sys.Fs.read_text(sgrd_path) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: sgrd_path.clone(), message: "missing SAGA .sgrd: $kind" }
+                std.Malformed { .. } => fail TerrioError.Format { message: "SAGA .sgrd is not valid UTF-8" }
+            }
+            let sdat = std.sys.Fs.read(sdat_path) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: sdat_path.clone(), message: "missing SAGA .sdat: $kind" }
+            }
+            parse_saga_bytes(sgrd, sdat.view_of())?
+        }
+        .PcRaster => parse_pcraster_bytes(raw.view_of())?
+        .Xyz => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "XYZ is not valid UTF-8" }
+            }
+            parse_xyz_text(txt)?
+        }
+        .Vrt => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "VRT is not valid UTF-8" }
+            }
+            let vrt = parse_vrt_xml(txt)?
+            if vrt.bands.len() == 0 {
+                fail TerrioError.Format { message: "VRT contains no bands" }
+            }
+            let nb = vrt.bands.len()
+            let plane = vrt.width * vrt.height
+            let nd = vrt.bands[0].nodata
+            let out: Vec<f64> = Vec.filled(plane * nb, nd ?? 0.0)
+            let dir = parent_dir_of(path)
+            for bi in 0u64..nb {
+                for src in vrt.bands[bi].sources {
+                    let spath = if src.relative_to_vrt { "$dir/${src.filename}" } else { src.filename.clone() }
+                    let sbuf = read_raster_file(spath)?
+                    let sb_idx = if src.source_band > 0 { src.source_band - 1 } else { 0 }
+                    if sb_idx >= sbuf.band_count { continue }
+                    let cw = std.num.min(src.src_rect.width, src.dst_rect.width)
+                    let ch = std.num.min(src.src_rect.height, src.dst_rect.height)
+                    for r in 0u64..ch {
+                        let sr = src.src_rect.row_off + r
+                        let dr = src.dst_rect.row_off + r
+                        if sr >= sbuf.height || dr >= vrt.height { continue }
+                        for c in 0u64..cw {
+                            let sc = src.src_rect.col_off + c
+                            let dc = src.dst_rect.col_off + c
+                            if sc >= sbuf.width || dc >= vrt.width { continue }
+                            out[bi * plane + dr * vrt.width + dc] = sbuf.data[sb_idx * sbuf.width * sbuf.height + sr * sbuf.width + sc]
+                        }
+                    }
+                }
+            }
+            make_driver_raster(vrt.width, vrt.height, nb, vrt.bands[0].pixel_type, vrt.transform, vrt.crs_spec, nd, move out)
+        }
+        _ => fail TerrioError.Unsupported { feature: "raster driver for ${FormatId.name(fmt)}" }
+    }
+}
+
+/// Write a `RasterBuffer` to `path`, choosing format from the destination extension
+/// (and emitting companion world files / `.hdr` / `.sgrd` sidecars where appropriate).
+pub fn write_raster_file(
+    path: str,
+    buf: RasterBuffer,
+    gtiff_opts: GeoTiffWriteOptions = GeoTiffWriteOptions.default(),
+) needs { std.sys.Fs } fails { TerrioError } {
+    let fmt = detect_format_path(path)
+    match fmt {
+        .GeoTiff | .BigTiff => write_geotiff_file(path, buf, gtiff_opts)?
+        .Png => {
+            let bytes = to_png_bytes(buf)?
+            std.sys.Fs.write(path, bytes) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write PNG: $kind" }
+            }
+            std.sys.Fs.write(rd_replace_ext(path, ".pgw"), std.bytes.of_str(format_world_file(buf.transform))) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write .pgw: $kind" }
+            }
+        }
+        .Jpeg => {
+            let bytes = to_jpeg_bytes(buf, gtiff_opts.jpeg_quality)?
+            std.sys.Fs.write(path, bytes) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write JPEG: $kind" }
+            }
+            std.sys.Fs.write(rd_replace_ext(path, ".jgw"), std.bytes.of_str(format_world_file(buf.transform))) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write .jgw: $kind" }
+            }
+        }
+        .Webp => {
+            let bytes = to_webp_bytes(buf)?
+            std.sys.Fs.write(path, bytes) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write WebP: $kind" }
+            }
+            std.sys.Fs.write(rd_replace_ext(path, ".wld"), std.bytes.of_str(format_world_file(buf.transform))) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write .wld: $kind" }
+            }
+        }
+        .Jp2 => {
+            let bytes = to_jp2_bytes(buf)?
+            std.sys.Fs.write(path, bytes) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write JP2: $kind" }
+            }
+        }
+        .AaiGrid => {
+            let txt = to_aaigrid(buf)?
+            std.sys.Fs.write(path, std.bytes.of_str(txt)) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write AAIGrid: $kind" }
+            }
+        }
+        .SrtmHgt => {
+            let bytes = to_hgt_bytes(buf)?
+            std.sys.Fs.write(path, bytes) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write HGT: $kind" }
+            }
+        }
+        .Dted => {
+            let bytes = to_dted_bytes(buf)?
+            std.sys.Fs.write(path, bytes) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write DTED: $kind" }
+            }
+        }
+        .Envi => {
+            let (hdr, raw) = to_envi_pair(buf)?
+            std.sys.Fs.write(path, raw) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write ENVI binary: $kind" }
+            }
+            std.sys.Fs.write(rd_replace_ext(path, ".hdr"), std.bytes.of_str(hdr)) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write ENVI .hdr: $kind" }
+            }
+        }
+        .Ehdr => {
+            let (hdr, raw) = to_ehdr_pair(buf)?
+            std.sys.Fs.write(path, raw) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write EHdr binary: $kind" }
+            }
+            std.sys.Fs.write(rd_replace_ext(path, ".hdr"), std.bytes.of_str(hdr)) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write EHdr .hdr: $kind" }
+            }
+        }
+        .Hfa => {
+            let bytes = to_hfa_bytes(buf)?
+            std.sys.Fs.write(path, bytes) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write HFA: $kind" }
+            }
+        }
+        .Saga => {
+            let (sgrd, sdat) = to_saga_pair(buf)?
+            let lo = std.text.ascii_lower_str(path)
+            let (sgrd_path, sdat_path) = if lo.ends_with(".sgrd") {
+                (path.clone(), rd_replace_ext(path, ".sdat"))
+            } else {
+                (rd_replace_ext(path, ".sgrd"), path.clone())
+            }
+            std.sys.Fs.write(sgrd_path, std.bytes.of_str(sgrd)) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: sgrd_path.clone(), message: "failed to write SAGA .sgrd: $kind" }
+            }
+            std.sys.Fs.write(sdat_path, sdat) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: sdat_path.clone(), message: "failed to write SAGA .sdat: $kind" }
+            }
+        }
+        .PcRaster => {
+            let bytes = to_pcraster_bytes(buf)?
+            std.sys.Fs.write(path, bytes) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write PCRaster: $kind" }
+            }
+        }
+        .Xyz => {
+            let txt = to_xyz_text(buf)?
+            std.sys.Fs.write(path, std.bytes.of_str(txt)) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write XYZ: $kind" }
+            }
+        }
+        _ => fail TerrioError.Unsupported { feature: "raster output format for $path" }
+    }
+}

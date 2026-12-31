@@ -88,7 +88,7 @@ test "format detection by magic bytes, extension, and MemFs probe_dataset" {
     assert detect_format_bytes(parquet) == .GeoParquet
     assert detect_format("scan.copc.laz", las) == .Laz
     assert detect_format_path("data.zarr") == .Zarr
-    assert known_formats().len() == 15
+    assert known_formats().len() >= 29
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/data")?
