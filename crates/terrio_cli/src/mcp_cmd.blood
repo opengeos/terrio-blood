@@ -87,6 +87,21 @@ priv fn mcp_tools_list_json() -> str {
     s
 }
 
+priv fn mcp_push_norm_seg(mut segs: Vec<str>, tok: str, is_abs: bool) {
+    if tok == "." {
+        return
+    }
+    if tok == ".." {
+        if segs.len() > 0 && segs[segs.len() - 1] != ".." {
+            segs.truncate(segs.len() - 1)
+        } else if !is_abs {
+            segs.push("..")
+        }
+        return
+    }
+    segs.push(tok.clone())
+}
+
 priv fn mcp_normalize_path(path: str) -> str {
     let raw = std.bytes.of_str(path)
     let is_abs = raw.len() > 0 && (raw[0] == 47 || raw[0] == 92)
@@ -97,17 +112,7 @@ priv fn mcp_normalize_path(path: str) -> str {
             if cur.len() > 0 {
                 let tok = (try std.text.from_utf8(cur)).ok() ?? ""
                 cur = Vec.new()
-                if tok == "." {
-                    // skip current-dir segment
-                } else if tok == ".." {
-                    if segs.len() > 0 && segs[segs.len() - 1] != ".." {
-                        let _ = try segs.pop()
-                    } else if !is_abs {
-                        segs.push("..")
-                    }
-                } else {
-                    segs.push(tok)
-                }
+                mcp_push_norm_seg(mut segs, tok, is_abs)
             }
         } else {
             cur.push(b)
@@ -115,17 +120,7 @@ priv fn mcp_normalize_path(path: str) -> str {
     }
     if cur.len() > 0 {
         let tok = (try std.text.from_utf8(cur)).ok() ?? ""
-        if tok == "." {
-            // skip
-        } else if tok == ".." {
-            if segs.len() > 0 && segs[segs.len() - 1] != ".." {
-                let _ = try segs.pop()
-            } else if !is_abs {
-                segs.push("..")
-            }
-        } else {
-            segs.push(tok)
-        }
+        mcp_push_norm_seg(mut segs, tok, is_abs)
     }
     let out = if is_abs { "/" } else { "" }
     for i in 0..segs.len() {
