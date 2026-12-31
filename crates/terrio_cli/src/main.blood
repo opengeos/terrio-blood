@@ -60,6 +60,14 @@ priv fn usage_text() -> str {
       terrio hsinfo <PATH>        Inspect hyperspectral ENVI cube wavelength metadata
       terrio hsextract <S> ...    Extract spectral bands, wavelength range, or pixel spectrum (`-o`)
       terrio hsexport <S> <D>     Export hyperspectral RGB composite or spectral index (`--mode rgb|ndvi|ndwi|nbr|ndre`)
+      terrio vsi <OP> <PATH>      Virtual filesystem & chained archive CLI (`ls`, `stat`, `cat`, `cp`, `rm`; `/vsizip/`, `/vsitar/`, `/vsigzip/`, `/vsicurl/`)
+      terrio identify <PATHS...>  Identify geospatial formats across multiple paths
+      terrio check <PATH>         Deep format, schema, and geometry integrity validation
+      terrio dataset-files <P>    List primary dataset and companion sidecar files
+      terrio dataset-copy <S> <D> Copy a dataset together with all sidecar files
+      terrio dataset-rename S D   Rename/move a dataset together with all sidecar files
+      terrio dataset-delete <P>   Delete a dataset together with all sidecar files
+      terrio ui [--port 8765]     Launch interactive web inspector and API (`--dataset`, `--print-html`, `--route`)
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
       terrio stac info <FILE|URL> Inspect a STAC Item or FeatureCollection JSON
       terrio stac search <URL>    Query a STAC API endpoint (`--collections`, `--bbox`, `--datetime`, `--limit`)
@@ -286,6 +294,30 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     if cmd == "hsexport" {
         return run_hsexport_cmd(sub_args)
+    }
+    if cmd == "vsi" {
+        return run_vsi_cmd(sub_args)
+    }
+    if cmd == "identify" {
+        return run_identify_cmd(sub_args)
+    }
+    if cmd == "check" {
+        return run_check_cmd(sub_args)
+    }
+    if cmd == "dataset-files" {
+        return run_dataset_files_cmd(sub_args)
+    }
+    if cmd == "dataset-copy" {
+        return run_dataset_copy_cmd(sub_args)
+    }
+    if cmd == "dataset-rename" {
+        return run_dataset_rename_cmd(sub_args)
+    }
+    if cmd == "dataset-delete" {
+        return run_dataset_delete_cmd(sub_args)
+    }
+    if cmd == "ui" {
+        return run_ui_cmd(sub_args)
     }
     if cmd == "cog" {
         return run_cog_cmd(sub_args)

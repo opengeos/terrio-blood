@@ -17,10 +17,15 @@
 | **Vector** | KML 2.2 (`.kml`) & GML 3.2 (`.gml`) | Yes | Yes | Streaming XML parser and escaped serializer via `xml` (supports `MultiGeometry` and heterogeneous/nested `GeometryCollection`; top-level single-child or homogeneous KML `<MultiGeometry>` collapses to its inner or `Multi*` type) |
 | **Vector** | CSV (WKT or `lon`/`lat` columns) | Yes | Yes | Automatic coordinate or WKT column detection |
 | **Geometry** | OGC WKT & ISO/EWKB WKB | Yes | Yes | Point, LineString, Polygon, MultiPoint, MultiLineString, MultiPolygon, GeometryCollection |
-| **Point Cloud** | LAS 1.2 to 1.4 & LAZ / COPC | Yes | Yes | Header, VLR CRS (WKT 2112 & GeoKeys 34735-34737), and COPC info/octree hierarchy for standard files; Point10 arithmetic-coded LAZ chunks use a tagged `terrio-blood` Point10 codec |
-| **Multidim** | Zarr v2 (`.zarray`) & Zarr v3 (`zarr.json`) | Yes | Yes | Multi-chunk 2D arrays across `zstd`, `zlib`, `gzip`, `bytes`/`none` and `f32`/`f64`/`i16`/`u16`/`u8` |
-| **Multidim** | NetCDF-3 (`.nc`, Classic & 64-bit Offset) | Yes | Yes | Dimensions, global/variable attributes, numeric variable decoding, and 2D `f32` NetCDF-3 Classic writer |
-| **Catalog / VFS** | STAC 1.0 / 1.1 & HTTP/S3/GCS/Azure VFS | Yes | No | Local/remote STAC info, live STAC API `/search`, and LRU block-cached HTTP Range VFS |
+| **Raster** | PNG, JPEG, WebP, JPEG2000 (JP2) | Yes | Yes | Pure-Blood image codecs with world files (`.pgw`/`.jgw`/`.wld`) and GeoJP2 CRS box |
+| **Raster** | AAIGrid, SRTM HGT, DTED, ENVI, EHdr, HFA, SAGA, PCRaster, XYZ, VRT | Yes | Yes | Pure-Blood scientific and GIS grid drivers with sidecar `.hdr`/`.sgrd` handling |
+| **Vector** | GPX, TopoJSON, EsriJSON, EsriPBF, OSM XML/PBF, MapInfo, CityJSON, CityGML, DXF, XLSX | Yes | Yes | Extended pure-Blood vector format parity (zero WASM imports) |
+| **Point Cloud** | LAS 1.2 to 1.4 & LAZ / COPC | Yes | Yes | Formats 0 to 10 (GPS time, RGB, NIR, extra bytes), LASzip 1.2 and 1.4 layered selective decode, COPC octree writer and bbox queries |
+| **Point Cloud** | PLY (ASCII & binary LE), E57, EPT JSON, VPC JSON | Yes | Yes | Pure-Blood point cloud formats plus 3D KD-tree, voxel thinning, and DEM gridding |
+| **Multidim** | Zarr v2 (`.zarray`) & Zarr v3 (`zarr.json`) | Yes | Yes | General N-D arrays, `sharding_indexed` (CRC32C), `zstd`, `zlib`, `gzip`, `blosc`, `lz4`, `bz2`, `bitround` |
+| **Multidim** | NetCDF-3/4, HDF5, HDF4, WMO GRIB2 | Yes | Yes | Pure-Blood NetCDF-3 Classic/64-bit, NetCDF-4/HDF5 (Shuffle+Deflate), HDF4 SDS, and GRIB2 Sections 0 to 8 |
+| **Hyperspectral** | ENVI Hyperspectral Cubes | Yes | Yes | Wavelength, FWHM, bad-band list (`bbl`), subsetting, spectral profiles, RGB composites, NDVI/NDWI/NBR/NDRE |
+| **Catalog / VFS** | STAC 1.0/1.1, Cloud VFS (S3/GCS/Azure), VSI Archives | Yes | No | AWS SigV4, GCS Bearer, Azure SAS/SharedKey, remote listing, and chained `/vsizip/`, `/vsitar/`, `/vsigzip/`, `/vsicurl/` |
 
 ## Cross-Verification Against Rust `terrio`
 

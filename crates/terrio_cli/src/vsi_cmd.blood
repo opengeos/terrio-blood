@@ -1,0 +1,133 @@
+// Virtual Filesystem CLI (`terrio vsi ls|stat|cat|cp|rm`) supporting local files,
+// remote cloud URIs (s3://, gs://, az://, http/https), and chained `/vsizip/`, `/vsitar/`, `/vsigzip/`, `/vsicurl/`.
+
+namespace terrio_cli
+
+/// Read raw bytes from any local path, remote cloud URL, or chained `/vsi*` archive path.
+pub fn vsi_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, http.Client } fails { terrio.TerrioError } {
+    if terrio.is_vsi_path(path) {
+        let parsed = terrio.parse_vsi_path(path)
+        let has_curl = for l in parsed.layers { if l is .Curl { break true } } else { false }
+        let base_bytes = if has_curl || is_remote_uri(parsed.base_path) {
+            vfs_read_all(parsed.base_path)?
+        } else {
+            std.sys.Fs.read(parsed.base_path) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: parsed.base_path.clone(), message: "read failed: $kind" }
+            }
+        }
+        return terrio.vsi_unwrap_bytes(parsed, base_bytes)?
+    }
+    if is_remote_uri(path) {
+        return vfs_read_all(path)?
+    }
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: path.clone(), message: "read failed: $kind" }
+    }
+}
+
+pub fn run_vsi_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Client } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio vsi <ls|stat|cat|cp|rm> <PATH> [DST]`")
+        return 2
+    }
+    let sub = args[0]
+    if sub == "ls" {
+        let target = args[1]
+        let out = try {
+            let entries: Vec<terrio.VsiEntry> = if terrio.is_vsi_path(target) {
+                let parsed = terrio.parse_vsi_path(target)
+                let has_curl = for l in parsed.layers { if l is .Curl { break true } } else { false }
+                let raw = if has_curl || is_remote_uri(parsed.base_path) {
+                    vfs_read_all(parsed.base_path)?
+                } else {
+                    std.sys.Fs.read(parsed.base_path) catch {
+                        std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: parsed.base_path.clone(), message: "read failed: $kind" }
+                    }
+                }
+                let is_zip = for l in parsed.layers { if l is .Zip { break true } } else { false }
+                let is_tar = for l in parsed.layers { if l is .Tar { break true } } else { false }
+                if is_zip {
+                    terrio.list_zip_bytes(raw.view_of())?
+                } else if is_tar {
+                    terrio.list_tar_bytes(raw.view_of())?
+                } else {
+                    [terrio.VsiEntry { name: parsed.base_path.clone(), size: raw.len(), is_dir: false }]
+                }
+            } else if is_remote_uri(target) {
+                vfs_list(target)?
+            } else {
+                let dir_entries = std.sys.Fs.list(target) catch {
+                    std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: target.clone(), message: "list dir failed: $kind" }
+                }
+                let res: Vec<terrio.VsiEntry> = []
+                for de in dir_entries {
+                    let full = std.path.join(target, de.name)
+                    let st_sz: u64 = if (try std.sys.Fs.stat(full)) is .Ok(st) { st.len } else { 0 }
+                    res.push(terrio.VsiEntry { name: de.name.clone(), size: st_sz, is_dir: de.kind is .Dir })
+                }
+                res
+            }
+            let s = ""
+            for e in entries {
+                let tag = if e.is_dir { "DIR " } else { "FILE" }
+                s.push("$tag ${e.size} ${e.name}\n")
+            }
+            s
+        } catch {
+            e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+        }
+        return write_out(out)
+    }
+    if sub == "stat" {
+        let target = args[1]
+        let out = try {
+            let raw = vsi_read_bytes(target)?
+            let fmt = terrio.detect_format(target, raw.view_of())
+            "Path:   $target\nSize:   ${raw.len()}\nFormat: ${terrio.FormatId.name(fmt)}\n"
+        } catch {
+            e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+        }
+        return write_out(out)
+    }
+    if sub == "cat" {
+        let target = args[1]
+        let out = try {
+            let raw = vsi_read_bytes(target)?
+            std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail terrio.TerrioError.Format { message: "vsi cat target is binary (not UTF-8); use `terrio vsi cp`" }
+            }
+        } catch {
+            e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+        }
+        return write_out(out)
+    }
+    if sub == "cp" {
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("error: usage `terrio vsi cp <SRC> <DST>`")
+            return 2
+        }
+        let msg = try {
+            let raw = vsi_read_bytes(args[1])?
+            let n = raw.len()
+            std.sys.Fs.write(args[2], raw) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: args[2].clone(), message: "write failed: $kind" }
+            }
+            "Copied $n bytes from ${args[1]} to ${args[2]}\n"
+        } catch {
+            e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+        }
+        return write_out(msg)
+    }
+    if sub == "rm" {
+        let target = args[1]
+        std.sys.Fs.remove(target) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: remove failed for $target: $kind")
+                return 1
+            }
+        }
+        return write_out("Removed $target\n")
+    }
+    std.sys.Stdio.eprintln("error: unknown `vsi` subcommand `$sub` (expected ls|stat|cat|cp|rm)")
+    2
+}

@@ -1,0 +1,16 @@
+{
+  "name": "@opengeos/terrio-blood",
+  "version": "0.1.0",
+  "description": "Zero-import WebAssembly geospatial bindings for terrio-blood",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./index.js",
+      "types": "./index.d.ts"
+    }
+  },
+  "license": "MIT",
+  "keywords": ["gis", "geospatial", "wasm", "geotiff", "crs", "blood"]
+}

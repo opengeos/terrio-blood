@@ -324,3 +324,382 @@ pub fn stac_api_search(
     }
     terrio.parse_stac_items(text)?
 }
+
+// ============================================================================
+// Phase 11: Cloud Authentication (AWS SigV4, GCS Bearer, Azure SAS/SharedKey)
+// and Remote Directory Listing (`vfs_list`)
+// ============================================================================
+
+priv const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+@overflow(wrap)
+priv fn sha256_rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32 - n))
+}
+
+/// Pure-Blood FIPS 180-4 SHA-256 digest (32 bytes).
+@overflow(wrap)
+pub fn vfs_sha256(msg: [u8]) -> Vec<u8> {
+    let h0: u32 = 0x6a09e667; let h1: u32 = 0xbb67ae85; let h2: u32 = 0x3c6ef372; let h3: u32 = 0xa54ff53a
+    let h4: u32 = 0x510e527f; let h5: u32 = 0x9b05688c; let h6: u32 = 0x1f83d9ab; let h7: u32 = 0x5be0cd19
+
+    let padded: Vec<u8> = Vec.with_capacity(msg.len() + 72)
+    padded.push_bytes(msg)
+    padded.push(0x80)
+    while (padded.len() % 64) != 56 { padded.push(0) }
+    let bit_len = msg.len() * 8
+    for s in 0u64..8 {
+        padded.push(((bit_len >> ((7 - s) * 8)) & 0xFF).to_u8())
+    }
+    let pb = padded.view_of()
+    let w: [u32; 64] = [0u32; 64]
+    let blk: u64 = 0
+    while blk < pb.len() {
+        for i in 0u64..16 {
+            let p = blk + i * 4
+            w[i] = (pb[p].to_u32() << 24) | (pb[p + 1].to_u32() << 16) | (pb[p + 2].to_u32() << 8) | pb[p + 3].to_u32()
+        }
+        for i in 16u64..64 {
+            let s0 = sha256_rotr(w[i - 15], 7) ^ sha256_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            let s1 = sha256_rotr(w[i - 2], 17) ^ sha256_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        }
+        let a = h0; let b = h1; let c = h2; let d = h3
+        let e = h4; let f = h5; let g = h6; let h = h7
+        for i in 0u64..64 {
+            let s1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25)
+            let ch = (e & f) ^ ((~e) & g)
+            let t1 = h + s1 + ch + SHA256_K[i] + w[i]
+            let s0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = s0 + maj
+            h = g; g = f; f = e; e = d + t1
+            d = c; c = b; b = a; a = t1 + t2
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d
+        h4 += e; h5 += f; h6 += g; h7 += h
+        blk += 64
+    }
+    let hs: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let out: Vec<u8> = Vec.with_capacity(32)
+    for v in hs {
+        out.push(((v >> 24) & 0xFF).to_u8())
+        out.push(((v >> 16) & 0xFF).to_u8())
+        out.push(((v >> 8) & 0xFF).to_u8())
+        out.push((v & 0xFF).to_u8())
+    }
+    out
+}
+
+/// Pure-Blood RFC 2104 HMAC-SHA256 (32 bytes).
+pub fn vfs_hmac_sha256(key: [u8], msg: [u8]) -> Vec<u8> {
+    let k0: Vec<u8> = Vec.filled(64, 0)
+    if key.len() > 64 {
+        let kh = vfs_sha256(key)
+        for i in 0u64..kh.len() { k0[i] = kh[i] }
+    } else {
+        for i in 0u64..key.len() { k0[i] = key[i] }
+    }
+    let ipad: Vec<u8> = Vec.with_capacity(64 + msg.len())
+    for i in 0u64..64 { ipad.push(k0[i] ^ 0x36) }
+    ipad.push_bytes(msg)
+    let inner = vfs_sha256(ipad.view_of())
+    let opad: Vec<u8> = Vec.with_capacity(96)
+    for i in 0u64..64 { opad.push(k0[i] ^ 0x5C) }
+    opad.push_bytes(inner.view_of())
+    vfs_sha256(opad.view_of())
+}
+
+/// Lowercase hexadecimal encoding of bytes.
+pub fn vfs_hex_lower(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push(hex_nibble((b >> 4) & 0x0F))
+        out.push(hex_nibble(b & 0x0F))
+    }
+    out
+}
+
+/// Cloud storage credentials for authenticated S3, GCS, and Azure Blob requests.
+pub struct CloudAuth {
+    pub aws_access_key: Option<str> = .None
+    pub aws_secret_key: Option<str> = .None
+    pub aws_session_token: Option<str> = .None
+    pub aws_region: str = "us-east-1"
+    pub gcs_bearer_token: Option<str> = .None
+    pub azure_sas_token: Option<str> = .None
+    pub azure_account: Option<str> = .None
+    pub azure_account_key: Option<str> = .None
+}
+
+/// Structured parameters for AWS Signature Version 4 signing.
+pub struct SigV4Request {
+    pub method: str
+    pub host: str
+    pub canonical_uri: str
+    pub canonical_query: str
+    pub amz_date: str
+    pub access_key: str
+    pub secret_key: str
+    pub aws_region: str = "us-east-1"
+    pub service: str = "s3"
+}
+
+/// Compute AWS Signature Version 4 headers for an S3 HTTP request.
+/// Returns `(authorization, amz_date, payload_hash)`.
+pub fn aws_sigv4_sign(req: SigV4Request, payload: [u8]) -> (str, str, str) {
+    let date_stamp = if req.amz_date.len() >= 8 {
+        let dv: view str = req.amz_date[0..8]
+        dv.to_owned()
+    } else {
+        "20260101"
+    }
+    let payload_hash = vfs_hex_lower(vfs_sha256(payload).view_of())
+    let canon_hdrs = "host:${req.host}\nx-amz-content-sha256:$payload_hash\nx-amz-date:${req.amz_date}\n"
+    let signed_hdrs = "host;x-amz-content-sha256;x-amz-date"
+    let canon_req = "${req.method}\n${req.canonical_uri}\n${req.canonical_query}\n$canon_hdrs\n$signed_hdrs\n$payload_hash"
+    let canon_hash = vfs_hex_lower(vfs_sha256(std.bytes.of_str(canon_req).view_of()).view_of())
+
+    let scope = "$date_stamp/${req.aws_region}/${req.service}/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n${req.amz_date}\n$scope\n$canon_hash"
+
+    let k_secret = std.bytes.of_str("AWS4${req.secret_key}")
+    let k_date = vfs_hmac_sha256(k_secret.view_of(), std.bytes.of_str(date_stamp).view_of())
+    let k_region = vfs_hmac_sha256(k_date.view_of(), std.bytes.of_str(req.aws_region).view_of())
+    let k_service = vfs_hmac_sha256(k_region.view_of(), std.bytes.of_str(req.service).view_of())
+    let k_signing = vfs_hmac_sha256(k_service.view_of(), std.bytes.of_str("aws4_request").view_of())
+    let sig = vfs_hex_lower(vfs_hmac_sha256(k_signing.view_of(), std.bytes.of_str(string_to_sign).view_of()).view_of())
+
+    let auth = "AWS4-HMAC-SHA256 Credential=${req.access_key}/$scope, SignedHeaders=$signed_hdrs, Signature=$sig"
+    (auth, req.amz_date.clone(), payload_hash)
+}
+
+/// Append an Azure Blob SAS token to `url` cleanly (handling existing `?` query parameters).
+pub fn azure_apply_sas(url: str, sas_token: str) -> str {
+    let tok = if sas_token.starts_with("?") {
+        let tv: view str = sas_token[1..]
+        tv.to_owned()
+    } else { sas_token.clone() }
+    if tok.is_empty() { return url.clone() }
+    if url.contains("?") { "$url&$tok" } else { "$url?$tok" }
+}
+
+priv fn vfs_base64_encode(bytes: [u8]) -> str {
+    let alpha = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    let out: Vec<u8> = Vec.with_capacity((bytes.len() + 2) / 3 * 4)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b0 = bytes[i].to_u32()
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1].to_u32() } else { 0 }
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2].to_u32() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push(alpha[((triple >> 18) & 0x3F).to_u64()])
+        out.push(alpha[((triple >> 12) & 0x3F).to_u64()])
+        out.push(if i + 1 < bytes.len() { alpha[((triple >> 6) & 0x3F).to_u64()] } else { '=' })
+        out.push(if i + 2 < bytes.len() { alpha[(triple & 0x3F).to_u64()] } else { '=' })
+        i += 3
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+/// Compute an Azure Blob Storage `Authorization: SharedKey <account>:<sig>` header value.
+pub fn azure_shared_key_auth(account: str, key_bytes: [u8], string_to_sign: str) -> str {
+    let mac = vfs_hmac_sha256(key_bytes, std.bytes.of_str(string_to_sign).view_of())
+    let b64 = vfs_base64_encode(mac.view_of())
+    "SharedKey $account:$b64"
+}
+
+/// Parse an S3 ListObjectsV2 XML response into `Vec<terrio.VsiEntry>`.
+pub fn parse_s3_list_xml(xml_text: str) -> Vec<terrio.VsiEntry> {
+    let out: Vec<terrio.VsiEntry> = []
+    let pos: u64 = 0
+    while pos < xml_text.len() {
+        let tail: view str = xml_text[pos..]
+        let k_start = match try tail.find("<Key>") {
+            .Ok(i) => pos + i + 5
+            .Err(_) => break
+        }
+        let t2: view str = xml_text[k_start..]
+        let k_end = match try t2.find("</Key>") {
+            .Ok(i) => k_start + i
+            .Err(_) => break
+        }
+        let kv: view str = xml_text[k_start..k_end]
+        let key = kv.to_owned()
+        let sz: u64 = 0
+        let t3: view str = xml_text[k_end..]
+        if (try t3.find("<Size>")) is .Ok(si) {
+            let s_start = k_end + si + 6
+            let t4: view str = xml_text[s_start..]
+            if (try t4.find("</Size>")) is .Ok(se) {
+                let sv: view str = xml_text[s_start..(s_start + se)]
+                let parsed: Option<u64> = try std.num.parse_u64(sv.to_owned().trim())
+                sz = parsed ?? 0
+            }
+        }
+        out.push(terrio.VsiEntry { name: key.clone(), size: sz, is_dir: key.ends_with("/") })
+        pos = k_end + 6
+    }
+    out
+}
+
+/// Parse a GCS JSON Objects listing (`{"items":[{"name":"...","size":"..."}]}`) into `Vec<terrio.VsiEntry>`.
+pub fn parse_gcs_list_json(json_text: str) -> Vec<terrio.VsiEntry> {
+    let out: Vec<terrio.VsiEntry> = []
+    let jb = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(jb.view_of())
+    if (try root.get_field("items")) is .Ok(.Some(ic)) {
+        let cur = ic
+        while true {
+            let e = cur.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = e else { break }
+            let nm = (try ec.str_or("name", "")).ok() ?? ""
+            let sz_s = (try ec.str_or("size", "0")).ok() ?? "0"
+            let sz_p: Option<u64> = try std.num.parse_u64(sz_s)
+            let sz = sz_p ?? ((try ec.u64_or("size", 0)).ok() ?? 0)
+            if !nm.is_empty() {
+                out.push(terrio.VsiEntry { name: nm.clone(), size: sz, is_dir: nm.ends_with("/") })
+            }
+        }
+    }
+    out
+}
+
+/// Parse an Azure Blob List Blobs XML response (`<Blob><Name>...</Name><Properties><Content-Length>...`) into `Vec<terrio.VsiEntry>`.
+pub fn parse_azure_list_xml(xml_text: str) -> Vec<terrio.VsiEntry> {
+    let out: Vec<terrio.VsiEntry> = []
+    let pos: u64 = 0
+    while pos < xml_text.len() {
+        let tail: view str = xml_text[pos..]
+        let n_start = match try tail.find("<Name>") {
+            .Ok(i) => pos + i + 6
+            .Err(_) => break
+        }
+        let t2: view str = xml_text[n_start..]
+        let n_end = match try t2.find("</Name>") {
+            .Ok(i) => n_start + i
+            .Err(_) => break
+        }
+        let nv: view str = xml_text[n_start..n_end]
+        let name = nv.to_owned()
+        let sz: u64 = 0
+        let t3: view str = xml_text[n_end..]
+        if (try t3.find("<Content-Length>")) is .Ok(si) {
+            let s_start = n_end + si + 16
+            let t4: view str = xml_text[s_start..]
+            if (try t4.find("</Content-Length>")) is .Ok(se) {
+                let sv: view str = xml_text[s_start..(s_start + se)]
+                let parsed: Option<u64> = try std.num.parse_u64(sv.to_owned().trim())
+                sz = parsed ?? 0
+            }
+        }
+        out.push(terrio.VsiEntry { name: name.clone(), size: sz, is_dir: name.ends_with("/") })
+        pos = n_end + 7
+    }
+    out
+}
+
+/// List remote objects under an `s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container@account/prefix` URI.
+pub fn vfs_list(uri: str, auth: CloudAuth = CloudAuth {}) -> Vec<terrio.VsiEntry> needs { http.Client } fails { terrio.TerrioError } {
+    let lo = std.text.ascii_lower_str(uri)
+    if lo.starts_with("s3://") {
+        let rest = { let rv: view str = uri[5..]; rv.to_owned() }
+        let (bucket, prefix): (str, str) = if (try rest.find("/")) is .Ok(sp) {
+            let b = { let bv: view str = rest[0..sp]; bv.to_owned() }
+            let p = { let pv: view str = rest[(sp + 1)..]; pv.to_owned() }
+            (b, p)
+        } else { (rest, "") }
+        let host = "$bucket.s3.amazonaws.com"
+        let query = if prefix.is_empty() { "list-type=2" } else { "list-type=2&prefix=$prefix" }
+        let url = "https://$host/?$query"
+        let req = http.ClientRequest { method: .Get, url: url.clone(), max_response_bytes: 16_777_216 }
+        if auth.aws_access_key is .Some(ak) && auth.aws_secret_key is .Some(sk) {
+            let empty_p: [u8; 0] = []
+            let sreq = SigV4Request {
+                method: "GET"
+                host: host.clone()
+                canonical_uri: "/"
+                canonical_query: query.clone()
+                amz_date: "20260101T000000Z"
+                access_key: ak.clone()
+                secret_key: sk.clone()
+                aws_region: auth.aws_region.clone()
+            }
+            let (ahdr, adate, phash) = aws_sigv4_sign(sreq, empty_p)
+            req = req.with_header("Authorization", ahdr) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "SigV4 header: $e" } }
+            req = req.with_header("x-amz-date", adate) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "SigV4 date: $e" } }
+            req = req.with_header("x-amz-content-sha256", phash) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "SigV4 hash: $e" } }
+            if auth.aws_session_token is .Some(st) {
+                req = req.with_header("x-amz-security-token", st) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "SigV4 token: $e" } }
+            }
+        }
+        let resp = http.Client.execute(req) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "S3 list failed: $e" } }
+        if !resp.is_ok() { fail terrio.TerrioError.Io { path: url, message: "S3 list HTTP ${resp.status}" } }
+        let txt = std.text.from_utf8(resp.body) catch { std.Malformed { .. } => fail terrio.TerrioError.Format { message: "S3 XML invalid UTF-8" } }
+        return parse_s3_list_xml(txt)
+    }
+    if lo.starts_with("gs://") {
+        let rest = { let rv: view str = uri[5..]; rv.to_owned() }
+        let (bucket, prefix): (str, str) = if (try rest.find("/")) is .Ok(sp) {
+            let b = { let bv: view str = rest[0..sp]; bv.to_owned() }
+            let p = { let pv: view str = rest[(sp + 1)..]; pv.to_owned() }
+            (b, p)
+        } else { (rest, "") }
+        let url = if prefix.is_empty() {
+            "https://storage.googleapis.com/storage/v1/b/$bucket/o"
+        } else {
+            "https://storage.googleapis.com/storage/v1/b/$bucket/o?prefix=$prefix"
+        }
+        let req = http.ClientRequest { method: .Get, url: url.clone(), max_response_bytes: 16_777_216 }
+        if auth.gcs_bearer_token is .Some(tok) {
+            req = req.with_header("Authorization", "Bearer $tok") catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "GCS header: $e" } }
+        }
+        let resp = http.Client.execute(req) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "GCS list failed: $e" } }
+        if !resp.is_ok() { fail terrio.TerrioError.Io { path: url, message: "GCS list HTTP ${resp.status}" } }
+        let txt = std.text.from_utf8(resp.body) catch { std.Malformed { .. } => fail terrio.TerrioError.Format { message: "GCS JSON invalid UTF-8" } }
+        return parse_gcs_list_json(txt)
+    }
+    if lo.starts_with("az://") || lo.starts_with("abfs://") {
+        let plen: u64 = if lo.starts_with("az://") { 5 } else { 7 }
+        let rest = { let rv: view str = uri[plen..]; rv.to_owned() }
+        let (head, prefix): (str, str) = if (try rest.find("/")) is .Ok(sp) {
+            let h = { let hv: view str = rest[0..sp]; hv.to_owned() }
+            let p = { let pv: view str = rest[(sp + 1)..]; pv.to_owned() }
+            (h, p)
+        } else { (rest, "") }
+        let (container, account): (str, str) = if (try head.find("@")) is .Ok(at_i) {
+            let c = { let cv: view str = head[0..at_i]; cv.to_owned() }
+            let a = { let av: view str = head[(at_i + 1)..]; av.to_owned() }
+            (c, a)
+        } else {
+            let acct_s = if auth.azure_account is .Some(a) { a.clone() } else { "" }
+            (head, acct_s)
+        }
+        if account.is_empty() {
+            fail terrio.TerrioError.InvalidArgument { message: "Azure listing requires account name (az://container@account/prefix)" }
+        }
+        let base_url = "https://$account.blob.core.windows.net/$container?restype=container&comp=list"
+        let u1 = if prefix.is_empty() { base_url } else { "$base_url&prefix=$prefix" }
+        let url = if auth.azure_sas_token is .Some(sas) { azure_apply_sas(u1, sas) } else { u1 }
+        let req = http.ClientRequest { method: .Get, url: url.clone(), max_response_bytes: 16_777_216 }
+        if auth.azure_account_key is .Some(akey) {
+            let s2s = "GET\n\n\n\n\n\n\n\n\n\n\n\n/$account/$container\ncomp:list\nrestype:container"
+            let sk_hdr = azure_shared_key_auth(account, std.bytes.of_str(akey).view_of(), s2s)
+            req = req.with_header("Authorization", sk_hdr) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "Azure SharedKey header: $e" } }
+        }
+        let resp = http.Client.execute(req) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "Azure list failed: $e" } }
+        if !resp.is_ok() { fail terrio.TerrioError.Io { path: url, message: "Azure list HTTP ${resp.status}" } }
+        let txt = std.text.from_utf8(resp.body) catch { std.Malformed { .. } => fail terrio.TerrioError.Format { message: "Azure XML invalid UTF-8" } }
+        return parse_azure_list_xml(txt)
+    }
+    fail terrio.TerrioError.Unsupported { feature: "vfs_list for `$uri`" }
+}

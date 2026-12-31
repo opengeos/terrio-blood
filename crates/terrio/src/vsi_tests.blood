@@ -1,0 +1,35 @@
+// Phase 11 core tests: chained VSI virtual archive paths (/vsizip/, /vsitar/, /vsigzip/, /vsicurl/),
+// ZIP and POSIX USTAR TAR archive creation, listing, and nested extraction.
+
+namespace terrio
+
+test "Phase 11: VSI chained path parsing and ZIP/TAR/GZIP archive round-trips" {
+    let p1 = parse_vsi_path("/vsizip//vsicurl/https://example.org/data.zip/layers/roads.geojson")
+    assert p1.layers.len() == 2
+    assert p1.layers[0] is .Zip && p1.layers[1] is .Curl
+    assert p1.base_path == "https://example.org/data.zip"
+    assert p1.inner_path == "layers/roads.geojson"
+
+    let p2 = parse_vsi_path("/vsigzip//vsitar/bundle.tar/grid.asc.gz")
+    assert p2.layers.len() == 2
+    assert p2.layers[0] is .Gzip && p2.layers[1] is .Tar
+    assert p2.base_path == "bundle.tar"
+    assert p2.inner_path == "grid.asc.gz"
+
+    // ZIP round-trip & listing
+    let payload = std.bytes.of_str("{\"type\":\"FeatureCollection\",\"features\":[]}")
+    let zbytes = make_zip_bytes([("a.geojson", payload.clone()), ("readme.txt", std.bytes.of_str("hello"))])?
+    let zlist = list_zip_bytes(zbytes.view_of())?
+    assert zlist.len() == 2 && zlist[0].name == "a.geojson"
+    let extracted_z = extract_zip_entry(zbytes.view_of(), "a.geojson")?
+    assert extracted_z == payload
+
+    // Chained /vsigzip//vsitar/ unwrap
+    let gz_inner = std.compress.gzip.compress(std.bytes.of_str("ncols 2\nnrows 2\n").view_of())
+    let tbytes = make_tar_bytes([("grid.asc.gz", gz_inner)])
+    let tlist = list_tar_bytes(tbytes.view_of())?
+    assert tlist.len() == 1 && tlist[0].name == "grid.asc.gz"
+    let unwrapped = vsi_unwrap_bytes(p2, tbytes)?
+    let txt = std.text.from_utf8(unwrapped)?
+    assert txt.contains("ncols 2")
+}

@@ -1,0 +1,226 @@
+// Dataset file management and validation CLI commands:
+// `identify`, `check`, `dataset-files`, `dataset-copy`, `dataset-rename`, `dataset-delete`.
+
+namespace terrio_cli
+
+priv fn ds_replace_ext(path: str, new_ext: str) -> str {
+    let n = path.len()
+    let dot: Option<u64> = .None
+    let i = n
+    while i > 0 {
+        i -= 1
+        let ch = path.byte(i)
+        if ch == '.' { dot = .Some(i); break }
+        if ch == '/' || ch == '\\' { break }
+    }
+    if dot is .Some(d) {
+        let pv: view str = path[0..d]
+        "${pv.to_owned()}$new_ext"
+    } else {
+        "$path$new_ext"
+    }
+}
+
+/// Discover the primary file and all existing companion/sidecar files belonging to `path`.
+pub fn dataset_sidecar_files(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if (std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        out.push(path.clone())
+    }
+    let lo = std.text.ascii_lower_str(path)
+    let candidates: Vec<str> = if lo.ends_with(".shp") {
+        [ds_replace_ext(path, ".shx"), ds_replace_ext(path, ".dbf"), ds_replace_ext(path, ".prj"), ds_replace_ext(path, ".cpg"), ds_replace_ext(path, ".qix")]
+    } else if lo.ends_with(".tif") || lo.ends_with(".tiff") {
+        [ds_replace_ext(path, ".tfw"), ds_replace_ext(path, ".wld"), "$path.ovr", "$path.aux.xml"]
+    } else if lo.ends_with(".png") {
+        [ds_replace_ext(path, ".pgw"), ds_replace_ext(path, ".wld"), "$path.aux.xml"]
+    } else if lo.ends_with(".jpg") || lo.ends_with(".jpeg") {
+        [ds_replace_ext(path, ".jgw"), ds_replace_ext(path, ".wld"), "$path.aux.xml"]
+    } else if lo.ends_with(".bsq") || lo.ends_with(".bil") || lo.ends_with(".bip") || lo.ends_with(".envi") {
+        [ds_replace_ext(path, ".hdr"), "$path.hdr"]
+    } else if lo.ends_with(".sgrd") {
+        [ds_replace_ext(path, ".sdat")]
+    } else if lo.ends_with(".sdat") {
+        [ds_replace_ext(path, ".sgrd")]
+    } else if lo.ends_with(".mif") {
+        [ds_replace_ext(path, ".mid")]
+    } else {
+        ["$path.aux.xml"]
+    }
+    for c in candidates {
+        if c != path && (std.sys.Fs.exists(c) catch { std.sys.IoError { .. } => false }) {
+            let already = for existing in out { if existing == c { break true } } else { false }
+            if !already { out.push(c.clone()) }
+        }
+    }
+    out
+}
+
+/// Deep format and integrity check for a dataset path (returns a human-readable validation report).
+pub fn validate_dataset_deep(path: str) -> str needs { std.sys.Fs } fails { terrio.TerrioError } {
+    if std.text.ascii_lower_str(path).ends_with(".zarr") {
+        let arr = terrio.read_zarr_nd(path, "data")?
+        return "OK: $path (Zarr, ${arr.dims.len()}D, ${arr.data.len()} values)\n"
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: path.clone(), message: "read failed: $kind" }
+    }
+    let fmt = terrio.detect_format(path, raw.view_of())
+    let fnm = terrio.FormatId.name(fmt)
+    if fmt is .GeoTiff | .BigTiff {
+        let buf = terrio.read_geotiff_bytes(raw.view_of())?
+        return "OK: $path ($fnm, ${buf.width}x${buf.height}, ${buf.band_count} band(s))\n"
+    }
+    if fmt is .Png | .Jpeg | .Webp | .Jp2 | .AaiGrid | .SrtmHgt | .Dted | .Envi | .Ehdr | .Hfa | .Saga | .PcRaster | .Xyz | .Vrt {
+        let buf = terrio.read_raster_file(path)?
+        return "OK: $path ($fnm, ${buf.width}x${buf.height}, ${buf.band_count} band(s))\n"
+    }
+    if fmt is .GeoPackage {
+        let rep = gpkg_validate_bytes(raw.view_of())?
+        if !rep.valid {
+            fail terrio.TerrioError.Format { message: "GeoPackage validation failed (${rep.errors.len()} errors)" }
+        }
+        return "OK: $path (GeoPackage, ${rep.table_count} feature table(s))\n"
+    }
+    if fmt is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .Gpx | .TopoJson | .EsriJson | .EsriPbf | .Osm | .OsmPbf | .MapInfo | .CityJson | .CityGml | .Dxf | .Xlsx {
+        let layer = read_any_vector_file(path)?
+        let invalid_geoms: u64 = 0
+        for f in layer.features {
+            if f.geometry is .Some(g) && !terrio.Geometry.is_valid(g) { invalid_geoms += 1 }
+        }
+        return "OK: $path ($fnm, ${layer.features.len()} feature(s), $invalid_geoms invalid geom(s))\n"
+    }
+    if fmt is .Las | .Laz | .Ply | .E57 {
+        let cloud = pc_read_cloud(path)?
+        return "OK: $path ($fnm, ${cloud.points.len()} point(s))\n"
+    }
+    if fmt is .NetCdf | .Hdf5 | .Hdf4 | .Grib {
+        let grp = md_read_group(path)?
+        return "OK: $path ($fnm, ${grp.arrays.len()} array(s))\n"
+    }
+    fail terrio.TerrioError.Format { message: "unrecognized or unsupported format for `$path`" }
+}
+
+pub fn run_identify_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("error: usage `terrio identify <PATH1> [PATH2 ...]`")
+        return 2
+    }
+    let out = ""
+    for p in args {
+        if std.text.ascii_lower_str(p).ends_with(".zarr") {
+            out.push("$p: Zarr (Multidim)\n")
+            continue
+        }
+        let info = terrio.probe_dataset(p) catch {
+            e => { std.sys.Stdio.eprintln("error identifying $p: $e"); return 1 }
+        }
+        out.push("$p: ${terrio.FormatId.name(info.format)} (${terrio.DriverKind.name(info.kind)}, ${info.byte_size} bytes)\n")
+    }
+    write_out(out)
+}
+
+pub fn run_check_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio check <PATH>`")
+        return 2
+    }
+    let rep = validate_dataset_deep(args[0]) catch {
+        e => { std.sys.Stdio.eprintln("INVALID: ${args[0]}: $e"); return 1 }
+    }
+    write_out(rep)
+}
+
+pub fn run_dataset_files_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio dataset-files <PATH>`")
+        return 2
+    }
+    let files = dataset_sidecar_files(args[0])
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("error: dataset `${args[0]}` not found")
+        return 1
+    }
+    let out = ""
+    for f in files { out.push("$f\n") }
+    write_out(out)
+}
+
+priv fn ds_map_sidecar_dst(src_main: str, src_file: str, dst_main: str) -> str {
+    if src_file == src_main { return dst_main.clone() }
+    if src_file.starts_with("$src_main.") {
+        let suf: view str = src_file[src_main.len()..]
+        return "${dst_main}${suf.to_owned()}"
+    }
+    // Extract extension from src_file
+    let n = src_file.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if src_file.byte(i) == '.' {
+            let ext: view str = src_file[i..]
+            return ds_replace_ext(dst_main, ext.to_owned())
+        }
+        if src_file.byte(i) == '/' || src_file.byte(i) == '\\' { break }
+    }
+    dst_main.clone()
+}
+
+pub fn run_dataset_copy_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio dataset-copy <SRC> <DST>`")
+        return 2
+    }
+    let files = dataset_sidecar_files(args[0])
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("error: source dataset `${args[0]}` not found")
+        return 1
+    }
+    for sf in files {
+        let df = ds_map_sidecar_dst(args[0], sf, args[1])
+        let data = std.sys.Fs.read(sf) catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("error reading $sf: $kind"); return 1 }
+        }
+        std.sys.Fs.write(df, data) catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("error writing $df: $kind"); return 1 }
+        }
+    }
+    write_out("Copied ${files.len()} dataset file(s) from ${args[0]} to ${args[1]}\n")
+}
+
+pub fn run_dataset_rename_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio dataset-rename <SRC> <DST>`")
+        return 2
+    }
+    let files = dataset_sidecar_files(args[0])
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("error: source dataset `${args[0]}` not found")
+        return 1
+    }
+    for sf in files {
+        let df = ds_map_sidecar_dst(args[0], sf, args[1])
+        std.sys.Fs.rename(sf, df) catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("error renaming $sf -> $df: $kind"); return 1 }
+        }
+    }
+    write_out("Renamed ${files.len()} dataset file(s) from ${args[0]} to ${args[1]}\n")
+}
+
+pub fn run_dataset_delete_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio dataset-delete <PATH>`")
+        return 2
+    }
+    let files = dataset_sidecar_files(args[0])
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("error: dataset `${args[0]}` not found")
+        return 1
+    }
+    for sf in files {
+        std.sys.Fs.remove(sf) catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("error deleting $sf: $kind"); return 1 }
+        }
+    }
+    write_out("Deleted ${files.len()} dataset file(s) for ${args[0]}\n")
+}
