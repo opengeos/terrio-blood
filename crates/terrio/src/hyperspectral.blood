@@ -1,0 +1,294 @@
+// Phase 10 Hyperspectral Imaging Cube Support (ENVI spectral headers, wavelength subsetting,
+// spectral profile extraction, RGB composites, and narrowband spectral indices).
+
+namespace terrio
+
+/// Hyperspectral data cube pairing a multiband `RasterBuffer` with per-band spectral metadata.
+pub struct HyperspectralCube {
+    pub raster: RasterBuffer
+    pub wavelengths_nm: Vec<f64>
+    pub fwhm_nm: Vec<f64>
+    pub bad_bands: Vec<bool>
+    pub wavelength_units: str = "Nanometers"
+    pub sensor: str = "Unknown"
+}
+
+priv fn hs_parse_f64_brace_list(raw: str) -> Vec<f64> {
+    let s = raw.trim()
+    let inner = s
+    if inner.starts_with("{") && inner.ends_with("}") && inner.len() >= 2 {
+        let v: view str = inner[1..(inner.len() - 1)]
+        inner = v.to_owned()
+    }
+    let out: Vec<f64> = []
+    for tok in inner.split(",") {
+        let t = tok.trim()
+        if t.is_empty() { continue }
+        let fv: Option<f64> = try std.num.parse_f64(t)
+        if fv is .Some(x) { out.push(x) }
+    }
+    out
+}
+
+/// Read an ENVI hyperspectral cube (`.hdr` with `wavelength`, `fwhm`, `bbl`, `sensor type` + binary cube).
+pub fn read_hyperspectral_envi(path: str) -> HyperspectralCube needs { std.sys.Fs } fails { TerrioError } {
+    let raster = read_raster_file(path)?
+    let hdr_path = if std.text.ascii_lower_str(path).ends_with(".hdr") {
+        path.clone()
+    } else if (std.sys.Fs.exists(rd_replace_ext(path, ".hdr")) catch { std.sys.IoError { .. } => false }) {
+        rd_replace_ext(path, ".hdr")
+    } else {
+        "${path}.hdr"
+    }
+    let hdr_txt = std.sys.Fs.read_text(hdr_path) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: hdr_path.clone(), message: "failed to read ENVI header: $kind" }
+        std.Malformed { .. } => fail TerrioError.Format { message: "ENVI header `$hdr_path` is not valid UTF-8" }
+    }
+    let wavelengths: Vec<f64> = []
+    let fwhm: Vec<f64> = []
+    let bbl_vals: Vec<f64> = []
+    let units = "Nanometers"
+    let sensor = "Unknown"
+
+    // Join multi-line `{ ... }` blocks before splitting key = value
+    let merged = ""
+    let in_brace = false
+    for line in hdr_txt.lines() {
+        let t = line.trim()
+        if in_brace {
+            merged.push(" ")
+            merged.push(t)
+            if t.contains("}") {
+                in_brace = false
+                merged.push("\n")
+            }
+        } else {
+            merged.push(t)
+            if t.contains("{") && !t.contains("}") {
+                in_brace = true
+            } else {
+                merged.push("\n")
+            }
+        }
+    }
+
+    for line in merged.lines() {
+        let eq_parts: Vec<str> = []
+        for p in line.split("=") { eq_parts.push(p.clone()) }
+        if eq_parts.len() < 2 { continue }
+        let key = std.text.ascii_lower_str(eq_parts[0].trim())
+        let val = eq_parts[1].trim()
+        if key == "wavelength" {
+            wavelengths = hs_parse_f64_brace_list(val)
+        } else if key == "fwhm" {
+            fwhm = hs_parse_f64_brace_list(val)
+        } else if key == "bbl" {
+            bbl_vals = hs_parse_f64_brace_list(val)
+        } else if key == "wavelength units" {
+            units = val.clone()
+        } else if key == "sensor type" {
+            sensor = val.clone()
+        }
+    }
+
+    // Convert micrometers to nanometers if declared in Micrometers
+    let u_lo = std.text.ascii_lower_str(units)
+    if u_lo.contains("micro") || u_lo == "um" {
+        for i in 0u64..wavelengths.len() { wavelengths[i] *= 1000.0 }
+        for i in 0u64..fwhm.len() { fwhm[i] *= 1000.0 }
+        units = "Nanometers"
+    }
+    let nb = raster.band_count
+    if wavelengths.len() < nb {
+        wavelengths.reserve(nb)
+        for b in wavelengths.len()..nb { wavelengths.push(400.0 + b.to_f64() * 10.0) }
+    }
+    let bad_bands: Vec<bool> = Vec.with_capacity(nb)
+    for b in 0u64..nb {
+        let is_bad = b < bbl_vals.len() && bbl_vals[b] == 0.0
+        bad_bands.push(is_bad)
+    }
+    HyperspectralCube {
+        raster
+        wavelengths_nm: wavelengths
+        fwhm_nm: fwhm
+        bad_bands
+        wavelength_units: units
+        sensor
+    }
+}
+
+/// Write a `HyperspectralCube` to ENVI binary + `.hdr` with spectral `wavelength`, `fwhm`, `bbl`, and `sensor type`.
+pub fn write_hyperspectral_envi(path: str, cube: HyperspectralCube) needs { std.sys.Fs } fails { TerrioError } {
+    write_raster_file(path, cube.raster)?
+    let hdr_path = rd_replace_ext(path, ".hdr")
+    let base_hdr = std.sys.Fs.read_text(hdr_path) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: hdr_path, message: "failed to read ENVI hdr: $kind" }
+        std.Malformed { .. } => fail TerrioError.Format { message: "ENVI hdr invalid UTF-8" }
+    }
+    let extra = "sensor type = ${cube.sensor}\nwavelength units = ${cube.wavelength_units}\nwavelength = {"
+    for i in 0u64..cube.wavelengths_nm.len() {
+        if i > 0 { extra.push(", ") }
+        extra.push(vd_fmt_f64(cube.wavelengths_nm[i]))
+    }
+    extra.push("}\n")
+    if cube.fwhm_nm.len() > 0 {
+        extra.push("fwhm = {")
+        for i in 0u64..cube.fwhm_nm.len() {
+            if i > 0 { extra.push(", ") }
+            extra.push(vd_fmt_f64(cube.fwhm_nm[i]))
+        }
+        extra.push("}\n")
+    }
+    if cube.bad_bands.len() > 0 {
+        extra.push("bbl = {")
+        for i in 0u64..cube.bad_bands.len() {
+            if i > 0 { extra.push(", ") }
+            extra.push(if cube.bad_bands[i] { "0" } else { "1" })
+        }
+        extra.push("}\n")
+    }
+    let combined = "${base_hdr}${extra}"
+    std.sys.Fs.write(hdr_path, std.bytes.of_str(combined)) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: hdr_path, message: "failed to write ENVI hdr: $kind" }
+    }
+}
+
+/// Format a human-readable spectral summary of `cube` (used by `terrio hsinfo`).
+pub fn hs_info_summary(cube: HyperspectralCube) -> str {
+    let min_w = std.f64.INFINITY
+    let max_w = std.f64.NEG_INFINITY
+    let good_cnt: u64 = 0
+    for i in 0u64..cube.wavelengths_nm.len() {
+        let w = cube.wavelengths_nm[i]
+        if w < min_w { min_w = w }
+        if w > max_w { max_w = w }
+        if i >= cube.bad_bands.len() || !cube.bad_bands[i] { good_cnt += 1 }
+    }
+    if !std.f64.is_finite(min_w) { min_w = 0.0; max_w = 0.0 }
+    let bad_cnt = if cube.raster.band_count >= good_cnt { cube.raster.band_count - good_cnt } else { 0 }
+    "Sensor:      ${cube.sensor}\nSize:        ${cube.raster.width} x ${cube.raster.height}\nBands:       ${cube.raster.band_count} ($good_cnt good, $bad_cnt bad)\nWavelengths: ${vd_fmt_f64(min_w)} .. ${vd_fmt_f64(max_w)} ${cube.wavelength_units}\n"
+}
+
+/// Find the 0-based band index whose wavelength is closest to `target_nm` (ignoring bad bands when possible).
+pub fn hs_nearest_band(cube: HyperspectralCube, target_nm: f64) -> u64 fails { TerrioError } {
+    if cube.wavelengths_nm.len() == 0 {
+        fail TerrioError.InvalidArgument { message: "hyperspectral cube has no wavelength metadata" }
+    }
+    let best_i: u64 = 0
+    let best_d = std.f64.INFINITY
+    for i in 0u64..cube.wavelengths_nm.len() {
+        if i < cube.bad_bands.len() && cube.bad_bands[i] { continue }
+        let d = std.f64.abs(cube.wavelengths_nm[i] - target_nm)
+        if d < best_d { best_d = d; best_i = i }
+    }
+    if !std.f64.is_finite(best_d) {
+        // Fallback if all bands flagged bad
+        for i in 0u64..cube.wavelengths_nm.len() {
+            let d = std.f64.abs(cube.wavelengths_nm[i] - target_nm)
+            if d < best_d { best_d = d; best_i = i }
+        }
+    }
+    best_i
+}
+
+/// Subset a `HyperspectralCube` to explicit 0-based band indices.
+pub fn hs_subset_band_indices(cube: HyperspectralCube, indices: Vec<u64>) -> HyperspectralCube fails { TerrioError } {
+    if indices.len() == 0 {
+        fail TerrioError.InvalidArgument { message: "hyperspectral subset matched zero bands" }
+    }
+    let w = cube.raster.width
+    let h = cube.raster.height
+    let plane = w * h
+    let nb = indices.len()
+    let data: Vec<f64> = Vec.with_capacity(nb * plane)
+    let wls: Vec<f64> = Vec.with_capacity(nb)
+    let fwhms: Vec<f64> = []
+    let bads: Vec<bool> = Vec.with_capacity(nb)
+
+    for bi in indices {
+        if bi >= cube.raster.band_count {
+            fail TerrioError.InvalidArgument { message: "band index $bi out of range (0..${cube.raster.band_count})" }
+        }
+        let off = bi * plane
+        for p in 0u64..plane { data.push(cube.raster.data[off + p]) }
+        wls.push(if bi < cube.wavelengths_nm.len() { cube.wavelengths_nm[bi] } else { 0.0 })
+        if bi < cube.fwhm_nm.len() { fwhms.push(cube.fwhm_nm[bi]) }
+        bads.push(bi < cube.bad_bands.len() && cube.bad_bands[bi])
+    }
+    let sub_r = make_driver_raster(w, h, nb, cube.raster.pixel_type, cube.raster.transform, cube.raster.crs_spec, cube.raster.nodata, move data)
+    HyperspectralCube {
+        raster: sub_r
+        wavelengths_nm: wls
+        fwhm_nm: fwhms
+        bad_bands: bads
+        wavelength_units: cube.wavelength_units.clone()
+        sensor: cube.sensor.clone()
+    }
+}
+
+/// Subset a `HyperspectralCube` to all good bands within `[min_nm, max_nm]`.
+pub fn hs_subset_wavelengths(cube: HyperspectralCube, min_nm: f64, max_nm: f64) -> HyperspectralCube fails { TerrioError } {
+    let keep: Vec<u64> = []
+    for i in 0u64..cube.wavelengths_nm.len() {
+        if i < cube.bad_bands.len() && cube.bad_bands[i] { continue }
+        let wl = cube.wavelengths_nm[i]
+        if wl >= min_nm && wl <= max_nm { keep.push(i) }
+    }
+    hs_subset_band_indices(cube, keep)?
+}
+
+/// Extract the `(wavelength_nm, value)` spectral profile at pixel `(col, row)` across all good bands.
+pub fn hs_spectral_profile(cube: HyperspectralCube, col: u64, row: u64) -> Vec<(f64, f64)> fails { TerrioError } {
+    if col >= cube.raster.width || row >= cube.raster.height {
+        fail TerrioError.InvalidArgument { message: "pixel ($col, $row) out of bounds" }
+    }
+    let plane = cube.raster.width * cube.raster.height
+    let pidx = row * cube.raster.width + col
+    let out: Vec<(f64, f64)> = []
+    for b in 0u64..cube.raster.band_count {
+        if b < cube.bad_bands.len() && cube.bad_bands[b] { continue }
+        let wl = if b < cube.wavelengths_nm.len() { cube.wavelengths_nm[b] } else { b.to_f64() }
+        out.push((wl, cube.raster.data[b * plane + pidx]))
+    }
+    out
+}
+
+/// Export a 3-band RGB composite `RasterBuffer` selecting the nearest bands to `(r_nm, g_nm, b_nm)`.
+pub fn hs_export_rgb(cube: HyperspectralCube, r_nm: f64 = 660.0, g_nm: f64 = 550.0, b_nm: f64 = 470.0) -> RasterBuffer fails { TerrioError } {
+    let br = hs_nearest_band(cube, r_nm)?
+    let bg = hs_nearest_band(cube, g_nm)?
+    let bb = hs_nearest_band(cube, b_nm)?
+    let sub = hs_subset_band_indices(cube, [br, bg, bb])?
+    sub.raster
+}
+
+/// Compute a normalized-difference narrowband spectral index (`ndvi`, `ndwi`, `nbr`, `ndre`).
+pub fn hs_spectral_index(cube: HyperspectralCube, index_name: str) -> RasterBuffer fails { TerrioError } {
+    let lo = std.text.ascii_lower_str(index_name.trim())
+    let (wl_a, wl_b): (f64, f64) = match lo {
+        "ndvi" => (860.0, 660.0)
+        "ndwi" => (560.0, 860.0)
+        "nbr" => (860.0, 2200.0)
+        "ndre" => (860.0, 705.0)
+        _ => fail TerrioError.InvalidArgument { message: "unknown hyperspectral index `$index_name` (expected ndvi|ndwi|nbr|ndre)" }
+    }
+    let ba = hs_nearest_band(cube, wl_a)?
+    let bb = hs_nearest_band(cube, wl_b)?
+    let w = cube.raster.width
+    let h = cube.raster.height
+    let plane = w * h
+    let nd = -9999.0
+    let data: Vec<f64> = Vec.with_capacity(plane)
+    for i in 0u64..plane {
+        let a = cube.raster.data[ba * plane + i]
+        let b = cube.raster.data[bb * plane + i]
+        let denom = a + b
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) || std.f64.abs(denom) < 1.0e-12 {
+            data.push(nd)
+        } else {
+            data.push((a - b) / denom)
+        }
+    }
+    make_driver_raster(w, h, 1, .F32, cube.raster.transform, cube.raster.crs_spec, .Some(nd), move data)
+}

@@ -49,6 +49,9 @@ pub fn format_code(fmt: terrio.FormatId) -> i32 {
         .E57 => 42
         .Ept => 43
         .Vpc => 44
+        .Hdf5 => 45
+        .Hdf4 => 46
+        .Grib => 47
         .Unknown => 0
     }
 }

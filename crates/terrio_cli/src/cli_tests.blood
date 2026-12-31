@@ -392,3 +392,52 @@ test "Phase 9 CLI: pc-info, pc-convert, pc-filter, pc-grid, and pc-query" {
         }
     }
 }
+
+test "Phase 10 CLI: mdcreate, mdwrite, mdinfo, mdread, mdconvert, mdmosaic, mdappend, hsinfo, hsextract, hsexport" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/p10cli")?
+        // Prepare a small 4-band hyperspectral cube
+        let gt = terrio.GeoTransform.north_up(0.0, 2.0, 1.0, 1.0)?
+        let arr_hs = terrio.MdArray {
+            name: "hs"
+            dims: [terrio.MdDim { name: "band", size: 4 }, terrio.MdDim { name: "y", size: 2 }, terrio.MdDim { name: "x", size: 2 }]
+            dtype: .F32
+            data: [
+                0.05, 0.05, 0.05, 0.05,
+                0.10, 0.10, 0.10, 0.10,
+                0.10, 0.10, 0.10, 0.10,
+                0.50, 0.50, 0.50, 0.50,
+            ]
+        }
+        let r = terrio.MdArray.to_raster(arr_hs, gt, .None)?
+        let cube = terrio.HyperspectralCube {
+            raster: r
+            wavelengths_nm: [470.0, 550.0, 660.0, 860.0]
+            fwhm_nm: [10.0, 10.0, 10.0, 10.0]
+            bad_bands: [false, false, false, false]
+            wavelength_units: "Nanometers"
+            sensor: "EMIT"
+        }
+        terrio.write_hyperspectral_envi("/p10cli/hs.bsq", cube)?
+
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["mdcreate", "/p10cli/a.h5", "--var", "temp", "--shape", "1,2,2", "--dims", "time,y,x", "--fill", "5.0"]) == 0
+            assert run_args(["mdwrite", "/p10cli/b.h5", "--var", "temp", "--shape", "1,2,2", "--dims", "time,y,x", "--values", "10,20,30,40"]) == 0
+            assert run_args(["mdinfo", "/p10cli/b.h5"]) == 0
+            assert run_args(["mdconvert", "/p10cli/b.h5", "/p10cli/b.zarr", "--codec", "sharded"]) == 0
+            assert run_args(["mdmosaic", "/p10cli/a.h5", "/p10cli/b.h5", "--dim", "time", "-o", "/p10cli/mos.h5"]) == 0
+            assert run_args(["mdappend", "/p10cli/a.h5", "--from", "/p10cli/b.h5", "--dim", "time"]) == 0
+            assert run_args(["mdread", "/p10cli/mos.h5", "--var", "temp", "--slice", "1:2,:,:", "--transpose", "0,2,1"]) == 0
+            assert run_args(["hsinfo", "/p10cli/hs.bsq"]) == 0
+            assert run_args(["hsextract", "/p10cli/hs.bsq", "--pixel", "0", "0"]) == 0
+            assert run_args(["hsexport", "/p10cli/hs.bsq", "/p10cli/ndvi.tif", "--mode", "ndvi"]) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Format:      HDF5")
+            assert out.contains("Mosaicked 2 datasets")
+            assert out.contains("Appended /p10cli/b.h5")
+            assert out.contains("Sensor:      EMIT")
+            assert out.contains("wavelength_nm,value")
+            assert out.contains("Exported hyperspectral `ndvi`")
+        }
+    }
+}
