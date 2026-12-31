@@ -1,0 +1,162 @@
+// Pure-Blood Zarr v2 (.zarray) and Zarr v3 (zarr.json) array metadata and chunk reader/writer.
+
+namespace terrio
+
+/// Parsed Zarr v2 or v3 array metadata.
+pub struct ZarrMeta {
+    pub zarr_format: u8
+    pub shape: Vec<u64>
+    pub chunks: Vec<u64>
+    pub data_type: str
+    pub codec: str
+    pub fill_value: f64
+}
+
+priv fn parse_u64_json_array(c: std.json.Cursor) -> Vec<u64> fails { TerrioError } {
+    let cur = c
+    let out: Vec<u64> = []
+    while true {
+        let elem = cur.next_elem() catch { e => fail TerrioError.Format { message: "Zarr array metadata error: $e" } }
+        let .Some(ec) = elem else { break }
+        let v = ec.as_u64() catch { e => fail TerrioError.Format { message: "Zarr non-integer shape/chunk: $e" } }
+        out.push(v)
+    }
+    out
+}
+
+/// Parse Zarr v2 `.zarray` JSON metadata.
+pub fn parse_zarr_v2_meta(text: str) -> ZarrMeta fails { TerrioError } {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let shape_c = (c.get_field("shape") catch { e => fail TerrioError.Format { message: "Zarr v2 error: $e" } })
+    let .Some(sc) = shape_c else { fail TerrioError.Format { message: "Zarr v2 missing shape" } }
+    let chunks_c = (c.get_field("chunks") catch { e => fail TerrioError.Format { message: "Zarr v2 error: $e" } })
+    let .Some(cc) = chunks_c else { fail TerrioError.Format { message: "Zarr v2 missing chunks" } }
+    let dtype = c.str_or("dtype", "<f4") catch { e => fail TerrioError.Format { message: "Zarr v2 error: $e" } }
+    let codec = "none"
+    if (c.get_field("compressor") catch { e => fail TerrioError.Format { message: "Zarr v2 compressor error: $e" } }) is .Some(comp_c) {
+        if (try comp_c.kind()) is .Ok(.Object) {
+            codec = (try comp_c.str_or("id", "none")).ok() ?? "none"
+        }
+    }
+    let fill = (try c.f64_or("fill_value", 0.0)).ok() ?? 0.0
+    ZarrMeta {
+        zarr_format: 2
+        shape: parse_u64_json_array(sc)?
+        chunks: parse_u64_json_array(cc)?
+        data_type: dtype
+        codec
+        fill_value: fill
+    }
+}
+
+/// Parse Zarr v3 `zarr.json` array metadata.
+pub fn parse_zarr_v3_meta(text: str) -> ZarrMeta fails { TerrioError } {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let shape_c = (c.get_field("shape") catch { e => fail TerrioError.Format { message: "Zarr v3 error: $e" } })
+    let .Some(sc) = shape_c else { fail TerrioError.Format { message: "Zarr v3 missing shape" } }
+    let chunks: Vec<u64> = []
+    if (c.get_field("chunk_grid") catch { e => fail TerrioError.Format { message: "Zarr v3 chunk_grid error: $e" } }) is .Some(cg) {
+        if (cg.get_field("configuration") catch { e => fail TerrioError.Format { message: "Zarr v3 configuration error: $e" } }) is .Some(cfg) {
+            if (cfg.get_field("chunk_shape") catch { e => fail TerrioError.Format { message: "Zarr v3 chunk_shape error: $e" } }) is .Some(cs) {
+                chunks = parse_u64_json_array(cs)?
+            }
+        }
+    }
+    let dtype = c.str_or("data_type", "float32") catch { e => fail TerrioError.Format { message: "Zarr v3 error: $e" } }
+    let codec = "bytes"
+    if (c.get_field("codecs") catch { e => fail TerrioError.Format { message: "Zarr v3 codecs error: $e" } }) is .Some(codecs_c) {
+        let cur = codecs_c
+        while true {
+            let elem = cur.next_elem() catch { e => fail TerrioError.Format { message: "Zarr v3 codecs array error: $e" } }
+            let .Some(ec) = elem else { break }
+            let nm = (try ec.str_or("name", "")).ok() ?? ""
+            if nm == "zstd" || nm == "gzip" || nm == "zlib" {
+                codec = nm
+            }
+        }
+    }
+    let fill = (try c.f64_or("fill_value", 0.0)).ok() ?? 0.0
+    ZarrMeta {
+        zarr_format: 3
+        shape: parse_u64_json_array(sc)?
+        chunks
+        data_type: dtype
+        codec
+        fill_value: fill
+    }
+}
+
+/// Read Zarr v2 or v3 metadata from a store directory via `std.sys.Fs`.
+pub fn read_zarr_meta(dir: str) -> ZarrMeta needs { std.sys.Fs } fails { TerrioError } {
+    let v3_path = std.path.join(dir, "zarr.json")
+    if (std.sys.Fs.exists(v3_path) catch { std.sys.IoError { .. } => false }) {
+        let txt = std.sys.Fs.read_text(v3_path) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: v3_path, message: "failed to read zarr.json: $kind" }
+            std.Malformed { .. } => fail TerrioError.Format { message: "zarr.json is not valid UTF-8" }
+        }
+        return parse_zarr_v3_meta(txt)?
+    }
+    let v2_path = std.path.join(dir, ".zarray")
+    if (std.sys.Fs.exists(v2_path) catch { std.sys.IoError { .. } => false }) {
+        let txt = std.sys.Fs.read_text(v2_path) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: v2_path, message: "failed to read .zarray: $kind" }
+            std.Malformed { .. } => fail TerrioError.Format { message: ".zarray is not valid UTF-8" }
+        }
+        return parse_zarr_v2_meta(txt)?
+    }
+    fail TerrioError.Format { message: "directory `$dir` contains neither zarr.json (v3) nor .zarray (v2)" }
+}
+
+/// Write a single-chunk Zarr v3 `float32` 2D array (ZSTD-compressed) to `dir` via `std.sys.Fs`.
+pub fn write_zarr_v3_f32(dir: str, rows: u64, cols: u64, vals: Vec<f64>) needs { std.sys.Fs } fails { TerrioError } {
+    if vals.len() != rows * cols {
+        fail TerrioError.InvalidArgument { message: "Zarr value length mismatch" }
+    }
+    std.sys.Fs.make_dir_all(std.path.join(dir, "c/0")) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: dir.clone(), message: "failed to create Zarr dir: $kind" }
+    }
+    let meta = "{\"zarr_format\":3,\"node_type\":\"array\",\"shape\":[$rows,$cols],\"data_type\":\"float32\",\"chunk_grid\":{\"name\":\"regular\",\"configuration\":{\"chunk_shape\":[$rows,$cols]}},\"chunk_key_encoding\":{\"name\":\"default\"},\"fill_value\":0.0,\"codecs\":[{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}},{\"name\":\"zstd\",\"configuration\":{\"level\":3}}]}\n"
+    std.sys.Fs.write(std.path.join(dir, "zarr.json"), std.bytes.of_str(meta)) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: dir.clone(), message: "failed to write zarr.json: $kind" }
+    }
+    let raw = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for v in vals {
+        raw.push_u32_le(std.f32.to_bits(v.to_f32()))
+    }
+    let rv = std.bytes.Bytes.into_vec(move raw)
+    let compressed = std.compress.zstd.compress(rv.view_of())
+    std.sys.Fs.write(std.path.join(dir, "c/0/0"), compressed) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: dir.clone(), message: "failed to write Zarr chunk c/0/0: $kind" }
+    }
+}
+
+/// Read a single-chunk Zarr v3 `float32` 2D chunk (`c/0/0`) via `std.sys.Fs`.
+pub fn read_zarr_v3_f32(dir: str) -> (ZarrMeta, Vec<f64>) needs { std.sys.Fs } fails { TerrioError } {
+    let meta = read_zarr_meta(dir)?
+    let chunk_path = std.path.join(dir, "c/0/0")
+    let raw = std.sys.Fs.read(chunk_path) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: chunk_path, message: "failed to read chunk: $kind" }
+    }
+    let decoded = if meta.codec == "zstd" {
+        std.compress.zstd.decompress(raw.view_of(), 67_108_864) catch {
+            e => fail TerrioError.Format { message: "Zarr zstd decode failed: $e" }
+        }
+    } else if meta.codec == "zlib" {
+        std.compress.deflate.inflate_zlib(raw.view_of(), std.compress.deflate.Options.default()) catch {
+            e => fail TerrioError.Format { message: "Zarr zlib decode failed: $e" }
+        }
+    } else {
+        raw
+    }
+    let n = decoded.len() / 4
+    let vals: Vec<f64> = Vec.with_capacity(n)
+    let dv = decoded.view_of()
+    for i in 0u64..n {
+        let off = i * 4
+        let bits = dv[off].to_u32() | (dv[off + 1].to_u32() << 8) | (dv[off + 2].to_u32() << 16) | (dv[off + 3].to_u32() << 24)
+        vals.push(std.f32.from_bits(bits).to_f64())
+    }
+    (meta, vals)
+}

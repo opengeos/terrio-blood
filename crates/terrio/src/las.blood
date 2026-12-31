@@ -1,0 +1,365 @@
+// Pure-Blood LAS 1.2-1.4 point cloud header, VLR (GeoKeys/WKT CRS), and point reader/writer.
+
+namespace terrio
+
+/// Parsed LAS / LAZ public header block (versions 1.2, 1.3, 1.4).
+pub struct LasHeader {
+    pub version_major: u8
+    pub version_minor: u8
+    pub system_id: str
+    pub generating_software: str
+    pub header_size: u16
+    pub offset_to_points: u32
+    pub num_vlrs: u32
+    pub point_format: u8
+    pub is_laz: bool
+    pub point_record_len: u16
+    pub point_count: u64
+    pub scale_x: f64
+    pub scale_y: f64
+    pub scale_z: f64
+    pub offset_x: f64
+    pub offset_y: f64
+    pub offset_z: f64
+    pub min_x: f64
+    pub max_x: f64
+    pub min_y: f64
+    pub max_y: f64
+    pub min_z: f64
+    pub max_z: f64
+    pub crs_spec: Option<str>
+}
+
+/// Decoded 3D LiDAR point record.
+@derive(Copy, Show)
+pub struct LasPoint {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub intensity: u16
+    pub classification: u8
+    pub return_number: u8
+    pub num_returns: u8
+}
+
+/// In-memory LAS point cloud.
+pub struct LasCloud {
+    pub header: LasHeader
+    pub points: Vec<LasPoint>
+}
+
+priv fn las_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn las_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
+}
+
+priv fn las_i32(b: [u8], off: u64) -> i32 {
+    let u = las_u32(b, off).to_i64()
+    if u >= 2_147_483_648 { (u - 4_294_967_296).to_i32() } else { u.to_i32() }
+}
+
+priv fn las_u64(b: [u8], off: u64) -> u64 {
+    las_u32(b, off).to_u64() | (las_u32(b, off + 4).to_u64() << 32)
+}
+
+priv fn las_f64(b: [u8], off: u64) -> f64 {
+    std.f64.from_bits(las_u64(b, off))
+}
+
+priv fn las_ascii(b: [u8], off: u64, len: u64) -> str {
+    let end = off + len
+    if end > b.len() {
+        return ""
+    }
+    let e = end
+    while e > off && b[e - 1] == 0 {
+        e -= 1
+    }
+    ((try std.text.from_utf8_slice(b[off..e])).ok() ?? "").trim()
+}
+
+/// Parse a LAS/LAZ public header and VLRs (extracting CRS from WKT VLR 2112 or GeoKeys VLR 34735-34737).
+pub fn parse_las_header(b: [u8]) -> LasHeader fails { TerrioError } {
+    if b.len() < 227 || b[0] != 'L' || b[1] != 'A' || b[2] != 'S' || b[3] != 'F' {
+        fail TerrioError.Format { message: "invalid LAS file header (expected LASF signature)" }
+    }
+    let v_maj = b[24]
+    let v_min = b[25]
+    let sys_id = las_ascii(b, 26, 32)
+    let gen_sw = las_ascii(b, 58, 32)
+    let header_size = las_u16(b, 94)
+    let offset_to_points = las_u32(b, 96)
+    let num_vlrs = las_u32(b, 100)
+    let raw_fmt = b[104]
+    let is_laz = (raw_fmt & 0x80) != 0
+    let point_format = raw_fmt & 0x3F
+    let point_record_len = las_u16(b, 105)
+    let legacy_count = las_u32(b, 107).to_u64()
+    let point_count = if v_maj == 1 && v_min >= 4 && b.len() >= 255 && header_size >= 375 {
+        let ext = las_u64(b, 247)
+        if ext > 0 { ext } else { legacy_count }
+    } else {
+        legacy_count
+    }
+
+    let scale_x = las_f64(b, 131)
+    let scale_y = las_f64(b, 139)
+    let scale_z = las_f64(b, 147)
+    let offset_x = las_f64(b, 155)
+    let offset_y = las_f64(b, 163)
+    let offset_z = las_f64(b, 171)
+    let max_x = las_f64(b, 179)
+    let min_x = las_f64(b, 187)
+    let max_y = las_f64(b, 195)
+    let min_y = las_f64(b, 203)
+    let max_z = las_f64(b, 211)
+    let min_z = las_f64(b, 219)
+
+    // Scan VLRs for WKT CRS (Record ID 2112) or GeoTIFF GeoKeys (34735/34736/34737)
+    let wkt_crs = ""
+    let gk_dir: Vec<u16> = []
+    let gk_dbl: Vec<f64> = []
+    let gk_asc = ""
+    let pos = header_size.to_u64()
+    for _ in 0u64..num_vlrs.to_u64() {
+        if pos + 54 > b.len() || pos >= offset_to_points.to_u64() {
+            break
+        }
+        let user_id = las_ascii(b, pos + 2, 16)
+        let rec_id = las_u16(b, pos + 18)
+        let rec_len = las_u16(b, pos + 20).to_u64()
+        let data_off = pos + 54
+        if data_off + rec_len > b.len() {
+            break
+        }
+        if user_id == "LASF_Projection" {
+            if rec_id == 2112 {
+                wkt_crs = las_ascii(b, data_off, rec_len)
+            } else if rec_id == 34735 {
+                for k in 0u64..(rec_len / 2) {
+                    gk_dir.push(las_u16(b, data_off + k * 2))
+                }
+            } else if rec_id == 34736 {
+                for k in 0u64..(rec_len / 8) {
+                    gk_dbl.push(las_f64(b, data_off + k * 8))
+                }
+            } else if rec_id == 34737 {
+                gk_asc = las_ascii(b, data_off, rec_len)
+            }
+        }
+        pos = data_off + rec_len
+    }
+
+    let crs_spec: Option<str> = if !wkt_crs.is_empty() {
+        if (try parse_crs(wkt_crs)) is .Ok(c) {
+            if c.epsg is .Some(code) { .Some("EPSG:$code") } else { .Some(terrio_crs.Crs.to_proj4(c)) }
+        } else {
+            .Some(wkt_crs)
+        }
+    } else if gk_dir.len() >= 4 {
+        if (try terrio_crs.geokeys.from_geokeys(gk_dir.view_of(), gk_dbl.view_of(), gk_asc)) is .Ok(c) {
+            if c.epsg is .Some(code) { .Some("EPSG:$code") } else { .Some(terrio_crs.Crs.to_proj4(c)) }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    LasHeader {
+        version_major: v_maj
+        version_minor: v_min
+        system_id: sys_id
+        generating_software: gen_sw
+        header_size
+        offset_to_points
+        num_vlrs
+        point_format
+        is_laz
+        point_record_len
+        point_count
+        scale_x
+        scale_y
+        scale_z
+        offset_x
+        offset_y
+        offset_z
+        min_x
+        max_x
+        min_y
+        max_y
+        min_z
+        max_z
+        crs_spec
+    }
+}
+
+/// Read an uncompressed LAS 1.2-1.4 point cloud from raw bytes.
+pub fn read_las_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
+    let hdr = parse_las_header(b)?
+    if hdr.is_laz {
+        fail TerrioError.Unsupported { feature: "LAZ point decompression (header inspection is supported via parse_las_header)" }
+    }
+    let rec_len = hdr.point_record_len.to_u64()
+    if rec_len < 20 {
+        fail TerrioError.Format { message: "LAS point record length too small: $rec_len" }
+    }
+    if hdr.point_count > 10_000_000 {
+        fail TerrioError.Format { message: "LAS point count exceeds in-memory cap" }
+    }
+    let start = hdr.offset_to_points.to_u64()
+    if start > b.len() || hdr.point_count * rec_len > b.len() - start {
+        fail TerrioError.Format { message: "LAS point records truncated" }
+    }
+    let pts: Vec<LasPoint> = Vec.with_capacity(hdr.point_count)
+    for i in 0u64..hdr.point_count {
+        let p = start + i * rec_len
+        let xi = las_i32(b, p).to_f64()
+        let yi = las_i32(b, p + 4).to_f64()
+        let zi = las_i32(b, p + 8).to_f64()
+        let intensity = las_u16(b, p + 12)
+        let flags = b[p + 14]
+        let (ret_n, num_ret, cls) = if hdr.point_format >= 6 {
+            (flags & 0x0F, (flags >> 4) & 0x0F, b[p + 16])
+        } else {
+            (flags & 0x07, (flags >> 3) & 0x07, b[p + 15] & 0x1F)
+        }
+        pts.push(LasPoint {
+            x: xi * hdr.scale_x + hdr.offset_x
+            y: yi * hdr.scale_y + hdr.offset_y
+            z: zi * hdr.scale_z + hdr.offset_z
+            intensity
+            classification: cls
+            return_number: ret_n
+            num_returns: num_ret
+        })
+    }
+    LasCloud { header: hdr, points: pts }
+}
+
+priv fn push_fixed_ascii(mut b: std.bytes.Bytes, s: str, width: u64) {
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..width {
+        b.push_byte(if i < raw.len() { raw[i] } else { 0 })
+    }
+}
+
+/// Encode points into an uncompressed LAS 1.2 (Point Format 0) byte buffer with optional WKT CRS VLR.
+pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fails { TerrioError } {
+    let min_x = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let min_z = std.f64.INFINITY
+    let max_z = std.f64.NEG_INFINITY
+    for p in pts {
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.z < min_z { min_z = p.z }
+        if p.z > max_z { max_z = p.z }
+    }
+    if pts.len() == 0 {
+        min_x = 0.0; max_x = 0.0; min_y = 0.0; max_y = 0.0; min_z = 0.0; max_z = 0.0
+    }
+    let scale = 0.001
+    let ox = min_x
+    let oy = min_y
+    let oz = min_z
+
+    // Optional GeoTIFF GeoKeyDirectory VLR when CRS is given
+    let vlrs = std.bytes.Bytes.new()
+    let n_vlrs: u32 = 0
+    if crs_spec is .Some(cspec) {
+        let crs = parse_crs(cspec)?
+        let wkt = terrio_crs.Crs.to_wkt1(crs)
+        let wb = std.bytes.of_str(wkt)
+        wb.push(0)
+        vlrs.push_u16_le(0)
+        push_fixed_ascii(mut vlrs, "LASF_Projection", 16)
+        vlrs.push_u16_le(2112)
+        vlrs.push_u16_le(wb.len().to_u16())
+        push_fixed_ascii(mut vlrs, "OGC WKT CRS", 32)
+        vlrs.push_bytes(wb.view_of())
+        n_vlrs = 1
+    }
+    let vlr_vec = std.bytes.Bytes.into_vec(move vlrs)
+    let hdr_size: u16 = 227
+    let pts_off: u32 = hdr_size.to_u32() + vlr_vec.len().to_u32()
+
+    let out = std.bytes.Bytes.with_capacity(pts_off.to_u64() + pts.len() * 20)
+    out.push_str("LASF")
+    out.push_u16_le(0) // File Source ID
+    out.push_u16_le(if n_vlrs > 0 { 16 } else { 0 }) // Global Encoding (bit 4 = WKT)
+    for _ in 0..16 { out.push_byte(0) } // Project ID GUID
+    out.push_byte(1) // Version major
+    out.push_byte(2) // Version minor
+    push_fixed_ascii(mut out, "terrio-blood", 32)
+    push_fixed_ascii(mut out, "terrio-blood 0.1.0", 32)
+    out.push_u16_le(1) // Day of year
+    out.push_u16_le(2026) // Year
+    out.push_u16_le(hdr_size)
+    out.push_u32_le(pts_off)
+    out.push_u32_le(n_vlrs)
+    out.push_byte(0) // Point format 0
+    out.push_u16_le(20) // Record length
+    out.push_u32_le(pts.len().to_u32())
+    out.push_u32_le(pts.len().to_u32()) // Return 1 count
+    for _ in 0..4 { out.push_u32_le(0) } // Returns 2..5
+    out.push_u64_le(std.f64.to_bits(scale))
+    out.push_u64_le(std.f64.to_bits(scale))
+    out.push_u64_le(std.f64.to_bits(scale))
+    out.push_u64_le(std.f64.to_bits(ox))
+    out.push_u64_le(std.f64.to_bits(oy))
+    out.push_u64_le(std.f64.to_bits(oz))
+    out.push_u64_le(std.f64.to_bits(max_x))
+    out.push_u64_le(std.f64.to_bits(min_x))
+    out.push_u64_le(std.f64.to_bits(max_y))
+    out.push_u64_le(std.f64.to_bits(min_y))
+    out.push_u64_le(std.f64.to_bits(max_z))
+    out.push_u64_le(std.f64.to_bits(min_z))
+    out.push_bytes(vlr_vec.view_of())
+
+    for p in pts {
+        let xi = std.f64.round((p.x - ox) / scale).to_i64()
+        let yi = std.f64.round((p.y - oy) / scale).to_i64()
+        let zi = std.f64.round((p.z - oz) / scale).to_i64()
+        out.push_u32_le((xi & 0xFFFF_FFFF).to_u32())
+        out.push_u32_le((yi & 0xFFFF_FFFF).to_u32())
+        out.push_u32_le((zi & 0xFFFF_FFFF).to_u32())
+        out.push_u16_le(p.intensity)
+        let flags = (p.return_number & 0x07) | ((p.num_returns & 0x07) << 3)
+        out.push_byte(flags)
+        out.push_byte(p.classification & 0x1F)
+        out.push_byte(0) // Scan angle rank
+        out.push_byte(0) // User data
+        out.push_u16_le(0) // Point source ID
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Convert a decoded `LasCloud` into a 2D `VectorLayer` of `Point` features (`z`, `intensity`, `classification`).
+pub fn LasCloud.to_vector_layer(cloud: LasCloud, name: str) -> VectorLayer {
+    let features: Vec<Feature> = Vec.with_capacity(cloud.points.len())
+    for i in 0u64..cloud.points.len() {
+        let p = cloud.points[i]
+        let props: Map<str, FieldValue> = Map.new()
+        props.insert("z", .Float(p.z))
+        props.insert("intensity", .Int(p.intensity.to_i64()))
+        props.insert("classification", .Int(p.classification.to_i64()))
+        features.push(Feature {
+            id: .Some((i + 1).to_i64())
+            geometry: .Some(.Point(Point2 { x: p.x, y: p.y }))
+            properties: props
+        })
+    }
+    VectorLayer {
+        name: name.clone()
+        crs_spec: cloud.header.crs_spec.clone()
+        features
+    }
+}

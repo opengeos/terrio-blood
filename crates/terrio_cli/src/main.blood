@@ -16,6 +16,7 @@ priv fn usage_text() -> str {
       terrio reproject <S> <D>    Reproject vector layer (`--to <CRS>`)
       terrio filter <SRC> <DST>   Filter vector features (`--where KEY=VALUE`)
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
+      terrio stac info <FILE>     Inspect a STAC Item or FeatureCollection JSON
       terrio formats              List recognized geospatial formats
       terrio --version            Print version
       terrio --help               Show this help message
@@ -105,6 +106,9 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
     if cmd == "cog" {
         return run_cog_cmd(sub_args)
+    }
+    if cmd == "stac" {
+        return run_stac_cmd(sub_args)
     }
     std.sys.Stdio.eprintln("error: unknown command `$cmd` (try `terrio --help`)")
     2

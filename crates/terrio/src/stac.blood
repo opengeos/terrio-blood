@@ -1,0 +1,87 @@
+// Pure-Blood STAC 1.0/1.1 Item and ItemCollection parser via `std.json.Cursor`.
+
+namespace terrio
+
+/// One asset entry in a STAC Item (`assets.<key>`).
+pub struct StacAsset {
+    pub key: str
+    pub href: str
+    pub media_type: str
+    pub title: str
+}
+
+/// Parsed STAC Item summary.
+pub struct StacItem {
+    pub id: str
+    pub collection: str
+    pub datetime: str
+    pub crs_spec: Option<str>
+    pub bbox: Option<Bounds2>
+    pub assets: Vec<StacAsset>
+}
+
+priv fn parse_stac_item_cursor(c: std.json.Cursor) -> StacItem fails { TerrioError } {
+    let id = c.str_or("id", "") catch { e => fail TerrioError.Format { message: "STAC parse error: $e" } }
+    let collection = (try c.str_or("collection", "")).ok() ?? ""
+    let datetime = ""
+    let crs_spec: Option<str> = .None
+    if (c.get_field("properties") catch { e => fail TerrioError.Format { message: "STAC properties error: $e" } }) is .Some(props) {
+        datetime = (try props.str_or("datetime", "")).ok() ?? ""
+        if (try props.opt_str("proj:code")) is .Ok(.Some(pc)) {
+            crs_spec = .Some(pc)
+        } else if (try props.opt_u64("proj:epsg")) is .Ok(.Some(ep)) {
+            crs_spec = .Some("EPSG:$ep")
+        }
+    }
+    let bbox: Option<Bounds2> = .None
+    if (c.get_field("bbox") catch { e => fail TerrioError.Format { message: "STAC bbox error: $e" } }) is .Some(bc) {
+        let cur = bc
+        let nums: Vec<f64> = []
+        while true {
+            let el = cur.next_elem() catch { e => fail TerrioError.Format { message: "STAC bbox array error: $e" } }
+            let .Some(ec) = el else { break }
+            if (try ec.as_f64()) is .Ok(v) { nums.push(v) }
+        }
+        if nums.len() >= 4 {
+            bbox = (try Bounds2.new(nums[0], nums[1], nums[2], nums[3])).ok()
+        }
+    }
+    let assets: Vec<StacAsset> = []
+    if (c.get_field("assets") catch { e => fail TerrioError.Format { message: "STAC assets error: $e" } }) is .Some(ac) {
+        let cur = ac
+        while true {
+            let f_opt = cur.next_field() catch { e => fail TerrioError.Format { message: "STAC assets object error: $e" } }
+            let .Some(f) = f_opt else { break }
+            let key = (try std.text.from_utf8_slice(f.key_raw)).ok() ?? ""
+            let href = (try f.value.str_or("href", "")).ok() ?? ""
+            let mtype = (try f.value.str_or("type", "")).ok() ?? ""
+            let title = (try f.value.str_or("title", "")).ok() ?? ""
+            assets.push(StacAsset { key, href, media_type: mtype, title })
+        }
+    }
+    StacItem { id, collection, datetime, crs_spec, bbox, assets }
+}
+
+/// Parse a STAC Item (`Feature`) or STAC ItemCollection (`FeatureCollection`) JSON document.
+pub fn parse_stac_items(text: str) -> Vec<StacItem> fails { TerrioError } {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let t = c.str_or("type", "") catch { e => fail TerrioError.Format { message: "STAC JSON error: $e" } }
+    let items: Vec<StacItem> = []
+    if t == "FeatureCollection" {
+        if (c.get_field("features") catch { e => fail TerrioError.Format { message: "STAC features error: $e" } }) is .Some(farr) {
+            let cur = farr
+            while true {
+                let el = cur.next_elem() catch { e => fail TerrioError.Format { message: "STAC features array error: $e" } }
+                let .Some(ec) = el else { break }
+                items.push(parse_stac_item_cursor(ec)?)
+            }
+        }
+        return items
+    }
+    if t == "Feature" {
+        items.push(parse_stac_item_cursor(c)?)
+        return items
+    }
+    fail TerrioError.Format { message: "expected STAC Feature or FeatureCollection, got `$t`" }
+}

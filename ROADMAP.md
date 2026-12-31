@@ -33,12 +33,12 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 - [x] Vector CLI operations: `terrio info`, `terrio convert`, `terrio reproject`, `terrio clip`, `terrio filter`
 - [ ] GeoParquet (`parquet`/`arrow`), GeoPackage (`bsqlite`), FlatGeobuf, and KML/GML (`xml`) drivers
 
-## Phase 4: Point Clouds, Multidimensional & Remote I/O
+## Phase 4: Point Clouds, Multidimensional & STAC (In Progress)
 
-- [ ] LAS 1.2-1.4, LAZ, and COPC point cloud inspection and reading
-- [ ] Zarr v2/v3 and NetCDF multidimensional raster support
-- [ ] HTTP range requests and S3/GCS/Azure virtual filesystem (`http`, `tls`) with block caching
-- [ ] STAC catalog search and item loading
+- [x] LAS 1.2-1.4 binary header, VLR CRS (WKT / GeoKeys), and uncompressed point reader/writer (`crates/terrio/src/las.blood`) + `LasCloud.to_vector_layer`
+- [x] Zarr v2 (`.zarray`) and Zarr v3 (`zarr.json`) metadata parser + ZSTD/zlib chunk reader/writer (`crates/terrio/src/zarr.blood`)
+- [x] STAC 1.0/1.1 Item and ItemCollection parser + `terrio stac info` (`crates/terrio/src/stac.blood`)
+- [ ] LAZ/COPC point decompression, NetCDF arrays, and HTTP/S3/GCS virtual filesystem (`http`, `tls`, `cache`)
 
 ## Phase 5: Interfaces & Ecosystem
 

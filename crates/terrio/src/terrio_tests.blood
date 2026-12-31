@@ -261,3 +261,38 @@ test "WKT, WKB, planar geometry ops, GeoJSON, Shapefile, and CSV round-trips" {
         assert from_seq.features.len() == 2
     }
 }
+
+test "LAS 1.2 point cloud write/read, Zarr v3 ZSTD round-trip, and STAC Item parsing" {
+    let pts: Vec<LasPoint> = [
+        LasPoint { x: 500_001.25, y: 4_200_010.5, z: 123.45, intensity: 250, classification: 2, return_number: 1, num_returns: 1 },
+        LasPoint { x: 500_005.75, y: 4_200_020.25, z: 130.0, intensity: 400, classification: 5, return_number: 1, num_returns: 2 },
+    ]
+    let las_bytes = write_las_bytes(pts, .Some("EPSG:32610"))?
+    let cloud = read_las_bytes(las_bytes.view_of())?
+    assert cloud.header.point_count == 2
+    assert cloud.header.crs_spec == .Some("EPSG:32610")
+    assert_near(cloud.points[0].x, 500_001.25, 1e-3)
+    assert_near(cloud.points[1].z, 130.0, 1e-3)
+    assert cloud.points[1].classification == 5
+    let layer = LasCloud.to_vector_layer(cloud, "lidar")
+    assert layer.features.len() == 2
+
+    // Zarr v3 ZSTD array write/read via MemFs
+    provide { std.sys.MemFs } {
+        write_zarr_v3_f32("/arr.zarr", 2, 2, [1.5, 2.5, 3.5, 4.5])?
+        let (meta, vals) = read_zarr_v3_f32("/arr.zarr")?
+        assert meta.zarr_format == 3
+        assert meta.codec == "zstd"
+        assert vals.len() == 4
+        assert_near(vals[3], 4.5, 1e-5)
+    }
+
+    // STAC Item parsing
+    let stac_json = "{\"type\":\"Feature\",\"id\":\"S2A_TILE\",\"collection\":\"sentinel-2\",\"bbox\":[-122.5,37.5,-122.0,38.0],\"properties\":{\"datetime\":\"2026-06-01T18:00:00Z\",\"proj:epsg\":32610},\"assets\":{\"visual\":{\"href\":\"https://example.org/tci.tif\",\"type\":\"image/tiff; application=geotiff; profile=cloud-optimized\",\"title\":\"True color\"}}}"
+    let items = parse_stac_items(stac_json)?
+    assert items.len() == 1
+    assert items[0].id == "S2A_TILE"
+    assert items[0].crs_spec == .Some("EPSG:32610")
+    assert items[0].assets.len() == 1
+    assert items[0].assets[0].key == "visual"
+}

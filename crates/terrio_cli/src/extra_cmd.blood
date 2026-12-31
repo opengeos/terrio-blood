@@ -1,0 +1,63 @@
+// Point cloud (LAS/LAZ), Zarr, and STAC CLI handlers.
+
+namespace terrio_cli
+
+/// Format LAS / LAZ header metadata for `terrio info`.
+pub fn format_las_info(path: str, byte_size: u64, hdr: terrio.LasHeader) -> str {
+    let fmt = if hdr.is_laz { "LAZ" } else { "LAS" }
+    let crs_str = hdr.crs_spec ?? "(none)"
+    let x0 = fmt_f64_trim(hdr.min_x, 4)
+    let y0 = fmt_f64_trim(hdr.min_y, 4)
+    let z0 = fmt_f64_trim(hdr.min_z, 4)
+    let x1 = fmt_f64_trim(hdr.max_x, 4)
+    let y1 = fmt_f64_trim(hdr.max_y, 4)
+    let z1 = fmt_f64_trim(hdr.max_z, 4)
+    "Path:      $path\nFormat:    $fmt ${hdr.version_major}.${hdr.version_minor}\nKind:      PointCloud\nBytes:     $byte_size\nPoints:    ${hdr.point_count} (format ${hdr.point_format}, ${hdr.point_record_len} B/pt)\nSoftware:  ${hdr.generating_software}\nCRS:       $crs_str\nBounds 3D: [$x0, $y0, $z0] - [$x1, $y1, $z1]\n"
+}
+
+/// Format Zarr v2/v3 metadata for `terrio info`.
+pub fn format_zarr_info(path: str, meta: terrio.ZarrMeta) -> str {
+    let sh = ""
+    for i in 0u64..meta.shape.len() {
+        if i > 0 { sh.push(" x ") }
+        std.text.push_u64(mut sh, meta.shape[i])
+    }
+    let ch = ""
+    for i in 0u64..meta.chunks.len() {
+        if i > 0 { ch.push(" x ") }
+        std.text.push_u64(mut ch, meta.chunks[i])
+    }
+    "Path:   $path\nFormat: Zarr v${meta.zarr_format}\nKind:   Multidim\nShape:  $sh\nChunks: $ch\nDType:  ${meta.data_type}\nCodec:  ${meta.codec}\n"
+}
+
+pub fn run_stac_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 2 || args[0] != "info" {
+        std.sys.Stdio.eprintln("error: usage `terrio stac info <ITEM.json>`")
+        return 2
+    }
+    let txt = std.sys.Fs.read_text(args[1]) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error reading ${args[1]}: $kind")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: ${args[1]} is not valid UTF-8")
+            return 1
+        }
+    }
+    let items = terrio.parse_stac_items(txt) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    let out = "STAC Items: ${items.len()}\n"
+    for it in items {
+        let crs = it.crs_spec ?? "(none)"
+        out.push("Item: ${it.id} (collection=${it.collection}, datetime=${it.datetime}, crs=$crs, assets=${it.assets.len()})\n")
+        for a in it.assets {
+            out.push("  - ${a.key}: ${a.href} (${a.media_type})\n")
+        }
+    }
+    write_out(out)
+}

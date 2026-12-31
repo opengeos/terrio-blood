@@ -36,6 +36,15 @@ pub fn format_geotiff_info(path: str, byte_size: u64, buf: terrio.RasterBuffer, 
 }
 
 pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if std.text.ascii_lower_str(path).ends_with(".zarr") {
+        let meta = terrio.read_zarr_meta(path) catch {
+            e => {
+                std.sys.Stdio.eprintln("error reading Zarr $path: $e")
+                return 1
+            }
+        }
+        return write_out(format_zarr_info(path, meta))
+    }
     let raw = std.sys.Fs.read(path) catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("error reading $path: $kind")
@@ -43,6 +52,15 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
     }
     let fmt = terrio.detect_format(path, raw.view_of())
+    if fmt is .Las | .Laz {
+        let hdr = terrio.parse_las_header(raw.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("error parsing LAS/LAZ $path: $e")
+                return 1
+            }
+        }
+        return write_out(format_las_info(path, raw.len(), hdr))
+    }
     if fmt is .GeoTiff | .BigTiff {
         let out = try {
             let buf = terrio.read_geotiff_bytes(raw.view_of())?
