@@ -39,12 +39,31 @@ priv fn parse_json_ring_array(c: std.json.Cursor) -> Vec<Vec<Point2>> fails { Te
     rings
 }
 
-priv fn parse_json_geom(c: std.json.Cursor) -> Option<Geometry> fails { TerrioError } {
+priv fn parse_json_geom_at(c: std.json.Cursor, depth: u64) -> Option<Geometry> fails { TerrioError } {
+    if depth > 16 {
+        fail TerrioError.Format { message: "GeoJSON geometry nesting depth exceeded" }
+    }
     let k = c.kind() catch { e => fail map_json_err(e) }
     if k is .Null {
         return .None
     }
     let gtype = c.str_or("type", "") catch { e => fail map_json_err(e) }
+    if gtype == "GeometryCollection" {
+        let gopt = c.get_field("geometries") catch { e => fail map_json_err(e) }
+        let .Some(gcur) = gopt else {
+            fail TerrioError.Format { message: "GeoJSON GeometryCollection missing geometries" }
+        }
+        let cur = gcur
+        let geoms: Vec<Geometry> = []
+        while true {
+            let elem = cur.next_elem() catch { e => fail map_json_err(e) }
+            let .Some(ec) = elem else { break }
+            if parse_json_geom_at(ec, depth + 1)? is .Some(child) {
+                geoms.push(child)
+            }
+        }
+        return .Some(.GeometryCollection(geoms))
+    }
     let coords_opt = c.get_field("coordinates") catch { e => fail map_json_err(e) }
     let .Some(coords) = coords_opt else {
         fail TerrioError.Format { message: "GeoJSON geometry `$gtype` missing coordinates" }
@@ -67,6 +86,10 @@ priv fn parse_json_geom(c: std.json.Cursor) -> Option<Geometry> fails { TerrioEr
         }
         _ => fail TerrioError.Unsupported { feature: "GeoJSON geometry type `$gtype`" }
     }
+}
+
+priv fn parse_json_geom(c: std.json.Cursor) -> Option<Geometry> fails { TerrioError } {
+    parse_json_geom_at(c, 0)?
 }
 
 priv fn parse_json_properties(c: std.json.Cursor) -> Map<str, FieldValue> fails { TerrioError } {
@@ -241,6 +264,15 @@ priv fn push_json_rings(mut out: str, rings: Vec<Vec<Point2>>) {
 priv fn push_json_geom(mut out: str, g: Geometry) {
     out.push("{\"type\":")
     push_json_escaped(mut out, Geometry.type_name(g))
+    if g is .GeometryCollection(geoms) {
+        out.push(",\"geometries\":[")
+        for i in 0u64..geoms.len() {
+            if i > 0 { out.push(",") }
+            push_json_geom(mut out, geoms[i])
+        }
+        out.push("]}")
+        return
+    }
     out.push(",\"coordinates\":")
     match g {
         .Point(p) => push_json_pt(mut out, p)
@@ -254,6 +286,7 @@ priv fn push_json_geom(mut out: str, g: Geometry) {
             }
             out.push("]")
         }
+        .GeometryCollection(_) => {}
     }
     out.push("}")
 }

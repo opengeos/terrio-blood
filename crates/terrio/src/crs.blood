@@ -105,6 +105,13 @@ pub fn reproject_geometry(tf: terrio_crs.Transform, g: Geometry) -> Geometry fai
             }
             .MultiPolygon(out_polys)
         }
+        .GeometryCollection(geoms) => {
+            let out_geoms: Vec<Geometry> = Vec.with_capacity(geoms.len())
+            for child in geoms {
+                out_geoms.push(reproject_geometry(tf, child)?)
+            }
+            .GeometryCollection(out_geoms)
+        }
     }
 }
 

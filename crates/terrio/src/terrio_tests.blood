@@ -618,7 +618,8 @@ test "GeoParquet, FlatGeobuf, KML, and GML round-trip with attributes and CRS" {
     assert kc.features[0].properties.get_view("name") is .Some(cn) && FieldValue.to_text(cn.to_owned()) == "A &amp; B"
 
     let kml_mixed = "<kml><Document><Placemark><MultiGeometry><Point><coordinates>1,2</coordinates></Point><LineString><coordinates>0,0 1,1</coordinates></LineString></MultiGeometry></Placemark></Document></kml>"
-    assert (try parse_kml_layer(kml_mixed, "m")).is_err()
+    let km = parse_kml_layer(kml_mixed, "m")?
+    assert km.features.len() == 1 && km.features[0].geometry is .Some(.GeometryCollection(parts)) && parts.len() == 2
 
     let gml_prop = "<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:t=\"http://t\"><gml:featureMember><t:F><t:coordinates>note_val</t:coordinates><t:geometry><gml:Point><gml:pos>10 20</gml:pos></gml:Point></t:geometry></t:F></gml:featureMember></gml:FeatureCollection>"
     let gp = parse_gml_layer(gml_prop, "p")?
@@ -1023,4 +1024,238 @@ test "FlatGeobuf packed Hilbert R-tree indexed write and bbox query" {
         Bounds2 { min_x: 9.0, min_y: 19.0, max_x: 11.0, max_y: 21.0 },
     )
     assert bad.is_err()
+}
+
+test "GeometryCollection round-trips across WKT, WKB, GeoJSON, FlatGeobuf, KML, GML, and planar ops" {
+    let pt = Geometry.Point(Point2 { x: 1.0, y: 2.0 })
+    let line = Geometry.LineString([Point2 { x: 0.0, y: 0.0 }, Point2 { x: 3.0, y: 4.0 }])
+    let poly = Geometry.Polygon([[
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 2.0, y: 0.0 },
+        Point2 { x: 2.0, y: 2.0 },
+        Point2 { x: 0.0, y: 2.0 },
+        Point2 { x: 0.0, y: 0.0 },
+    ]])
+    let gc = Geometry.GeometryCollection([pt, line, poly])
+    assert Geometry.type_name(gc) == "GeometryCollection"
+    assert Geometry.is_valid(gc)
+    assert_near(Geometry.area(gc), 4.0, 1e-9)
+    assert_near(Geometry.length(gc), 13.0, 1e-9)
+    if Geometry.bounds(gc) is .Some(b) {
+        assert_near(b.min_x, 0.0, 1e-9)
+        assert_near(b.max_x, 3.0, 1e-9)
+        assert_near(b.min_y, 0.0, 1e-9)
+        assert_near(b.max_y, 4.0, 1e-9)
+    } else { assert false }
+
+    // WKT & WKB round-trips
+    let wkt = to_wkt_geom(gc)
+    assert wkt.starts_with("GEOMETRYCOLLECTION (")
+    let gc_wkt = parse_wkt_geom(wkt)?
+    assert gc_wkt is .GeometryCollection(v) && v.len() == 3
+
+    let wkb = to_wkb_geom(gc)
+    let gc_wkb = parse_wkb_geom(wkb.view_of())?
+    assert gc_wkb is .GeometryCollection(v) && v.len() == 3
+
+    // GeoJSON, FlatGeobuf, KML, GML round-trips
+    let layer = VectorLayer {
+        name: "mixed"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(gc), properties: Map.new() }]
+    }
+    let gj = to_geojson(layer)
+    let gj_rt = parse_geojson(gj, "mixed")?
+    assert gj_rt.features.len() == 1 && gj_rt.features[0].geometry is .Some(.GeometryCollection(_))
+
+    let fgb = to_flatgeobuf_bytes(layer)
+    let fgb_rt = parse_flatgeobuf_bytes(fgb.view_of(), "mixed")?
+    assert fgb_rt.features.len() == 1 && fgb_rt.features[0].geometry is .Some(.GeometryCollection(_))
+
+    let kml = to_kml_layer(layer)
+    let kml_rt = parse_kml_layer(kml, "mixed")?
+    assert kml_rt.features.len() == 1 && kml_rt.features[0].geometry is .Some(.GeometryCollection(_))
+
+    let gml = to_gml_layer(layer)
+    let gml_rt = parse_gml_layer(gml, "mixed")?
+    assert gml_rt.features.len() == 1 && gml_rt.features[0].geometry is .Some(.GeometryCollection(_))
+
+    // Reproject + clip_bounds + simplify + centroid + buffer
+    let reproj = VectorLayer.reproject(layer, "EPSG:3857")?
+    assert reproj.features[0].geometry is .Some(.GeometryCollection(_))
+    assert Geometry.clip_bounds(gc_wkt, Bounds2 { min_x: 0.0, min_y: 0.0, max_x: 2.0, max_y: 2.0 }).is_some()
+    assert Geometry.simplify(gc_wkt, 0.1) is .GeometryCollection(sv) && sv.len() == 3
+    if Geometry.centroid(gc_wkt) is .Some(c) {
+        // Highest-dimension (2D polygon) centroid dominates mixed collection
+        assert_near(c.x, 1.0, 1e-9)
+        assert_near(c.y, 1.0, 1e-9)
+    } else { assert false }
+    assert Geometry.buffer(gc_wkt, 0.5, 8)? is .Some(.GeometryCollection(bv)) && bv.len() == 3
+
+    // Point-only collection centroid weights by total point count (including MultiPoint and nesting)
+    let pts_gc = Geometry.GeometryCollection([
+        Geometry.Point(Point2 { x: 0.0, y: 0.0 }),
+        Geometry.MultiPoint([Point2 { x: 6.0, y: 0.0 }, Point2 { x: 12.0, y: 0.0 }]),
+    ])
+    if Geometry.centroid(pts_gc) is .Some(pc) {
+        assert_near(pc.x, 6.0, 1e-9)
+        assert_near(pc.y, 0.0, 1e-9)
+    } else { assert false }
+
+    // Empty GeometryCollection round-trip across WKT, WKB, GeoJSON, FlatGeobuf, KML, and GML
+    let empty_gc = Geometry.GeometryCollection([])
+    assert Geometry.is_valid(empty_gc)
+    assert Geometry.bounds(empty_gc) is .None
+    assert Geometry.centroid(empty_gc) is .None
+    let empty_wkt = to_wkt_geom(empty_gc)
+    assert empty_wkt == "GEOMETRYCOLLECTION EMPTY"
+    assert parse_wkt_geom(empty_wkt)? is .GeometryCollection(ev) && ev.len() == 0
+    assert parse_wkt_geom("GEOMETRYCOLLECTION Z EMPTY")? is .GeometryCollection(ezv) && ezv.len() == 0
+    let empty_wkb = to_wkb_geom(empty_gc)
+    assert parse_wkb_geom(empty_wkb.view_of())? is .GeometryCollection(ewv) && ewv.len() == 0
+    let empty_layer = VectorLayer {
+        name: "empty_gc"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(empty_gc), properties: Map.new() }]
+    }
+    let empty_gj = parse_geojson(to_geojson(empty_layer), "empty_gc")?
+    assert empty_gj.features[0].geometry is .Some(.GeometryCollection(egv)) && egv.len() == 0
+    let empty_fgb = parse_flatgeobuf_bytes(to_flatgeobuf_bytes(empty_layer).view_of(), "empty_gc")?
+    assert empty_fgb.features[0].geometry is .Some(.GeometryCollection(efv)) && efv.len() == 0
+    let empty_kml = parse_kml_layer(to_kml_layer(empty_layer), "empty_gc")?
+    assert empty_kml.features[0].geometry is .Some(.GeometryCollection(ekv)) && ekv.len() == 0
+    let empty_gml = parse_gml_layer(to_gml_layer(empty_layer), "empty_gc")?
+    assert empty_gml.features[0].geometry is .Some(.GeometryCollection(emv)) && emv.len() == 0
+
+    // FlatGeobuf preserves empty Polygon members and supports depth up to 16 (matching WKT/WKB/GeoJSON)
+    let empty_poly_gc = Geometry.GeometryCollection([
+        Geometry.Polygon([]),
+        Geometry.Point(Point2 { x: 1.0, y: 2.0 }),
+    ])
+    let empty_poly_layer = VectorLayer {
+        name: "ep"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(empty_poly_gc), properties: Map.new() }]
+    }
+    let ep_fgb = parse_flatgeobuf_bytes(to_flatgeobuf_bytes(empty_poly_layer).view_of(), "ep")?
+    assert ep_fgb.features[0].geometry is .Some(.GeometryCollection(epv)) && epv.len() == 2 && epv[0] is .Polygon(_)
+
+    let deep9 = Geometry.Point(Point2 { x: 1.0, y: 2.0 })
+    for _ in 0u64..9 {
+        deep9 = Geometry.GeometryCollection([deep9])
+    }
+    let deep9_layer = VectorLayer {
+        name: "d9"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(deep9), properties: Map.new() }]
+    }
+    let d9_fgb = parse_flatgeobuf_bytes(to_flatgeobuf_bytes(deep9_layer).view_of(), "d9")?
+    assert d9_fgb.features[0].geometry is .Some(.GeometryCollection(_))
+
+    // Nested GeometryCollection across WKT, KML, and GML, plus depth guards in WKT and GeoJSON
+    let nested = Geometry.GeometryCollection([
+        Geometry.Point(Point2 { x: 1.0, y: 2.0 }),
+        Geometry.GeometryCollection([Geometry.LineString([Point2 { x: 0.0, y: 0.0 }, Point2 { x: 3.0, y: 4.0 }])]),
+    ])
+    assert parse_wkt_geom(to_wkt_geom(nested))? is .GeometryCollection(nv) && nv.len() == 2 && nv[1] is .GeometryCollection(_)
+    let nested_layer = VectorLayer {
+        name: "nested"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(nested), properties: Map.new() }]
+    }
+    let nested_kml = parse_kml_layer(to_kml_layer(nested_layer), "nested")?
+    assert nested_kml.features[0].geometry is .Some(.GeometryCollection(nkv)) && nkv.len() == 2 && nkv[1] is .GeometryCollection(_)
+    let nested_gml = parse_gml_layer(to_gml_layer(nested_layer), "nested")?
+    assert nested_gml.features[0].geometry is .Some(.GeometryCollection(ngv)) && ngv.len() == 2 && ngv[1] is .GeometryCollection(_)
+
+    // GML preserves explicit MultiGeometry even for single-child or homogeneous collections
+    let gml_single_layer = VectorLayer {
+        name: "single"
+        crs_spec: .Some("EPSG:4326")
+        features: [
+            Feature { id: .Some(1), geometry: .Some(.GeometryCollection([.Point(Point2 { x: 1.0, y: 2.0 })])), properties: Map.new() },
+            Feature { id: .Some(2), geometry: .Some(.GeometryCollection([.Point(Point2 { x: 1.0, y: 2.0 }), .Point(Point2 { x: 3.0, y: 4.0 })])), properties: Map.new() },
+        ]
+    }
+    let gml_single_rt = parse_gml_layer(to_gml_layer(gml_single_layer), "single")?
+    assert gml_single_rt.features.len() == 2
+    assert gml_single_rt.features[0].geometry is .Some(.GeometryCollection(gs0)) && gs0.len() == 1
+    assert gml_single_rt.features[1].geometry is .Some(.GeometryCollection(gs1)) && gs1.len() == 2
+
+    let deep_wkt = "POINT (0 0)"
+    let deep_gj = "{\"type\":\"Point\",\"coordinates\":[0,0]}"
+    for _ in 0u64..20 {
+        deep_wkt = "GEOMETRYCOLLECTION ($deep_wkt)"
+        deep_gj = "{\"type\":\"GeometryCollection\",\"geometries\":[$deep_gj]}"
+    }
+    assert (try parse_wkt_geom(deep_wkt)).is_err()
+    assert (try parse_geojson(deep_gj, "deep")).is_err()
+
+    // Direct GML MultiGeometry child does not leak as an attribute property
+    let gml_direct = "<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:t=\"http://t\"><gml:featureMember><t:F><gml:MultiGeometry><gml:geometryMember><gml:Point><gml:pos>1 2</gml:pos></gml:Point></gml:geometryMember><gml:geometryMember><gml:LineString><gml:posList>0 0 1 1</gml:posList></gml:LineString></gml:geometryMember></gml:MultiGeometry></t:F></gml:featureMember></gml:FeatureCollection>"
+    let gml_direct_rt = parse_gml_layer(gml_direct, "d")?
+    assert gml_direct_rt.features.len() == 1
+    assert gml_direct_rt.features[0].geometry is .Some(.GeometryCollection(dgv)) && dgv.len() == 2
+    assert gml_direct_rt.features[0].properties.len() == 0
+
+    // Adversarial FlatGeobuf aliased-offset DAG (4^11 = 4.19M logical nodes in <1 KB) hits node budget
+    let dag = std.bytes.Bytes.new()
+    let prev_slots: Vec<u64> = []
+    let root_tbl: u64 = 0
+    for lvl in 0u64..12 {
+        fb_align(mut dag, 4)
+        let vt = dag.len()
+        dag.push_u16_le(20)
+        dag.push_u16_le(20)
+        dag.push_u16_le(0)
+        dag.push_u16_le(0)
+        dag.push_u16_le(0)
+        dag.push_u16_le(0)
+        dag.push_u16_le(0)
+        dag.push_u16_le(0)
+        dag.push_u16_le(4)
+        dag.push_u16_le(if lvl < 11 { 16 } else { 0 })
+        let tbl = dag.len()
+        if lvl == 0 { root_tbl = tbl }
+        for sr in prev_slots {
+            fb_patch_u32(mut dag, sr, (tbl - sr).to_u32())
+        }
+        prev_slots = []
+        dag.push_u32_le((tbl - vt).to_u32())
+        dag.push_byte(7)
+        dag.push_byte(0)
+        dag.push_byte(0)
+        dag.push_byte(0)
+        dag.push_u32_le(0)
+        dag.push_u32_le(0)
+        let pref = dag.len()
+        dag.push_u32_le(0)
+        if lvl < 11 {
+            let pv = dag.len()
+            fb_patch_u32(mut dag, pref, (pv - pref).to_u32())
+            dag.push_u32_le(4)
+            for _ in 0u64..4 {
+                prev_slots.push(dag.len())
+                dag.push_u32_le(0)
+            }
+        }
+    }
+    let dag_vec = std.bytes.Bytes.into_vec(move dag)
+    let dag_budget: u64 = 4_096
+    assert (try fgb_parse_geometry(dag_vec.view_of(), root_tbl, 7, 0, mut dag_budget)).is_err()
+
+    // Indexed FlatGeobuf bbox query works with GeometryCollection features
+    let idx_fgb = to_flatgeobuf_indexed_bytes(layer, 4u16)
+    let idx_hit = parse_flatgeobuf_bbox_bytes(idx_fgb.view_of(), "mixed", Bounds2 { min_x: 0.5, min_y: 0.5, max_x: 1.5, max_y: 1.5 })?
+    assert idx_hit.features.len() == 1 && idx_hit.features[0].geometry is .Some(.GeometryCollection(_))
+
+    // GML MultiPoint with mismatched child falls back to GeometryCollection instead of dropping it
+    let gml_mismatch = "<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:t=\"http://t\"><gml:featureMember><t:F><gml:MultiPoint><gml:pointMember><gml:Point><gml:pos>1 2</gml:pos></gml:Point></gml:pointMember><gml:pointMember><gml:LineString><gml:posList>0 0 1 1</gml:posList></gml:LineString></gml:pointMember></gml:MultiPoint></t:F></gml:featureMember></gml:FeatureCollection>"
+    let gml_mm_rt = parse_gml_layer(gml_mismatch, "mm")?
+    assert gml_mm_rt.features.len() == 1 && gml_mm_rt.features[0].geometry is .Some(.GeometryCollection(mmv)) && mmv.len() == 2
+
+    // ESRI Shapefile cleanly rejects GeometryCollection
+    provide { std.sys.MemFs } {
+        assert (try write_shapefile("/gc.shp", layer)).is_err()
+    }
 }

@@ -68,6 +68,18 @@ pub fn to_wkt_geom(g: Geometry) -> str {
             }
             out.push(")")
         }
+        .GeometryCollection(geoms) => {
+            if geoms.is_empty() {
+                out.push("GEOMETRYCOLLECTION EMPTY")
+            } else {
+                out.push("GEOMETRYCOLLECTION (")
+                for i in 0u64..geoms.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(to_wkt_geom(geoms[i]))
+                }
+                out.push(")")
+            }
+        }
     }
     out
 }
@@ -140,9 +152,31 @@ priv fn parse_ring_list(inner: str) -> Vec<Vec<Point2>> fails { TerrioError } {
     rings
 }
 
-/// Parse an OGC Well-Known Text (WKT) 2D geometry string.
-pub fn parse_wkt_geom(raw: str) -> Geometry fails { TerrioError } {
+priv fn is_wkt_empty_collection(s: str) -> bool {
+    let upper = std.text.ascii_upper_str(s.trim())
+    let toks: Vec<str> = []
+    for part in upper.split(" ") {
+        let t = part.trim()
+        if !t.is_empty() { toks.push(t) }
+    }
+    if toks.len() == 2 && toks[0] == "GEOMETRYCOLLECTION" && toks[1] == "EMPTY" {
+        return true
+    }
+    if toks.len() == 3 && toks[0] == "GEOMETRYCOLLECTION" && toks[2] == "EMPTY"
+        && (toks[1] == "Z" || toks[1] == "M" || toks[1] == "ZM") {
+        return true
+    }
+    false
+}
+
+priv fn parse_wkt_geom_at(raw: str, depth: u64) -> Geometry fails { TerrioError } {
+    if depth > 16 {
+        fail TerrioError.Format { message: "WKT nesting depth exceeded" }
+    }
     let s = raw.trim()
+    if is_wkt_empty_collection(s) {
+        return .GeometryCollection([])
+    }
     let open_pos = match try s.find("(") {
         .Ok(pos) => pos
         .Err(_) => fail TerrioError.Format { message: "WKT geometry missing `(`: `$s`" }
@@ -173,7 +207,22 @@ pub fn parse_wkt_geom(raw: str) -> Geometry fails { TerrioError } {
         }
         return .MultiPolygon(polys)
     }
+    if head.starts_with("GEOMETRYCOLLECTION") {
+        let geoms: Vec<Geometry> = []
+        for part in split_top_level(inner) {
+            let trimmed = part.trim()
+            if !trimmed.is_empty() {
+                geoms.push(parse_wkt_geom_at(trimmed, depth + 1)?)
+            }
+        }
+        return .GeometryCollection(geoms)
+    }
     fail TerrioError.Unsupported { feature: "WKT geometry type `$head`" }
+}
+
+/// Parse an OGC Well-Known Text (WKT) 2D geometry string.
+pub fn parse_wkt_geom(raw: str) -> Geometry fails { TerrioError } {
+    parse_wkt_geom_at(raw, 0)?
 }
 
 // -----------------------------------------------------------------------------
@@ -229,6 +278,13 @@ priv fn wkb_write_geom(mut b: std.bytes.Bytes, g: Geometry) {
             b.push_u32_le(polys.len().to_u32())
             for rings in polys {
                 wkb_write_geom(mut b, .Polygon(rings.clone()))
+            }
+        }
+        .GeometryCollection(geoms) => {
+            b.push_u32_le(7)
+            b.push_u32_le(geoms.len().to_u32())
+            for child in geoms {
+                wkb_write_geom(mut b, child)
             }
         }
     }
@@ -366,6 +422,20 @@ priv fn wkb_parse_at(b: [u8], start: u64, depth: u64) -> (Geometry, u64) fails {
                 pos = next
             }
             (.MultiPolygon(polys), pos)
+        }
+        7 => {
+            let n = wkb_u32(b, pos, le)?.to_u64()
+            pos += 4
+            if n > 10_000_000 || n > (b.len() - pos) / 5 {
+                fail TerrioError.Format { message: "WKB geometrycollection count out of bounds" }
+            }
+            let geoms: Vec<Geometry> = []
+            for _ in 0u64..n {
+                let (sub, next) = wkb_parse_at(b, pos, depth + 1)?
+                geoms.push(sub)
+                pos = next
+            }
+            (.GeometryCollection(geoms), pos)
         }
         _ => fail TerrioError.Unsupported { feature: "WKB geometry type $gtype" }
     }

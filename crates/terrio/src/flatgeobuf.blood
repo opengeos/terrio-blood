@@ -374,7 +374,8 @@ priv fn fgb_parse_feature_at(
     }
     let geom: Option<Geometry> = if fb_field_pos(fbuf, froot, 0)? is .Some(gp) {
         let gtbl = fb_indirect(fbuf, gp)?
-        fgb_parse_geometry(fbuf, gtbl, hdr_gtype, 0)?
+        let budget: u64 = 1_000_000
+        fgb_parse_geometry(fbuf, gtbl, hdr_gtype, 0, mut budget)?
     } else {
         .None
     }
@@ -391,10 +392,14 @@ priv fn fgb_parse_feature_at(
     (Feature { id: .Some(fid), geometry: geom, properties: props }, start + fsize)
 }
 
-priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) -> Option<Geometry> fails { TerrioError } {
-    if depth > 8 {
+priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64, mut budget: u64) -> Option<Geometry> fails { TerrioError } {
+    if depth > 16 {
         fail TerrioError.Format { message: "FlatGeobuf geometry nesting too deep" }
     }
+    if budget == 0 {
+        fail TerrioError.Format { message: "FlatGeobuf geometry node budget exceeded" }
+    }
+    budget -= 1
     let gtype: u8 = if fb_field_pos(buf, tbl, 6)? is .Some(tp) { buf[tp] } else { default_type }
     if gtype == 0 {
         gtype = default_type
@@ -411,11 +416,21 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
             let polys: Vec<Vec<Vec<Point2>>> = []
             for i in 0u64..cnt {
                 let ptbl = fb_indirect(buf, vp + 4 + i * 4)?
-                if fgb_parse_geometry(buf, ptbl, 3, depth + 1)? is .Some(.Polygon(rings)) {
+                if fgb_parse_geometry(buf, ptbl, 3, depth + 1, mut budget)? is .Some(.Polygon(rings)) {
                     polys.push(rings)
                 }
             }
             return .Some(.MultiPolygon(polys))
+        }
+        if gtype == 7 {
+            let geoms: Vec<Geometry> = []
+            for i in 0u64..cnt {
+                let ptbl = fb_indirect(buf, vp + 4 + i * 4)?
+                if fgb_parse_geometry(buf, ptbl, 0, depth + 1, mut budget)? is .Some(child) {
+                    geoms.push(child)
+                }
+            }
+            return .Some(.GeometryCollection(geoms))
         }
     }
 
@@ -451,6 +466,7 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
         1 => if xy.len() >= 1 { .Some(.Point(xy[0])) } else { .None }
         2 => .Some(.LineString(xy))
         3 => {
+            let has_xy = xy.len() > 0
             let rings: Vec<Vec<Point2>> = []
             if ends.len() == 0 {
                 if xy.len() >= 4 { rings.push(xy) }
@@ -466,7 +482,7 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
                     prev = e
                 }
             }
-            if rings.len() == 0 { .None } else { .Some(.Polygon(rings)) }
+            if rings.len() == 0 && has_xy { .None } else { .Some(.Polygon(rings)) }
         }
         4 => .Some(.MultiPoint(xy))
         5 => {
@@ -487,6 +503,8 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
             }
             .Some(.MultiLineString(lines))
         }
+        6 => .Some(.MultiPolygon([]))
+        7 => .Some(.GeometryCollection([]))
         _ => fail TerrioError.Unsupported { feature: "FlatGeobuf geometry type $gtype" }
     }
 }
@@ -831,13 +849,14 @@ priv fn fgb_build_geometry_table(mut b: std.bytes.Bytes, g: Geometry) -> u64 {
         .MultiPoint(_) => 4
         .MultiLineString(_) => 5
         .MultiPolygon(_) => 6
+        .GeometryCollection(_) => 7
     }
     // Write vtable (8 slots: 0..=7 -> 4 + 8*2 = 20 bytes)
     fb_align(mut b, 4)
     let vtable_pos = b.len()
     let has_ends = g is .Polygon(_) || g is .MultiLineString(_)
-    let has_xy = !(g is .MultiPolygon(_))
-    let has_parts = g is .MultiPolygon(_)
+    let has_xy = !(g is .MultiPolygon(_) || g is .GeometryCollection(_))
+    let has_parts = g is .MultiPolygon(_) || g is .GeometryCollection(_)
 
     // Table layout (starting at table_pos):
     //   +0: soffset_t vtable (i32 = table_pos - vtable_pos)
@@ -907,6 +926,21 @@ priv fn fgb_build_geometry_table(mut b: std.bytes.Bytes, g: Geometry) -> u64 {
             }
             for i in 0u64..polys.len() {
                 let child_pos = fgb_build_geometry_table(mut b, .Polygon(polys[i].clone()))
+                fb_patch_u32(mut b, slot_refs[i], (child_pos - slot_refs[i]).to_u32())
+            }
+        }
+        .GeometryCollection(geoms) => {
+            fb_align(mut b, 4)
+            let pvec_pos = b.len()
+            fb_patch_u32(mut b, parts_ref, (pvec_pos - parts_ref).to_u32())
+            b.push_u32_le(geoms.len().to_u32())
+            let slot_refs: Vec<u64> = []
+            for _ in 0u64..geoms.len() {
+                slot_refs.push(b.len())
+                b.push_u32_le(0)
+            }
+            for i in 0u64..geoms.len() {
+                let child_pos = fgb_build_geometry_table(mut b, geoms[i])
                 fb_patch_u32(mut b, slot_refs[i], (child_pos - slot_refs[i]).to_u32())
             }
         }
@@ -1154,6 +1188,7 @@ priv fn fgb_infer_schema(layer: VectorLayer) -> (u8, Vec<FgbCol>) {
                 .MultiPoint(_) => 4
                 .MultiLineString(_) => 5
                 .MultiPolygon(_) => 6
+                .GeometryCollection(_) => 7
             }
             if hdr_gtype == 0 {
                 hdr_gtype = t

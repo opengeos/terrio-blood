@@ -86,7 +86,7 @@ priv fn parse_kml_coords(raw: str) -> Vec<Point2> fails { TerrioError } {
     pts
 }
 
-priv fn combine_geometries(geoms: Vec<Geometry>) -> Option<Geometry> fails { TerrioError } {
+priv fn combine_geometries(geoms: Vec<Geometry>) -> Option<Geometry> {
     if geoms.len() == 0 { return .None }
     if geoms.len() == 1 { return .Some(geoms[0].clone()) }
     let all_pts = true
@@ -118,10 +118,23 @@ priv fn combine_geometries(geoms: Vec<Geometry>) -> Option<Geometry> fails { Ter
         }
         return .Some(.MultiPolygon(ps))
     }
-    fail TerrioError.Unsupported { feature: "heterogeneous GeometryCollection / mixed MultiGeometry" }
+    .Some(.GeometryCollection(geoms.clone()))
+}
+
+priv fn push_to_geom_scope(mut stack: Vec<Vec<Geometry>>, mut top: Vec<Geometry>, move g: Geometry) {
+    if stack.len() > 0 {
+        let last = stack.len() - 1
+        stack[last].push(move g)
+    } else {
+        top.push(move g)
+    }
 }
 
 /// Parse a KML 2.2 document string into a `VectorLayer` (WGS 84 / `EPSG:4326`).
+/// KML uses `<MultiGeometry>` for both `Multi*` types and `GeometryCollection`: a top-level
+/// single-child `<MultiGeometry>` collapses to its inner geometry and a homogeneous multi-element
+/// `<MultiGeometry>` maps to `MultiPoint`/`MultiLineString`/`MultiPolygon`, while empty,
+/// heterogeneous, and nested `<MultiGeometry>` elements decode as `GeometryCollection`.
 pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { TerrioError } {
     let sc = xml.Scanner.new()
     sc.push(std.bytes.of_str(text).view_of())
@@ -131,6 +144,7 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
     let in_placemark = false
     let props: Map<str, FieldValue> = Map.new()
     let pm_geoms: Vec<Geometry> = []
+    let mg_stack: Vec<Vec<Geometry>> = []
     let cur_geom_kind = ""
     let poly_rings: Vec<Vec<Point2>> = []
     let in_outer = false
@@ -154,6 +168,7 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             in_placemark = true
                             props = Map.new()
                             pm_geoms = []
+                            mg_stack = []
                             cur_geom_kind = ""
                             poly_rings = []
                             cur_data_name = ""
@@ -169,6 +184,11 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                                     capture_tag = "SimpleData"
                                     cur_text = ""
                                 }
+                            } else if tag == "MultiGeometry" {
+                                if mg_stack.len() >= 16 {
+                                    fail TerrioError.Format { message: "KML MultiGeometry nesting depth exceeded" }
+                                }
+                                mg_stack.push([])
                             } else if tag == "Point" || tag == "LineString" {
                                 cur_geom_kind = tag
                             } else if tag == "Polygon" {
@@ -176,6 +196,14 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                                 poly_rings = []
                             } else if tag == "outerBoundaryIs" {
                                 in_outer = true
+                            }
+                        }
+                    }
+                    .EmptyTag => {
+                        if in_placemark {
+                            let tag = xml_local_str(token, buf)?
+                            if tag == "MultiGeometry" {
+                                push_to_geom_scope(mut mg_stack, mut pm_geoms, .GeometryCollection([]))
                             }
                         }
                     }
@@ -216,9 +244,9 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             } else if tag == "coordinates" && capture_tag == "coordinates" {
                                 let pts = parse_kml_coords(cur_text)?
                                 if cur_geom_kind == "Point" && pts.len() >= 1 {
-                                    pm_geoms.push(.Point(pts[0]))
+                                    push_to_geom_scope(mut mg_stack, mut pm_geoms, .Point(pts[0]))
                                 } else if cur_geom_kind == "LineString" && pts.len() >= 2 {
-                                    pm_geoms.push(.LineString(pts))
+                                    push_to_geom_scope(mut mg_stack, mut pm_geoms, .LineString(pts))
                                 } else if cur_geom_kind == "Polygon" && pts.len() >= 4 {
                                     if in_outer && poly_rings.len() > 0 {
                                         // Place outer ring at index 0
@@ -234,13 +262,39 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                                 in_outer = false
                             } else if tag == "Polygon" {
                                 if poly_rings.len() > 0 {
-                                    pm_geoms.push(.Polygon(std.mem.take(mut poly_rings)))
+                                    push_to_geom_scope(mut mg_stack, mut pm_geoms, .Polygon(std.mem.take(mut poly_rings)))
                                 }
                                 cur_geom_kind = ""
                             } else if tag == "Point" || tag == "LineString" {
                                 cur_geom_kind = ""
+                            } else if tag == "MultiGeometry" {
+                                if (try mg_stack.pop()) is .Ok(children) {
+                                    let nested = mg_stack.len() > 0
+                                    let assembled: Geometry = if children.len() == 0 {
+                                        .GeometryCollection([])
+                                    } else if nested && children.len() == 1 {
+                                        .GeometryCollection(children)
+                                    } else if combine_geometries(children) is .Some(cg) {
+                                        cg
+                                    } else {
+                                        .GeometryCollection([])
+                                    }
+                                    push_to_geom_scope(mut mg_stack, mut pm_geoms, move assembled)
+                                }
                             } else if tag == "Placemark" {
-                                let geom = combine_geometries(std.mem.take(mut pm_geoms))?
+                                while mg_stack.len() > 0 {
+                                    if (try mg_stack.pop()) is .Ok(children) {
+                                        let assembled: Geometry = if children.len() == 0 {
+                                            .GeometryCollection([])
+                                        } else if combine_geometries(children) is .Some(cg) {
+                                            cg
+                                        } else {
+                                            .GeometryCollection([])
+                                        }
+                                        push_to_geom_scope(mut mg_stack, mut pm_geoms, move assembled)
+                                    }
+                                }
+                                let geom = combine_geometries(std.mem.take(mut pm_geoms))
                                 features.push(Feature {
                                     id: .Some(next_fid)
                                     geometry: geom
@@ -314,6 +368,11 @@ priv fn push_kml_geom(mut out: str, g: Geometry) {
         .MultiPolygon(polys) => {
             out.push("<MultiGeometry>")
             for rings in polys { push_kml_geom(mut out, .Polygon(rings.clone())) }
+            out.push("</MultiGeometry>")
+        }
+        .GeometryCollection(geoms) => {
+            out.push("<MultiGeometry>")
+            for child in geoms { push_kml_geom(mut out, child) }
             out.push("</MultiGeometry>")
         }
     }
@@ -431,12 +490,53 @@ priv fn parse_gml_pos_list(raw: str, dim: u64, swap_xy: bool) -> Vec<Point2> fai
 priv fn is_gml_geom_tag(tag: str) -> bool {
     tag == "Point" || tag == "LineString" || tag == "Polygon"
         || tag == "MultiPoint" || tag == "MultiLineString" || tag == "MultiCurve"
-        || tag == "MultiPolygon" || tag == "MultiSurface"
+        || tag == "MultiPolygon" || tag == "MultiSurface" || tag == "MultiGeometry"
         || tag == "LinearRing" || tag == "exterior" || tag == "interior"
         || tag == "outerBoundaryIs" || tag == "innerBoundaryIs"
         || tag == "pos" || tag == "posList" || tag == "coordinates"
         || tag == "pointMember" || tag == "curveMember" || tag == "surfaceMember"
-        || tag == "polygonMember" || tag == "lineStringMember" || tag == "geometry"
+        || tag == "polygonMember" || tag == "lineStringMember"
+        || tag == "geometryMember" || tag == "geometryMembers" || tag == "geometry"
+}
+
+priv fn is_gml_container_tag(tag: str) -> bool {
+    tag == "MultiGeometry" || tag == "MultiPoint"
+        || tag == "MultiLineString" || tag == "MultiCurve"
+        || tag == "MultiPolygon" || tag == "MultiSurface"
+}
+
+priv fn assemble_gml_container(kind: str, move children: Vec<Geometry>) -> Geometry {
+    if kind == "MultiGeometry" {
+        return .GeometryCollection(move children)
+    }
+    if kind == "MultiPoint" {
+        let pts: Vec<Point2> = []
+        let all_match = true
+        for g in children {
+            if g is .Point(p) { pts.push(p) } else { all_match = false }
+        }
+        if all_match { return .MultiPoint(pts) }
+        return .GeometryCollection(move children)
+    }
+    if kind == "MultiLineString" || kind == "MultiCurve" {
+        let ls: Vec<Vec<Point2>> = []
+        let all_match = true
+        for g in children {
+            if g is .LineString(pts) { ls.push(pts.clone()) } else { all_match = false }
+        }
+        if all_match { return .MultiLineString(ls) }
+        return .GeometryCollection(move children)
+    }
+    if kind == "MultiPolygon" || kind == "MultiSurface" {
+        let ps: Vec<Vec<Vec<Point2>>> = []
+        let all_match = true
+        for g in children {
+            if g is .Polygon(rings) { ps.push(rings.clone()) } else { all_match = false }
+        }
+        if all_match { return .MultiPolygon(ps) }
+        return .GeometryCollection(move children)
+    }
+    .GeometryCollection(move children)
 }
 
 /// Parse a GML 2/3 `FeatureCollection` XML string into a `VectorLayer`.
@@ -451,6 +551,8 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
     let member_depth: u64 = 0
     let props: Map<str, FieldValue> = Map.new()
     let feat_geoms: Vec<Geometry> = []
+    let gml_kinds: Vec<str> = []
+    let gml_items: Vec<Vec<Geometry>> = []
     let cur_geom_kind = ""
     let cur_geom_dim: u64 = 2
     let cur_coord_dim: u64 = 2
@@ -483,6 +585,8 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             member_depth = 1
                             props = Map.new()
                             feat_geoms = []
+                            gml_kinds = []
+                            gml_items = []
                             cur_geom_kind = ""
                             poly_rings = []
                             capture_coord = false
@@ -490,7 +594,14 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             cur_text = ""
                         } else if in_member {
                             member_depth += 1
-                            if tag == "Point" || tag == "LineString" {
+                            if is_gml_container_tag(tag) {
+                                if gml_kinds.len() >= 16 {
+                                    fail TerrioError.Format { message: "GML geometry nesting depth exceeded" }
+                                }
+                                capture_prop = ""
+                                gml_kinds.push(tag)
+                                gml_items.push([])
+                            } else if tag == "Point" || tag == "LineString" {
                                 capture_prop = ""
                                 cur_geom_kind = tag
                                 cur_geom_dim = 2
@@ -526,6 +637,15 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             }
                         }
                     }
+                    .EmptyTag => {
+                        if in_member {
+                            let tag = xml_local_str(token, buf)?
+                            if is_gml_container_tag(tag) {
+                                let assembled = assemble_gml_container(tag, [])
+                                push_to_geom_scope(mut gml_items, mut feat_geoms, move assembled)
+                            }
+                        }
+                    }
                     .Text => {
                         if in_member && (capture_coord || !capture_prop.is_empty()) {
                             cur_text.push(xml.decode(token.content(buf)))
@@ -553,9 +673,9 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                                     parse_gml_pos_list(cur_text, cur_coord_dim, swap_xy)?
                                 }
                                 if cur_geom_kind == "Point" && pts.len() >= 1 {
-                                    feat_geoms.push(.Point(pts[0]))
+                                    push_to_geom_scope(mut gml_items, mut feat_geoms, .Point(pts[0]))
                                 } else if cur_geom_kind == "LineString" && pts.len() >= 2 {
-                                    feat_geoms.push(.LineString(pts))
+                                    push_to_geom_scope(mut gml_items, mut feat_geoms, .LineString(pts))
                                 } else if cur_geom_kind == "Polygon" && pts.len() >= 4 {
                                     poly_rings.push(pts)
                                 }
@@ -567,15 +687,26 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                                 capture_prop = ""
                             } else if tag == "Polygon" {
                                 if poly_rings.len() > 0 {
-                                    feat_geoms.push(.Polygon(std.mem.take(mut poly_rings)))
+                                    push_to_geom_scope(mut gml_items, mut feat_geoms, .Polygon(std.mem.take(mut poly_rings)))
                                 }
                                 cur_geom_kind = ""
                             } else if tag == "Point" || tag == "LineString" {
                                 cur_geom_kind = ""
+                            } else if gml_kinds.len() > 0 && tag == gml_kinds[gml_kinds.len() - 1] {
+                                if (try gml_kinds.pop()) is .Ok(kind) && (try gml_items.pop()) is .Ok(children) {
+                                    let assembled = assemble_gml_container(kind, move children)
+                                    push_to_geom_scope(mut gml_items, mut feat_geoms, move assembled)
+                                }
                             }
                             if member_depth > 0 { member_depth -= 1 }
                             if member_depth == 0 {
-                                let geom = combine_geometries(std.mem.take(mut feat_geoms))?
+                                while gml_kinds.len() > 0 {
+                                    if (try gml_kinds.pop()) is .Ok(kind) && (try gml_items.pop()) is .Ok(children) {
+                                        let assembled = assemble_gml_container(kind, move children)
+                                        push_to_geom_scope(mut gml_items, mut feat_geoms, move assembled)
+                                    }
+                                }
+                                let geom = combine_geometries(std.mem.take(mut feat_geoms))
                                 features.push(Feature {
                                     id: .Some(next_fid)
                                     geometry: geom
@@ -660,6 +791,15 @@ priv fn push_gml_geom(mut out: str, g: Geometry, srs_attr: str) {
                 out.push("</gml:surfaceMember>")
             }
             out.push("</gml:MultiSurface>")
+        }
+        .GeometryCollection(geoms) => {
+            out.push("<gml:MultiGeometry$srs_attr>")
+            for child in geoms {
+                out.push("<gml:geometryMember>")
+                push_gml_geom(mut out, child, "")
+                out.push("</gml:geometryMember>")
+            }
+            out.push("</gml:MultiGeometry>")
         }
     }
 }

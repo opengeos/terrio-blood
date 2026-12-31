@@ -364,6 +364,9 @@ pub fn write_shapefile(path: str, layer: VectorLayer) needs { std.sys.Fs } fails
                 .LineString(_) | .MultiLineString(_) => 3
                 .Polygon(_) | .MultiPolygon(_) => 5
                 .MultiPoint(_) => 8
+                .GeometryCollection(_) => {
+                    fail TerrioError.Unsupported { feature: "ESRI Shapefile does not support GeometryCollection" }
+                }
             }
             break
         }
