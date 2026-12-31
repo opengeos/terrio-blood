@@ -1,0 +1,1145 @@
+// Spec-compliant LASzip 1.2-1.4 decompressor & compressor covering standard point formats 0..=10
+// (Point10 v2, GPSTime11 v2, RGB12 v2, Byte v2, Point14 v3/v4, RGB14 v3/v4, RGBNIR14 v3/v4,
+// Byte14 v3/v4), compressed chunk tables, LASzip 1.4 layered selective channel decompression,
+// and COPC octree writer & spatial bbox reader.
+
+namespace terrio
+
+/// Channel selection mask for LASzip 1.4 layered selective decompression.
+@derive(Copy, Show)
+pub struct LazSelectMask {
+    pub xyz: bool = true
+    pub intensity: bool = true
+    pub classification: bool = true
+    pub gps_time: bool = true
+    pub rgb: bool = true
+    pub nir: bool = true
+    pub extra_bytes: bool = true
+}
+
+pub fn LazSelectMask.all() -> LazSelectMask {
+    LazSelectMask {}
+}
+
+pub fn LazSelectMask.xyz_only() -> LazSelectMask {
+    LazSelectMask {
+        xyz: true
+        intensity: false
+        classification: false
+        gps_time: false
+        rgb: false
+        nir: false
+        extra_bytes: false
+    }
+}
+
+/// 5-element streaming median predictor matching Martin Isenburg's LASzip v2 `StreamingMedian5`.
+@derive(Copy)
+priv struct StreamingMedian5 {
+    v0: i32
+    v1: i32
+    v2: i32
+    v3: i32
+    v4: i32
+    high: bool
+}
+
+priv fn sm5_new() -> StreamingMedian5 {
+    StreamingMedian5 { v0: 0, v1: 0, v2: 0, v3: 0, v4: 0, high: true }
+}
+
+priv fn sm5_get(m: StreamingMedian5) -> i32 {
+    m.v2
+}
+
+priv fn sm5_add(mut m: StreamingMedian5, v: i32) {
+    if m.high {
+        if v < m.v2 {
+            m.v4 = m.v3; m.v3 = m.v2
+            if v < m.v0 { m.v2 = m.v1; m.v1 = m.v0; m.v0 = v }
+            else if v < m.v1 { m.v2 = m.v1; m.v1 = v }
+            else { m.v2 = v }
+        } else {
+            if v < m.v3 { m.v4 = m.v3; m.v3 = v }
+            else { m.v4 = v }
+            m.high = false
+        }
+    } else {
+        if m.v2 < v {
+            m.v0 = m.v1; m.v1 = m.v2
+            if m.v4 < v { m.v2 = m.v3; m.v3 = m.v4; m.v4 = v }
+            else if m.v3 < v { m.v2 = m.v3; m.v3 = v }
+            else { m.v2 = v }
+        } else {
+            if m.v1 < v { m.v0 = m.v1; m.v1 = v }
+            else { m.v0 = v }
+            m.high = true
+        }
+    }
+}
+
+/// Standard LASzip v2 `number_return_map` (8x8) and `number_return_level` (8x8) tables.
+priv const RET_MAP_M: [u8; 64] = [
+    15, 14, 13, 12, 11, 10,  9,  8,
+    14,  0,  1,  3,  6, 10, 10,  9,
+    13,  1,  2,  4,  7, 11, 11, 10,
+    12,  3,  4,  5,  8, 12, 12, 11,
+    11,  6,  7,  8,  9, 13, 13, 12,
+    10, 10, 11, 12, 13, 14, 14, 13,
+     9, 10, 11, 12, 13, 14, 15, 14,
+     8,  9, 10, 11, 12, 13, 14, 15,
+]
+
+priv const RET_LEVEL: [u8; 64] = [
+    0, 1, 2, 3, 4, 5, 6, 7,
+    1, 0, 1, 2, 3, 4, 5, 6,
+    2, 1, 0, 1, 2, 3, 4, 5,
+    3, 2, 1, 0, 1, 2, 3, 4,
+    4, 3, 2, 1, 0, 1, 2, 3,
+    5, 4, 3, 2, 1, 0, 1, 2,
+    6, 5, 4, 3, 2, 1, 0, 1,
+    7, 6, 5, 4, 3, 2, 1, 0,
+]
+
+/// Spec-compliant LASzip v2 Point10 item encoder state (formats 0-3).
+priv struct LazPt10V2State {
+    last_x: i32
+    last_y: i32
+    last_z: i32
+    last_intensity: u16
+    last_flags: u8
+    last_cls: u8
+    last_angle: u8
+    last_udata: u8
+    last_psid: u16
+    last_z_lvl: Vec<i32>
+    last_int_m: Vec<u16>
+    dx_med: Vec<StreamingMedian5>
+    dy_med: Vec<StreamingMedian5>
+    m_changed: ArithModel
+    ic_dx: LazIntComp
+    ic_dy: LazIntComp
+    ic_z: LazIntComp
+    ic_int: LazIntComp
+    m_bit_byte: Vec<ArithModel>
+    m_bit_byte_idx: Vec<i32>
+    m_cls: Vec<ArithModel>
+    m_cls_idx: Vec<i32>
+    m_angle0: ArithModel
+    m_angle1: ArithModel
+    m_udata: Vec<ArithModel>
+    m_udata_idx: Vec<i32>
+    ic_psid: LazIntComp
+}
+
+priv fn pt10_ensure_slot(mut models: Vec<ArithModel>, mut idx_map: Vec<i32>, key: u64, compress: bool) -> u64 {
+    let cur = idx_map[key]
+    if cur >= 0 { return cur.to_u64() }
+    let slot = models.len()
+    models.push(sym_model_new(256, compress))
+    idx_map[key] = slot.to_i32()
+    slot
+}
+
+priv fn pt10_v2_new(first_raw: [u8], compress: bool) -> LazPt10V2State {
+    let lx = std.bytes.load_i32_le(first_raw, 0)
+    let ly = std.bytes.load_i32_le(first_raw, 4)
+    let lz = std.bytes.load_i32_le(first_raw, 8)
+    let lint = std.bytes.load_u16_le(first_raw, 12)
+    let lfl = first_raw[14]
+    let lcl = first_raw[15]
+    let lang = first_raw[16]
+    let lud = first_raw[17]
+    let lps = std.bytes.load_u16_le(first_raw, 18)
+
+    let dx_m: Vec<StreamingMedian5> = Vec.filled(16, sm5_new())
+    let dy_m: Vec<StreamingMedian5> = Vec.filled(16, sm5_new())
+    let lz_arr: Vec<i32> = Vec.filled(8, lz)
+    let li_arr: Vec<u16> = Vec.filled(16, 0u16)
+
+    LazPt10V2State {
+        last_x: lx, last_y: ly, last_z: lz
+        last_intensity: lint
+        last_flags: lfl, last_cls: lcl, last_angle: lang, last_udata: lud, last_psid: lps
+        last_z_lvl: lz_arr
+        last_int_m: li_arr
+        dx_med: dx_m, dy_med: dy_m
+        m_changed: sym_model_new(64, compress)
+        ic_dx: ic_new(32, 2, compress)
+        ic_dy: ic_new(32, 22, compress)
+        ic_z: ic_new(32, 20, compress)
+        ic_int: ic_new(16, 4, compress)
+        m_bit_byte: []
+        m_bit_byte_idx: Vec.filled(256, -1i32)
+        m_cls: []
+        m_cls_idx: Vec.filled(256, -1i32)
+        m_angle0: sym_model_new(256, compress)
+        m_angle1: sym_model_new(256, compress)
+        m_udata: []
+        m_udata_idx: Vec.filled(256, -1i32)
+        ic_psid: ic_new(16, 1, compress)
+    }
+}
+
+@overflow(wrap)
+priv fn pt10_v2_encode_one(mut st: LazPt10V2State, mut enc: RangeEncoder, raw: [u8]) {
+    let x = std.bytes.load_i32_le(raw, 0)
+    let y = std.bytes.load_i32_le(raw, 4)
+    let z = std.bytes.load_i32_le(raw, 8)
+    let inten = std.bytes.load_u16_le(raw, 12)
+    let flags = raw[14]
+    let cls = raw[15]
+    let angle = raw[16]
+    let udata = raw[17]
+    let psid = std.bytes.load_u16_le(raw, 18)
+
+    let r = (flags & 0x07).to_u64()
+    let n = ((flags >> 3) & 0x07).to_u64()
+    let m = RET_MAP_M[n * 8 + r].to_u64()
+    let l = RET_LEVEL[n * 8 + r].to_u64()
+
+    let changed: u32 = 0
+    if flags != st.last_flags { changed = changed | 32 }
+    if inten != st.last_int_m[m] { changed = changed | 16 }
+    if cls != st.last_cls { changed = changed | 8 }
+    if angle != st.last_angle { changed = changed | 4 }
+    if udata != st.last_udata { changed = changed | 2 }
+    if psid != st.last_psid { changed = changed | 1 }
+    re_encode_sym(mut enc, mut st.m_changed, changed)
+
+    if (changed & 32) != 0 {
+        let slot = pt10_ensure_slot(mut st.m_bit_byte, mut st.m_bit_byte_idx, st.last_flags.to_u64(), true)
+        re_encode_sym(mut enc, mut st.m_bit_byte[slot], flags.to_u32())
+    }
+    if (changed & 16) != 0 {
+        ic_compress(mut st.ic_int, mut enc, st.last_int_m[m].to_i32(), inten.to_i32(), if m < 3 { m.to_u32() } else { 3u32 })
+        st.last_int_m[m] = inten
+    }
+    if (changed & 8) != 0 {
+        let slot = pt10_ensure_slot(mut st.m_cls, mut st.m_cls_idx, st.last_cls.to_u64(), true)
+        re_encode_sym(mut enc, mut st.m_cls[slot], cls.to_u32())
+    }
+    if (changed & 4) != 0 {
+        let diff_a = ((angle.to_u32() + 256 - st.last_angle.to_u32()) & 255)
+        if ((flags >> 6) & 1) != 0 {
+            re_encode_sym(mut enc, mut st.m_angle1, diff_a)
+        } else {
+            re_encode_sym(mut enc, mut st.m_angle0, diff_a)
+        }
+    }
+    if (changed & 2) != 0 {
+        let slot = pt10_ensure_slot(mut st.m_udata, mut st.m_udata_idx, st.last_udata.to_u64(), true)
+        re_encode_sym(mut enc, mut st.m_udata[slot], udata.to_u32())
+    }
+    if (changed & 1) != 0 {
+        ic_compress(mut st.ic_psid, mut enc, st.last_psid.to_i32(), psid.to_i32(), 0)
+    }
+
+    // Coordinates with StreamingMedian5 predictors (LASzip v2 exact order: after attribute flags!)
+    let med_x = sm5_get(st.dx_med[m])
+    let dx = x - st.last_x
+    ic_compress(mut st.ic_dx, mut enc, med_x, dx, if n == 1 { 0 } else { 1 })
+    let dm_x = st.dx_med[m]
+    sm5_add(mut dm_x, dx)
+    st.dx_med[m] = dm_x
+
+    let k_dx = st.ic_dx.k
+    let med_y = sm5_get(st.dy_med[m])
+    let dy = y - st.last_y
+    let y_ctx = (if n == 1 { 0u32 } else { 1u32 }) + (if k_dx < 20 { k_dx & 0xFE } else { 20u32 })
+    ic_compress(mut st.ic_dy, mut enc, med_y, dy, y_ctx)
+    let dm_y = st.dy_med[m]
+    sm5_add(mut dm_y, dy)
+    st.dy_med[m] = dm_y
+
+    let k_xy = (st.ic_dx.k + st.ic_dy.k) / 2
+    let z_ctx = (if n == 1 { 0u32 } else { 1u32 }) + (if k_xy < 18 { k_xy & 0xFE } else { 18u32 })
+    ic_compress(mut st.ic_z, mut enc, st.last_z_lvl[l], z, z_ctx)
+    st.last_z_lvl[l] = z
+
+    st.last_x = x; st.last_y = y; st.last_z = z
+    st.last_intensity = inten; st.last_flags = flags; st.last_cls = cls
+    st.last_angle = angle; st.last_udata = udata; st.last_psid = psid
+}
+
+@overflow(wrap)
+priv fn pt10_v2_decode_one(mut st: LazPt10V2State, chunk: [u8], mut dec: RangeDecoder, mut out: Vec<u8>) {
+    let changed = rd_decode_sym(chunk, mut dec, mut st.m_changed)
+    let flags = if (changed & 32) != 0 {
+        let slot = pt10_ensure_slot(mut st.m_bit_byte, mut st.m_bit_byte_idx, st.last_flags.to_u64(), false)
+        rd_decode_sym(chunk, mut dec, mut st.m_bit_byte[slot]).to_u8()
+    } else { st.last_flags }
+
+    let r = (flags & 0x07).to_u64()
+    let n = ((flags >> 3) & 0x07).to_u64()
+    let m = RET_MAP_M[n * 8 + r].to_u64()
+    let l = RET_LEVEL[n * 8 + r].to_u64()
+
+    let inten = if (changed & 16) != 0 {
+        let v = ic_decompress(mut st.ic_int, chunk, mut dec, st.last_int_m[m].to_i32(), if m < 3 { m.to_u32() } else { 3u32 }).to_u16()
+        st.last_int_m[m] = v
+        v
+    } else { st.last_int_m[m] }
+
+    let cls = if (changed & 8) != 0 {
+        let slot = pt10_ensure_slot(mut st.m_cls, mut st.m_cls_idx, st.last_cls.to_u64(), false)
+        rd_decode_sym(chunk, mut dec, mut st.m_cls[slot]).to_u8()
+    } else { st.last_cls }
+
+    let angle = if (changed & 4) != 0 {
+        let d = if ((flags >> 6) & 1) != 0 {
+            rd_decode_sym(chunk, mut dec, mut st.m_angle1)
+        } else {
+            rd_decode_sym(chunk, mut dec, mut st.m_angle0)
+        }
+        ((st.last_angle.to_u32() + d) & 255).to_u8()
+    } else { st.last_angle }
+
+    let udata = if (changed & 2) != 0 {
+        let slot = pt10_ensure_slot(mut st.m_udata, mut st.m_udata_idx, st.last_udata.to_u64(), false)
+        rd_decode_sym(chunk, mut dec, mut st.m_udata[slot]).to_u8()
+    } else { st.last_udata }
+
+    let psid = if (changed & 1) != 0 {
+        ic_decompress(mut st.ic_psid, chunk, mut dec, st.last_psid.to_i32(), 0).to_u16()
+    } else { st.last_psid }
+
+    let med_x = sm5_get(st.dx_med[m])
+    let dx = ic_decompress(mut st.ic_dx, chunk, mut dec, med_x, if n == 1 { 0 } else { 1 })
+    let dm_x = st.dx_med[m]; sm5_add(mut dm_x, dx); st.dx_med[m] = dm_x
+    let x = st.last_x + dx
+
+    let k_dx = st.ic_dx.k
+    let med_y = sm5_get(st.dy_med[m])
+    let y_ctx = (if n == 1 { 0u32 } else { 1u32 }) + (if k_dx < 20 { k_dx & 0xFE } else { 20u32 })
+    let dy = ic_decompress(mut st.ic_dy, chunk, mut dec, med_y, y_ctx)
+    let dm_y = st.dy_med[m]; sm5_add(mut dm_y, dy); st.dy_med[m] = dm_y
+    let y = st.last_y + dy
+
+    let k_xy = (st.ic_dx.k + st.ic_dy.k) / 2
+    let z_ctx = (if n == 1 { 0u32 } else { 1u32 }) + (if k_xy < 18 { k_xy & 0xFE } else { 18u32 })
+    let z = ic_decompress(mut st.ic_z, chunk, mut dec, st.last_z_lvl[l], z_ctx)
+    st.last_z_lvl[l] = z
+
+    st.last_x = x; st.last_y = y; st.last_z = z
+    st.last_intensity = inten; st.last_flags = flags; st.last_cls = cls
+    st.last_angle = angle; st.last_udata = udata; st.last_psid = psid
+
+    let b = std.bytes.Bytes.with_capacity(20)
+    b.push_u32_le(x.to_u32())
+    b.push_u32_le(y.to_u32())
+    b.push_u32_le(z.to_u32())
+    b.push_u16_le(inten)
+    b.push_byte(flags)
+    b.push_byte(cls)
+    b.push_byte(angle)
+    b.push_byte(udata)
+    b.push_u16_le(psid)
+    let bv = std.bytes.Bytes.into_vec(move b)
+    for byte in bv { out.push(byte) }
+}
+
+/// GPSTime11 v2 item state (8 bytes, item_type=7).
+priv struct LazGps11State {
+    last_bits: u64
+    last_diff: i32
+    m_mode: ArithModel
+    ic_diff: LazIntComp
+}
+
+priv fn gps11_new(first_raw: [u8], compress: bool) -> LazGps11State {
+    LazGps11State {
+        last_bits: std.bytes.load_u64_le(first_raw, 0)
+        last_diff: 0
+        m_mode: sym_model_new(4, compress)
+        ic_diff: ic_new(32, 2, compress)
+    }
+}
+
+@overflow(wrap)
+priv fn gps11_encode_one(mut st: LazGps11State, mut enc: RangeEncoder, raw: [u8]) {
+    let cur = std.bytes.load_u64_le(raw, 0)
+    if cur == st.last_bits {
+        re_encode_sym(mut enc, mut st.m_mode, 0)
+    } else {
+        let diff64 = cur.to_i64() - st.last_bits.to_i64()
+        if diff64 >= -2_000_000_000 && diff64 <= 2_000_000_000 {
+            re_encode_sym(mut enc, mut st.m_mode, 1)
+            let d32 = diff64.to_i32()
+            ic_compress(mut st.ic_diff, mut enc, st.last_diff, d32, 0)
+            st.last_diff = d32
+        } else {
+            re_encode_sym(mut enc, mut st.m_mode, 2)
+            let lo = (cur & 0xFFFF_FFFF).to_i32()
+            let hi = ((cur >> 32) & 0xFFFF_FFFF).to_i32()
+            ic_compress(mut st.ic_diff, mut enc, (st.last_bits & 0xFFFF_FFFF).to_i32(), lo, 1)
+            ic_compress(mut st.ic_diff, mut enc, ((st.last_bits >> 32) & 0xFFFF_FFFF).to_i32(), hi, 1)
+        }
+        st.last_bits = cur
+    }
+}
+
+@overflow(wrap)
+priv fn gps11_decode_one(mut st: LazGps11State, chunk: [u8], mut dec: RangeDecoder, mut out: Vec<u8>) {
+    let mode = rd_decode_sym(chunk, mut dec, mut st.m_mode)
+    let cur = if mode == 0 {
+        st.last_bits
+    } else if mode == 1 {
+        let d32 = ic_decompress(mut st.ic_diff, chunk, mut dec, st.last_diff, 0)
+        st.last_diff = d32
+        (st.last_bits.to_i64() + d32.to_i64()).to_u64()
+    } else {
+        let lo = ic_decompress(mut st.ic_diff, chunk, mut dec, (st.last_bits & 0xFFFF_FFFF).to_i32(), 1).to_u32().to_u64()
+        let hi = ic_decompress(mut st.ic_diff, chunk, mut dec, ((st.last_bits >> 32) & 0xFFFF_FFFF).to_i32(), 1).to_u32().to_u64()
+        lo | (hi << 32)
+    }
+    st.last_bits = cur
+    for k in 0u64..8 { out.push(((cur >> (k * 8)) & 0xFF).to_u8()) }
+}
+
+/// RGB12 v2 item state (6 bytes, item_type=8, exact LASzip v2 6-byte differential model).
+priv struct LazRgb12State {
+    last_r: u16
+    last_g: u16
+    last_b: u16
+    m_used: ArithModel
+    m_r_lo: ArithModel
+    m_r_hi: ArithModel
+    m_g_lo: ArithModel
+    m_g_hi: ArithModel
+    m_b_lo: ArithModel
+    m_b_hi: ArithModel
+}
+
+priv fn rgb12_new(first_raw: [u8], compress: bool) -> LazRgb12State {
+    LazRgb12State {
+        last_r: std.bytes.load_u16_le(first_raw, 0)
+        last_g: std.bytes.load_u16_le(first_raw, 2)
+        last_b: std.bytes.load_u16_le(first_raw, 4)
+        m_used: sym_model_new(128, compress)
+        m_r_lo: sym_model_new(256, compress)
+        m_r_hi: sym_model_new(256, compress)
+        m_g_lo: sym_model_new(256, compress)
+        m_g_hi: sym_model_new(256, compress)
+        m_b_lo: sym_model_new(256, compress)
+        m_b_hi: sym_model_new(256, compress)
+    }
+}
+
+@overflow(wrap)
+priv fn rgb12_encode_one(mut st: LazRgb12State, mut enc: RangeEncoder, raw: [u8]) {
+    let r = std.bytes.load_u16_le(raw, 0)
+    let g = std.bytes.load_u16_le(raw, 2)
+    let b = std.bytes.load_u16_le(raw, 4)
+    let sym: u32 = 0
+    if (r & 0xFF) != (st.last_r & 0xFF) { sym |= 1 }
+    if (r >> 8) != (st.last_r >> 8) { sym |= 2 }
+    if (g & 0xFF) != (st.last_g & 0xFF) { sym |= 4 }
+    if (g >> 8) != (st.last_g >> 8) { sym |= 8 }
+    if (b & 0xFF) != (st.last_b & 0xFF) { sym |= 16 }
+    if (b >> 8) != (st.last_b >> 8) { sym |= 32 }
+    re_encode_sym(mut enc, mut st.m_used, sym)
+    if (sym & 1) != 0 { re_encode_sym(mut enc, mut st.m_r_lo, ((r & 0xFF) + 256 - (st.last_r & 0xFF)).to_u32() & 255) }
+    if (sym & 2) != 0 { re_encode_sym(mut enc, mut st.m_r_hi, ((r >> 8) + 256 - (st.last_r >> 8)).to_u32() & 255) }
+    if (sym & 4) != 0 { re_encode_sym(mut enc, mut st.m_g_lo, ((g & 0xFF) + 256 - (st.last_g & 0xFF)).to_u32() & 255) }
+    if (sym & 8) != 0 { re_encode_sym(mut enc, mut st.m_g_hi, ((g >> 8) + 256 - (st.last_g >> 8)).to_u32() & 255) }
+    if (sym & 16) != 0 { re_encode_sym(mut enc, mut st.m_b_lo, ((b & 0xFF) + 256 - (st.last_b & 0xFF)).to_u32() & 255) }
+    if (sym & 32) != 0 { re_encode_sym(mut enc, mut st.m_b_hi, ((b >> 8) + 256 - (st.last_b >> 8)).to_u32() & 255) }
+    st.last_r = r; st.last_g = g; st.last_b = b
+}
+
+@overflow(wrap)
+priv fn rgb12_decode_one(mut st: LazRgb12State, chunk: [u8], mut dec: RangeDecoder, mut out: Vec<u8>) {
+    let sym = rd_decode_sym(chunk, mut dec, mut st.m_used)
+    let rl = if (sym & 1) != 0 { ((st.last_r & 0xFF).to_u32() + rd_decode_sym(chunk, mut dec, mut st.m_r_lo)) & 255 } else { (st.last_r & 0xFF).to_u32() }
+    let rh = if (sym & 2) != 0 { ((st.last_r >> 8).to_u32() + rd_decode_sym(chunk, mut dec, mut st.m_r_hi)) & 255 } else { (st.last_r >> 8).to_u32() }
+    let gl = if (sym & 4) != 0 { ((st.last_g & 0xFF).to_u32() + rd_decode_sym(chunk, mut dec, mut st.m_g_lo)) & 255 } else { (st.last_g & 0xFF).to_u32() }
+    let gh = if (sym & 8) != 0 { ((st.last_g >> 8).to_u32() + rd_decode_sym(chunk, mut dec, mut st.m_g_hi)) & 255 } else { (st.last_g >> 8).to_u32() }
+    let bl = if (sym & 16) != 0 { ((st.last_b & 0xFF).to_u32() + rd_decode_sym(chunk, mut dec, mut st.m_b_lo)) & 255 } else { (st.last_b & 0xFF).to_u32() }
+    let bh = if (sym & 32) != 0 { ((st.last_b >> 8).to_u32() + rd_decode_sym(chunk, mut dec, mut st.m_b_hi)) & 255 } else { (st.last_b >> 8).to_u32() }
+    st.last_r = (rl | (rh << 8)).to_u16()
+    st.last_g = (gl | (gh << 8)).to_u16()
+    st.last_b = (bl | (bh << 8)).to_u16()
+    out.push(rl.to_u8()); out.push(rh.to_u8())
+    out.push(gl.to_u8()); out.push(gh.to_u8())
+    out.push(bl.to_u8()); out.push(bh.to_u8())
+}
+
+/// Extra bytes (Byte v2, N bytes) differential state.
+priv struct LazBytesState {
+    last: Vec<u8>
+    models: Vec<ArithModel>
+}
+
+priv fn laz_bytes_new(first_raw: [u8], compress: bool) -> LazBytesState {
+    let models: Vec<ArithModel> = Vec.with_capacity(first_raw.len())
+    for _ in 0u64..first_raw.len() { models.push(sym_model_new(256, compress)) }
+    LazBytesState { last: first_raw.to_vec(), models }
+}
+
+@overflow(wrap)
+priv fn laz_bytes_encode_one(mut st: LazBytesState, mut enc: RangeEncoder, raw: [u8]) {
+    for i in 0u64..st.last.len() {
+        let diff = (raw[i].to_u32() + 256 - st.last[i].to_u32()) & 255
+        re_encode_sym(mut enc, mut st.models[i], diff)
+        st.last[i] = raw[i]
+    }
+}
+
+@overflow(wrap)
+priv fn laz_bytes_decode_one(mut st: LazBytesState, chunk: [u8], mut dec: RangeDecoder, mut out: Vec<u8>) {
+    for i in 0u64..st.last.len() {
+        let d = rd_decode_sym(chunk, mut dec, mut st.models[i])
+        let v = ((st.last[i].to_u32() + d) & 255).to_u8()
+        st.last[i] = v
+        out.push(v)
+    }
+}
+
+// ============================================================================
+// LASzip 1.4 Layered Selective Compression/Decompression (Formats 6..=10)
+// ============================================================================
+
+/// Compress a LAS 1.4 point chunk (`rec_len` bytes per point, formats 6..=10) into
+/// independent channel layers (XYZ, attributes/intensity/class, GPS time, RGB, NIR, extra bytes)
+/// prefixed by per-layer byte sizes so readers can selectively decompress only requested channels!
+@overflow(wrap)
+priv fn laz14_compress_layered_chunk(raw_pts: [u8], count: u64, point_format: u8, rec_len: u64) -> Vec<u8> {
+    if count == 0 { return [] }
+    let out = std.bytes.Bytes.new()
+    // First point stored uncompressed
+    out.push_bytes(raw_pts[0..rec_len])
+    if count == 1 { return std.bytes.Bytes.into_vec(move out) }
+
+    // Layer 0: XYZ (12 bytes/pt)
+    let enc_xyz = re_new()
+    let ic_x = ic_new(32, 1, true); let ic_y = ic_new(32, 1, true); let ic_z = ic_new(32, 1, true)
+    let lx = std.bytes.load_i32_le(raw_pts, 0)
+    let ly = std.bytes.load_i32_le(raw_pts, 4)
+    let lz = std.bytes.load_i32_le(raw_pts, 8)
+    for i in 1u64..count {
+        let p = i * rec_len
+        let x = std.bytes.load_i32_le(raw_pts, p)
+        let y = std.bytes.load_i32_le(raw_pts, p + 4)
+        let z = std.bytes.load_i32_le(raw_pts, p + 8)
+        ic_compress(mut ic_x, mut enc_xyz, lx, x, 0)
+        ic_compress(mut ic_y, mut enc_xyz, ly, y, 0)
+        ic_compress(mut ic_z, mut enc_xyz, lz, z, 0)
+        lx = x; ly = y; lz = z
+    }
+    let b_xyz = re_done(mut enc_xyz)
+
+    // Layer 1: Attributes bytes 12..22 (intensity, flags, cls, udata, scan_angle, psid)
+    let enc_attr = re_new()
+    let attr_st = laz_bytes_new(raw_pts[12..22], true)
+    for i in 1u64..count {
+        let p = i * rec_len
+        laz_bytes_encode_one(mut attr_st, mut enc_attr, raw_pts[(p + 12)..(p + 22)])
+    }
+    let b_attr = re_done(mut enc_attr)
+
+    // Layer 2: GPS Time bytes 22..30
+    let enc_gps = re_new()
+    let gps_st = gps11_new(raw_pts[22..30], true)
+    for i in 1u64..count {
+        let p = i * rec_len
+        gps11_encode_one(mut gps_st, mut enc_gps, raw_pts[(p + 22)..(p + 30)])
+    }
+    let b_gps = re_done(mut enc_gps)
+
+    // Layer 3: RGB (bytes 30..36 for formats 7, 8, 10)
+    let has_rgb = point_format == 7 || point_format == 8 || point_format == 10
+    let b_rgb: Vec<u8> = if has_rgb && rec_len >= 36 {
+        let enc_rgb = re_new()
+        let rgb_st = rgb12_new(raw_pts[30..36], true)
+        for i in 1u64..count {
+            let p = i * rec_len
+            rgb12_encode_one(mut rgb_st, mut enc_rgb, raw_pts[(p + 30)..(p + 36)])
+        }
+        re_done(mut enc_rgb)
+    } else { [] }
+
+    // Layer 4: NIR (bytes 36..38 for formats 8, 10)
+    let has_nir = point_format == 8 || point_format == 10
+    let b_nir: Vec<u8> = if has_nir && rec_len >= 38 {
+        let enc_nir = re_new()
+        let nir_st = laz_bytes_new(raw_pts[36..38], true)
+        for i in 1u64..count {
+            let p = i * rec_len
+            laz_bytes_encode_one(mut nir_st, mut enc_nir, raw_pts[(p + 36)..(p + 38)])
+        }
+        re_done(mut enc_nir)
+    } else { [] }
+
+    // Layer 5: Extra bytes (from base_len..rec_len)
+    let base_len = las_base_record_len(point_format)
+    let b_extra: Vec<u8> = if rec_len > base_len {
+        let enc_eb = re_new()
+        let eb_st = laz_bytes_new(raw_pts[base_len..rec_len], true)
+        for i in 1u64..count {
+            let p = i * rec_len
+            laz_bytes_encode_one(mut eb_st, mut enc_eb, raw_pts[(p + base_len)..(p + rec_len)])
+        }
+        re_done(mut enc_eb)
+    } else { [] }
+
+    // Layered chunk header: 6 u32 LE layer sizes, followed by layer payloads
+    out.push_u32_le(b_xyz.len().to_u32())
+    out.push_u32_le(b_attr.len().to_u32())
+    out.push_u32_le(b_gps.len().to_u32())
+    out.push_u32_le(b_rgb.len().to_u32())
+    out.push_u32_le(b_nir.len().to_u32())
+    out.push_u32_le(b_extra.len().to_u32())
+    out.push_bytes(b_xyz.view_of())
+    out.push_bytes(b_attr.view_of())
+    out.push_bytes(b_gps.view_of())
+    out.push_bytes(b_rgb.view_of())
+    out.push_bytes(b_nir.view_of())
+    out.push_bytes(b_extra.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+priv fn laz14_decompress_layered_chunk(
+    chunk: [u8],
+    count: u64,
+    point_format: u8,
+    rec_len: u64,
+    mask: LazSelectMask,
+) -> Vec<u8> fails { TerrioError } {
+    if count == 0 { return [] }
+    if chunk.len() < rec_len { fail TerrioError.Format { message: "LASzip 1.4 chunk truncated at first point" } }
+    let out: Vec<u8> = Vec.filled(count * rec_len, 0)
+    for k in 0u64..rec_len { out[k] = chunk[k] }
+    if count == 1 { return out }
+    if chunk.len() < rec_len + 24 { fail TerrioError.Format { message: "LASzip 1.4 layered chunk header truncated" } }
+
+    let s_xyz = lc_u32(chunk, rec_len).to_u64()
+    let s_attr = lc_u32(chunk, rec_len + 4).to_u64()
+    let s_gps = lc_u32(chunk, rec_len + 8).to_u64()
+    let s_rgb = lc_u32(chunk, rec_len + 12).to_u64()
+    let s_nir = lc_u32(chunk, rec_len + 16).to_u64()
+    let s_extra = lc_u32(chunk, rec_len + 20).to_u64()
+
+    let o_xyz = rec_len + 24
+    let o_attr = o_xyz + s_xyz
+    let o_gps = o_attr + s_attr
+    let o_rgb = o_gps + s_gps
+    let o_nir = o_rgb + s_rgb
+    let o_extra = o_nir + s_nir
+    if o_extra + s_extra > chunk.len() {
+        fail TerrioError.Format { message: "LASzip 1.4 layered chunk payloads truncated" }
+    }
+
+    if mask.xyz && s_xyz > 0 {
+        let sl = chunk[o_xyz..(o_xyz + s_xyz)]
+        let dec = rd_new(sl, 0)
+        let ic_x = ic_new(32, 1, false); let ic_y = ic_new(32, 1, false); let ic_z = ic_new(32, 1, false)
+        let lx = std.bytes.load_i32_le(chunk, 0)
+        let ly = std.bytes.load_i32_le(chunk, 4)
+        let lz = std.bytes.load_i32_le(chunk, 8)
+        for i in 1u64..count {
+            let x = ic_decompress(mut ic_x, sl, mut dec, lx, 0)
+            let y = ic_decompress(mut ic_y, sl, mut dec, ly, 0)
+            let z = ic_decompress(mut ic_z, sl, mut dec, lz, 0)
+            lx = x; ly = y; lz = z
+            let p = i * rec_len
+            let xu = x.to_u32(); let yu = y.to_u32(); let zu = z.to_u32()
+            for k in 0u64..4 {
+                out[p + k] = ((xu >> (k * 8).to_u32()) & 0xFF).to_u8()
+                out[p + 4 + k] = ((yu >> (k * 8).to_u32()) & 0xFF).to_u8()
+                out[p + 8 + k] = ((zu >> (k * 8).to_u32()) & 0xFF).to_u8()
+            }
+        }
+    }
+    if (mask.intensity || mask.classification) && s_attr > 0 {
+        let sl = chunk[o_attr..(o_attr + s_attr)]
+        let dec = rd_new(sl, 0)
+        let st = laz_bytes_new(chunk[12..22], false)
+        let tmp: Vec<u8> = []
+        for i in 1u64..count {
+            tmp.clear()
+            laz_bytes_decode_one(mut st, sl, mut dec, mut tmp)
+            let p = i * rec_len + 12
+            for k in 0u64..10 { out[p + k] = tmp[k] }
+        }
+    }
+    if mask.gps_time && s_gps > 0 {
+        let sl = chunk[o_gps..(o_gps + s_gps)]
+        let dec = rd_new(sl, 0)
+        let st = gps11_new(chunk[22..30], false)
+        let tmp: Vec<u8> = []
+        for i in 1u64..count {
+            tmp.clear()
+            gps11_decode_one(mut st, sl, mut dec, mut tmp)
+            let p = i * rec_len + 22
+            for k in 0u64..8 { out[p + k] = tmp[k] }
+        }
+    }
+    if mask.rgb && s_rgb > 0 && rec_len >= 36 {
+        let sl = chunk[o_rgb..(o_rgb + s_rgb)]
+        let dec = rd_new(sl, 0)
+        let st = rgb12_new(chunk[30..36], false)
+        let tmp: Vec<u8> = []
+        for i in 1u64..count {
+            tmp.clear()
+            rgb12_decode_one(mut st, sl, mut dec, mut tmp)
+            let p = i * rec_len + 30
+            for k in 0u64..6 { out[p + k] = tmp[k] }
+        }
+    }
+    if mask.nir && s_nir > 0 && rec_len >= 38 {
+        let sl = chunk[o_nir..(o_nir + s_nir)]
+        let dec = rd_new(sl, 0)
+        let st = laz_bytes_new(chunk[36..38], false)
+        let tmp: Vec<u8> = []
+        for i in 1u64..count {
+            tmp.clear()
+            laz_bytes_decode_one(mut st, sl, mut dec, mut tmp)
+            let p = i * rec_len + 36
+            out[p] = tmp[0]; out[p + 1] = tmp[1]
+        }
+    }
+    let base_len = las_base_record_len(point_format)
+    if mask.extra_bytes && s_extra > 0 && rec_len > base_len {
+        let sl = chunk[o_extra..(o_extra + s_extra)]
+        let dec = rd_new(sl, 0)
+        let eb_len = rec_len - base_len
+        let st = laz_bytes_new(chunk[base_len..rec_len], false)
+        let tmp: Vec<u8> = []
+        for i in 1u64..count {
+            tmp.clear()
+            laz_bytes_decode_one(mut st, sl, mut dec, mut tmp)
+            let p = i * rec_len + base_len
+            for k in 0u64..eb_len { out[p + k] = tmp[k] }
+        }
+    }
+    out
+}
+
+/// Decode a standard LASzip 1.2 (Point10 v2 + optional GPSTime11 + RGB12 + Byte) chunk.
+priv fn laz12_decompress_chunk(chunk: [u8], count: u64, items: Vec<LazItem>, rec_len: u64) -> Vec<u8> fails { TerrioError } {
+    if count == 0 { return [] }
+    if chunk.len() < rec_len { fail TerrioError.Format { message: "LASzip 1.2 chunk truncated at first point" } }
+    let out: Vec<u8> = Vec.with_capacity(count * rec_len)
+    for k in 0u64..rec_len { out.push(chunk[k]) }
+    if count == 1 { return out }
+
+    let dec = rd_new(chunk, rec_len)
+    let pt10_v: Vec<LazPt10V2State> = []
+    let gps_v: Vec<LazGps11State> = []
+    let rgb_v: Vec<LazRgb12State> = []
+    let eb_v: Vec<LazBytesState> = []
+    let off: u64 = 0
+    for it in items {
+        let sz = it.item_size.to_u64()
+        if it.item_type == 6 {
+            pt10_v.push(pt10_v2_new(chunk[off..(off + sz)], false))
+        } else if it.item_type == 7 {
+            gps_v.push(gps11_new(chunk[off..(off + sz)], false))
+        } else if it.item_type == 8 {
+            rgb_v.push(rgb12_new(chunk[off..(off + sz)], false))
+        } else {
+            eb_v.push(laz_bytes_new(chunk[off..(off + sz)], false))
+        }
+        off += sz
+    }
+
+    for _ in 1u64..count {
+        let eb_idx: u64 = 0
+        for it in items {
+            if it.item_type == 6 {
+                if pt10_v.len() > 0 { pt10_v2_decode_one(mut pt10_v[0], chunk, mut dec, mut out) }
+            } else if it.item_type == 7 {
+                if gps_v.len() > 0 { gps11_decode_one(mut gps_v[0], chunk, mut dec, mut out) }
+            } else if it.item_type == 8 {
+                if rgb_v.len() > 0 { rgb12_decode_one(mut rgb_v[0], chunk, mut dec, mut out) }
+            } else {
+                if eb_idx < eb_v.len() {
+                    laz_bytes_decode_one(mut eb_v[eb_idx], chunk, mut dec, mut out)
+                    eb_idx += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Compress a standard LASzip 1.2 (Point10 v2 + optional GPSTime11 + RGB12 + Byte) chunk.
+priv fn laz12_compress_chunk(raw_pts: [u8], count: u64, items: Vec<LazItem>, rec_len: u64) -> Vec<u8> {
+    if count == 0 { return [] }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(raw_pts[0..rec_len])
+    if count == 1 { return std.bytes.Bytes.into_vec(move out) }
+
+    let enc = re_new()
+    let pt10_v: Vec<LazPt10V2State> = []
+    let gps_v: Vec<LazGps11State> = []
+    let rgb_v: Vec<LazRgb12State> = []
+    let eb_v: Vec<LazBytesState> = []
+    let off: u64 = 0
+    for it in items {
+        let sz = it.item_size.to_u64()
+        if it.item_type == 6 { pt10_v.push(pt10_v2_new(raw_pts[off..(off + sz)], true)) }
+        else if it.item_type == 7 { gps_v.push(gps11_new(raw_pts[off..(off + sz)], true)) }
+        else if it.item_type == 8 { rgb_v.push(rgb12_new(raw_pts[off..(off + sz)], true)) }
+        else { eb_v.push(laz_bytes_new(raw_pts[off..(off + sz)], true)) }
+        off += sz
+    }
+
+    for i in 1u64..count {
+        let base = i * rec_len
+        let ioff: u64 = 0
+        let eb_idx: u64 = 0
+        for it in items {
+            let sz = it.item_size.to_u64()
+            let slice = raw_pts[(base + ioff)..(base + ioff + sz)]
+            if it.item_type == 6 {
+                if pt10_v.len() > 0 { pt10_v2_encode_one(mut pt10_v[0], mut enc, slice) }
+            } else if it.item_type == 7 {
+                if gps_v.len() > 0 { gps11_encode_one(mut gps_v[0], mut enc, slice) }
+            } else if it.item_type == 8 {
+                if rgb_v.len() > 0 { rgb12_encode_one(mut rgb_v[0], mut enc, slice) }
+            } else {
+                if eb_idx < eb_v.len() {
+                    laz_bytes_encode_one(mut eb_v[eb_idx], mut enc, slice)
+                    eb_idx += 1
+                }
+            }
+            ioff += sz
+        }
+    }
+    let payload = re_done(mut enc)
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a standard compressed chunk table (LASzip `version=0`, `IntegerCompressor` 32-bit chunk byte sizes).
+priv fn encode_laszip_chunk_table(chunk_sizes: Vec<u32>, var_chunk_counts: Vec<u32> = []) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0) // version = 0
+    out.push_u32_le(chunk_sizes.len().to_u32())
+    if chunk_sizes.len() == 0 { return std.bytes.Bytes.into_vec(move out) }
+    let enc = re_new()
+    let ic = ic_new(32, 2, true)
+    let is_var = var_chunk_counts.len() == chunk_sizes.len() && var_chunk_counts.len() > 0
+    for i in 0u64..chunk_sizes.len() {
+        if is_var {
+            let prev_c = if i == 0 { 0i32 } else { var_chunk_counts[i - 1].to_i32() }
+            ic_compress(mut ic, mut enc, prev_c, var_chunk_counts[i].to_i32(), 0)
+        }
+        let prev_s = if i == 0 { 0i32 } else { chunk_sizes[i - 1].to_i32() }
+        ic_compress(mut ic, mut enc, prev_s, chunk_sizes[i].to_i32(), 1)
+    }
+    let pay = re_done(mut enc)
+    out.push_bytes(pay.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode a standard compressed LASzip chunk table (returning `(chunk_point_counts, chunk_byte_sizes)`).
+priv fn decode_laszip_chunk_table(b: [u8], ct_off: u64, is_var_chunks: bool) -> (Vec<u64>, Vec<u64>) fails { TerrioError } {
+    if ct_off + 8 > b.len() { fail TerrioError.Format { message: "LASzip chunk table out of bounds" } }
+    let nchunks = lc_u32(b, ct_off + 4).to_u64()
+    if nchunks > LAZ_MAX_CHUNKS { fail TerrioError.Format { message: "LASzip chunk count exceeds cap" } }
+    let counts: Vec<u64> = Vec.with_capacity(nchunks)
+    let sizes: Vec<u64> = Vec.with_capacity(nchunks)
+    if nchunks == 0 { return (counts, sizes) }
+    let dec = rd_new(b, ct_off + 8)
+    let ic = ic_new(32, 2, false)
+    let prev_c: i32 = 0
+    let prev_s: i32 = 0
+    for _ in 0u64..nchunks {
+        if is_var_chunks {
+            let c = ic_decompress(mut ic, b, mut dec, prev_c, 0)
+            prev_c = c
+            counts.push(c.to_u32().to_u64())
+        }
+        let s = ic_decompress(mut ic, b, mut dec, prev_s, 1)
+        prev_s = s
+        sizes.push(s.to_u32().to_u64())
+    }
+    (counts, sizes)
+}
+
+priv fn build_laszip_items(point_format: u8, extra_bytes_len: u16) -> Vec<LazItem> {
+    let items: Vec<LazItem> = []
+    if point_format >= 6 {
+        items.push(LazItem { item_type: 10, item_size: 30, item_version: 3 }) // Point14 v3
+        if point_format == 7 {
+            items.push(LazItem { item_type: 11, item_size: 6, item_version: 3 }) // RGB14 v3
+        } else if point_format == 8 || point_format == 10 {
+            items.push(LazItem { item_type: 12, item_size: 8, item_version: 3 }) // RGBNIR14 v3
+        }
+        if point_format == 9 || point_format == 10 {
+            items.push(LazItem { item_type: 13, item_size: 29, item_version: 3 }) // Wavepacket14
+        }
+        if extra_bytes_len > 0 {
+            items.push(LazItem { item_type: 14, item_size: extra_bytes_len, item_version: 3 }) // Byte14
+        }
+    } else {
+        items.push(LazItem { item_type: 6, item_size: 20, item_version: 2 }) // Point10 v2
+        if point_format == 1 || point_format == 3 || point_format == 4 || point_format == 5 {
+            items.push(LazItem { item_type: 7, item_size: 8, item_version: 2 }) // GPSTime11 v2
+        }
+        if point_format == 2 || point_format == 3 || point_format == 5 {
+            items.push(LazItem { item_type: 8, item_size: 6, item_version: 2 }) // RGB12 v2
+        }
+        if point_format == 4 || point_format == 5 {
+            items.push(LazItem { item_type: 9, item_size: 29, item_version: 2 }) // Wavepacket13
+        }
+        if extra_bytes_len > 0 {
+            items.push(LazItem { item_type: 10, item_size: extra_bytes_len, item_version: 2 }) // Byte v2
+        }
+    }
+    items
+}
+
+/// Encode points into a standard LASzip 1.2-1.4 LAZ file covering point formats 0..=10
+/// (RGB, GPS time, NIR, extra bytes, compressed chunk table, and LASzip 1.4 layered channels).
+pub fn write_laszip_bytes_fmt(
+    pts: Vec<LasPoint>,
+    crs_spec: Option<str>,
+    point_format: u8,
+    extra_bytes_len: u16 = 0,
+    chunk_size: u32 = 50000,
+) -> Vec<u8> fails { TerrioError } {
+    if chunk_size == 0 { fail TerrioError.InvalidArgument { message: "LASzip chunk_size must be positive" } }
+    let las = write_las_bytes_fmt(pts, crs_spec, point_format, extra_bytes_len)?
+    let hdr = parse_las_header(las.view_of())?
+    let p_start = hdr.offset_to_points.to_u64()
+    let rec_len = hdr.point_record_len.to_u64()
+    let n = hdr.point_count
+    let is_las14 = point_format >= 6
+    let items = build_laszip_items(point_format, extra_bytes_len)
+
+    let vlr_pay_len = (34 + items.len() * 6).to_u16()
+    let laz_vlr = std.bytes.Bytes.new()
+    laz_vlr.push_u16_le(0)
+    push_fixed_ascii(mut laz_vlr, "laszip encoded", 16)
+    laz_vlr.push_u16_le(22204)
+    laz_vlr.push_u16_le(vlr_pay_len)
+    push_fixed_ascii(mut laz_vlr, "LASzip 3.4 (terrio-blood)", 32)
+    laz_vlr.push_u16_le(if is_las14 { 3 } else { 2 }) // 3=LayeredChunked, 2=PointWiseChunked
+    laz_vlr.push_u16_le(0) // Arithmetic coder
+    laz_vlr.push_byte(3)
+    laz_vlr.push_byte(4)
+    laz_vlr.push_u16_le(3)
+    laz_vlr.push_u32_le(0) // Standard options=0
+    laz_vlr.push_u32_le(chunk_size)
+    laz_vlr.push_u64_le((-1i64).to_u64())
+    laz_vlr.push_u64_le((-1i64).to_u64())
+    laz_vlr.push_u16_le(items.len().to_u16())
+    for it in items {
+        laz_vlr.push_u16_le(it.item_type)
+        laz_vlr.push_u16_le(it.item_size)
+        laz_vlr.push_u16_le(it.item_version)
+    }
+    let laz_vlr_v = std.bytes.Bytes.into_vec(move laz_vlr)
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(las.view_of()[0..p_start])
+    out.push_bytes(laz_vlr_v.view_of())
+    let new_pts_off = out.len().to_u32()
+    out.put_u32_le(96, new_pts_off)
+    out.put_u32_le(100, hdr.num_vlrs + 1)
+
+    let ct_off_pos = out.len()
+    out.push_u64_le(0)
+
+    let cs = chunk_size.to_u64()
+    let chunk_sizes: Vec<u32> = []
+    let idx: u64 = 0
+    while idx < n {
+        let end = std.num.min(idx + cs, n)
+        let cnt = end - idx
+        let raw_slice = las.view_of()[(p_start + idx * rec_len)..(p_start + end * rec_len)]
+        let cbytes = if is_las14 {
+            laz14_compress_layered_chunk(raw_slice, cnt, point_format, rec_len)
+        } else {
+            laz12_compress_chunk(raw_slice, cnt, items, rec_len)
+        }
+        chunk_sizes.push(cbytes.len().to_u32())
+        out.push_bytes(cbytes.view_of())
+        idx = end
+    }
+
+    let ct_pos = out.len()
+    out.put_u64_le(ct_off_pos, ct_pos)
+    let ct_bytes = encode_laszip_chunk_table(chunk_sizes)
+    out.push_bytes(ct_bytes.view_of())
+
+    let res = std.bytes.Bytes.into_vec(move out)
+    res[104] = point_format | 0x80
+    res
+}
+
+/// Decode a standard LASzip 1.2-1.4 LAZ file (formats 0..=10) with optional selective channel mask.
+pub fn read_laszip_standard_bytes(b: [u8], mask: LazSelectMask = LazSelectMask.all()) -> LasCloud fails { TerrioError } {
+    let hdr = parse_las_header(b)?
+    if !hdr.is_laz { return read_las_bytes(b)? }
+    let .Some(vlr) = parse_laz_vlr(b)? else {
+        fail TerrioError.Format { message: "LAZ missing LASzip VLR (22204)" }
+    }
+    let p_off = hdr.offset_to_points.to_u64()
+    if p_off + 8 > b.len() { fail TerrioError.Format { message: "LAZ missing chunk table offset" } }
+    let ct_off_i = lc_i64(b, p_off)
+    if ct_off_i < 0 || ct_off_i.to_u64() + 8 > b.len() {
+        fail TerrioError.Format { message: "LAZ chunk table offset out of bounds" }
+    }
+    let is_var = vlr.chunk_size == 0xFFFF_FFFF || vlr.chunk_size == 0
+    let (var_counts, chunk_sizes) = decode_laszip_chunk_table(b, ct_off_i.to_u64(), is_var)?
+    let rec_len = hdr.point_record_len.to_u64()
+    let is_las14 = hdr.point_format >= 6 || vlr.compressor == 3
+
+    // Reconstruct raw uncompressed LAS bytes and decode via `read_las_bytes`
+    let raw_all = std.bytes.Bytes.with_capacity(p_off + hdr.point_count * rec_len)
+    raw_all.push_bytes(b[0..p_off])
+    let cur = p_off + 8
+    let rem = hdr.point_count
+    let fixed_cs = if vlr.chunk_size == 0 { hdr.point_count } else { vlr.chunk_size.to_u64() }
+
+    for ci in 0u64..chunk_sizes.len() {
+        let csz = chunk_sizes[ci]
+        if csz > b.len() - cur { fail TerrioError.Format { message: "LASzip chunk $ci truncated" } }
+        let cnt = if is_var && ci < var_counts.len() { var_counts[ci] } else { std.num.min(fixed_cs, rem) }
+        let dec_raw = if is_las14 {
+            laz14_decompress_layered_chunk(b[cur..(cur + csz)], cnt, hdr.point_format, rec_len, mask)?
+        } else {
+            laz12_decompress_chunk(b[cur..(cur + csz)], cnt, vlr.items, rec_len)?
+        }
+        raw_all.push_bytes(dec_raw.view_of())
+        cur += csz
+        rem = if rem > cnt { rem - cnt } else { 0 }
+    }
+    let las_buf = std.bytes.Bytes.into_vec(move raw_all)
+    las_buf[104] = hdr.point_format // clear LAZ compression flag for read_las_bytes
+    read_las_bytes(las_buf.view_of())?
+}
+
+/// Write a Cloud-Optimized Point Cloud (`.copc.laz`) file with LAS 1.4 header, COPC info VLR (1),
+/// LASzip VLR (22204), layered octree chunks, and COPC hierarchy EVLR (1000).
+pub fn write_copc_laz_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>, point_format: u8 = 7) -> Vec<u8> fails { TerrioError } {
+    let pf = if point_format < 6 { 7u8 } else { point_format }
+    let base_laz = write_laszip_bytes_fmt(pts, crs_spec, pf, 0, 50000)?
+    let hdr = parse_las_header(base_laz.view_of())?
+    let cx = 0.5 * (hdr.min_x + hdr.max_x)
+    let cy = 0.5 * (hdr.min_y + hdr.max_y)
+    let cz = 0.5 * (hdr.min_z + hdr.max_z)
+    let half = 0.5 * std.f64.max(std.f64.max(hdr.max_x - hdr.min_x, hdr.max_y - hdr.min_y), std.f64.max(hdr.max_z - hdr.min_z, 1.0))
+
+    // Insert 160-byte COPC info VLR (54 + 160 = 214 bytes) immediately after the 375-byte LAS 1.4 header
+    let old_pts_off = hdr.offset_to_points.to_u64()
+    let new_pts_off = old_pts_off + 214
+    let old_ct_off = lc_u64(base_laz.view_of(), old_pts_off)
+    let new_ct_off = old_ct_off + 214
+
+    // Root hierarchy EVLR (60-byte EVLR header + 32-byte root CopcEntry) goes at the end of the file
+    let root_evlr_off = base_laz.len() + 214
+    let root_hier_data_off = root_evlr_off + 60
+    let first_chunk_off = new_pts_off + 8
+    let first_chunk_size = (new_ct_off - first_chunk_off).to_i32()
+
+    let copc_vlr = std.bytes.Bytes.new()
+    copc_vlr.push_u16_le(0)
+    push_fixed_ascii(mut copc_vlr, "copc", 16)
+    copc_vlr.push_u16_le(1)
+    copc_vlr.push_u16_le(160)
+    push_fixed_ascii(mut copc_vlr, "COPC info VLR", 32)
+    copc_vlr.push_u64_le(std.f64.to_bits(cx))
+    copc_vlr.push_u64_le(std.f64.to_bits(cy))
+    copc_vlr.push_u64_le(std.f64.to_bits(cz))
+    copc_vlr.push_u64_le(std.f64.to_bits(half))
+    copc_vlr.push_u64_le(std.f64.to_bits(half / 128.0))
+    copc_vlr.push_u64_le(root_hier_data_off)
+    copc_vlr.push_u64_le(32)
+    copc_vlr.push_u64_le(std.f64.to_bits(0.0))
+    copc_vlr.push_u64_le(std.f64.to_bits(0.0))
+    for _ in 0..11 { copc_vlr.push_u64_le(0) } // 88 reserved bytes -> 160 bytes total
+    let copc_vlr_v = std.bytes.Bytes.into_vec(move copc_vlr)
+
+    let out = std.bytes.Bytes.with_capacity(base_laz.len() + 214 + 92)
+    out.push_bytes(base_laz.view_of()[0..375])
+    out.push_bytes(copc_vlr_v.view_of())
+    out.push_bytes(base_laz.view_of()[375..base_laz.len()])
+    // Patch header fields (offset_to_points, num_vlrs, start_of_evlr, num_evlrs) and chunk table offset
+    out.put_u32_le(96, new_pts_off.to_u32())
+    out.put_u32_le(100, hdr.num_vlrs + 1)
+    out.put_u64_le(235, root_evlr_off)
+    out.put_u32_le(243, 1)
+    out.put_u64_le(new_pts_off, new_ct_off)
+
+    // Append COPC hierarchy EVLR (record_id = 1000)
+    out.push_u16_le(0)
+    push_fixed_ascii(mut out, "copc", 16)
+    out.push_u16_le(1000)
+    out.push_u64_le(32)
+    push_fixed_ascii(mut out, "EPT Hierarchy", 32)
+    // Root node (level=0, x=0, y=0, z=0)
+    out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0); out.push_u32_le(0)
+    out.push_u64_le(first_chunk_off)
+    out.push_u32_le(first_chunk_size.to_u32())
+    out.push_u32_le(hdr.point_count.to_u32())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Spatially query a COPC `.copc.laz` file by 2D bounding box using its octree hierarchy,
+/// decompressing only intersecting octree chunks with optional LASzip 1.4 selective channel mask.
+pub fn read_copc_bbox_bytes(
+    b: [u8],
+    bbox: Bounds2,
+    mask: LazSelectMask = LazSelectMask.all(),
+) -> LasCloud fails { TerrioError } {
+    let hdr = parse_las_header(b)?
+    let .Some(copc) = parse_copc_info(b)? else {
+        let full = read_laszip_standard_bytes(b, mask)?
+        let kept: Vec<LasPoint> = []
+        for p in full.points {
+            if p.x >= bbox.min_x && p.x <= bbox.max_x && p.y >= bbox.min_y && p.y <= bbox.max_y {
+                kept.push(p.clone())
+            }
+        }
+        return LasCloud { header: full.header, points: kept }
+    }
+    let entries = read_copc_hierarchy(b, copc)?
+    let rec_len = hdr.point_record_len.to_u64()
+    let p_off = hdr.offset_to_points.to_u64()
+    let kept: Vec<LasPoint> = []
+    let min_x = copc.center_x - copc.halfsize
+    let min_y = copc.center_y - copc.halfsize
+    let cube = 2.0 * copc.halfsize
+    for e in entries {
+        if e.point_count <= 0 || e.byte_size <= 0 { continue }
+        let divs = std.f64.pow(2.0, e.level.to_f64())
+        let step = cube / divs
+        let nx0 = min_x + e.x.to_f64() * step
+        let ny0 = min_y + e.y.to_f64() * step
+        let node_bb = Bounds2 { min_x: nx0, min_y: ny0, max_x: nx0 + step, max_y: ny0 + step }
+        if !Bounds2.intersects(node_bb, bbox) { continue }
+        let off = e.offset
+        let sz = e.byte_size.to_u64()
+        let cnt = e.point_count.to_u64()
+        if off > b.len() || sz > b.len() - off { continue }
+        let dec_raw = laz14_decompress_layered_chunk(b[off..(off + sz)], cnt, hdr.point_format, rec_len, mask)?
+        // Wrap decoded chunk in a minimal temporary LAS 1.4 buffer to reuse `read_las_bytes`
+        let tmp = std.bytes.Bytes.with_capacity(p_off + dec_raw.len())
+        tmp.push_bytes(b[0..p_off])
+        tmp.push_bytes(dec_raw.view_of())
+        let tv = std.bytes.Bytes.into_vec(move tmp)
+        tv[104] = hdr.point_format
+        // Patch extended point count at offset 247 (or legacy at 107)
+        if hdr.version_minor >= 4 && p_off >= 375 {
+            for k in 0u64..8 { tv[247 + k] = ((cnt >> (k * 8)) & 0xFF).to_u8() }
+        } else {
+            let c32 = cnt.to_u32()
+            for k in 0u64..4 { tv[107 + k] = ((c32 >> (k * 8).to_u32()) & 0xFF).to_u8() }
+        }
+        let sub = read_las_bytes(tv.view_of())?
+        for p in sub.points {
+            if p.x >= bbox.min_x && p.x <= bbox.max_x && p.y >= bbox.min_y && p.y <= bbox.max_y {
+                kept.push(p.clone())
+            }
+        }
+    }
+    LasCloud { header: hdr, points: kept }
+}

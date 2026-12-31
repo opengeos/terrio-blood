@@ -37,6 +37,14 @@ pub fn detect_format_bytes(buf: [u8]) -> FormatId {
         if buf[0] == 'L' && buf[1] == 'A' && buf[2] == 'S' && buf[3] == 'F' {
             return .Las
         }
+        // PLY: "ply\n" or "ply\r"
+        if buf[0] == 'p' && buf[1] == 'l' && buf[2] == 'y' && (buf[3] == '\n' || buf[3] == '\r') {
+            return .Ply
+        }
+        // E57: "ASTM-E57"
+        if buf.len() >= 8 && buf[0] == 'A' && buf[1] == 'S' && buf[2] == 'T' && buf[3] == 'M' && buf[4] == '-' && buf[5] == 'E' && buf[6] == '5' && buf[7] == '7' {
+            return .E57
+        }
         // ESRI Shapefile: big-endian 9994 (0x0000270A)
         if buf[0] == 0 && buf[1] == 0 && buf[2] == 0x27 && buf[3] == 0x0A {
             return .Shapefile
@@ -229,6 +237,14 @@ pub fn detect_format_path(path: str) -> FormatId {
         .Laz
     } else if lower.ends_with(".las") {
         .Las
+    } else if lower.ends_with(".ply") {
+        .Ply
+    } else if lower.ends_with(".e57") {
+        .E57
+    } else if lower.ends_with("ept.json") || lower.ends_with(".ept") {
+        .Ept
+    } else if lower.ends_with(".vpc") {
+        .Vpc
     } else if lower.ends_with(".zarr") {
         .Zarr
     } else if lower.ends_with(".nc") || lower.ends_with(".nc4") {
@@ -250,7 +266,7 @@ pub fn detect_format(path: str, head: [u8]) -> FormatId {
     if by_magic is .GeoPackage && by_ext is .MbTiles {
         return .MbTiles
     }
-    if by_magic is .GeoJson && (by_ext is .TopoJson | .EsriJson | .CityJson) {
+    if by_magic is .GeoJson && (by_ext is .TopoJson | .EsriJson | .CityJson | .Ept | .Vpc) {
         return by_ext
     }
     if !(by_magic is .Unknown) {
@@ -313,6 +329,10 @@ pub fn known_formats() -> Vec<FormatId> {
         .MbTiles,
         .Las,
         .Laz,
+        .Ply,
+        .E57,
+        .Ept,
+        .Vpc,
         .Zarr,
         .NetCdf,
         .Csv,

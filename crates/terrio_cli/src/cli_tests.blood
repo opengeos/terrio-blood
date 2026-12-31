@@ -360,3 +360,35 @@ test "Phase 8 CLI: GeoPackage validate/tables/repack/edit, overlay, dissolve, li
         }
     }
 }
+
+test "Phase 9 CLI: pc-info, pc-convert, pc-filter, pc-grid, and pc-query" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/p9")?
+        let pts: Vec<terrio.LasPoint> = [
+            terrio.LasPoint { x: 100.0, y: 200.0, z: 10.0, intensity: 100, classification: 2, return_number: 1, num_returns: 1, red: 1000, green: 2000, blue: 3000 }
+            terrio.LasPoint { x: 101.0, y: 200.0, z: 12.0, intensity: 120, classification: 2, return_number: 1, num_returns: 1, red: 1100, green: 2100, blue: 3100 }
+            terrio.LasPoint { x: 105.0, y: 205.0, z: 25.0, intensity: 200, classification: 5, return_number: 1, num_returns: 1, red: 2000, green: 3000, blue: 4000 }
+            terrio.LasPoint { x: 110.0, y: 210.0, z: 30.0, intensity: 240, classification: 2, return_number: 1, num_returns: 1, red: 2500, green: 3500, blue: 4500 }
+        ]
+        let copc = terrio.write_copc_laz_bytes(pts, .Some("EPSG:32617"), 7)?
+        std.sys.Fs.write("/p9/cloud.copc.laz", copc)?
+
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["pc-info", "/p9/cloud.copc.laz"]) == 0
+            assert run_args(["pc-convert", "/p9/cloud.copc.laz", "/p9/cloud.ply"]) == 0
+            assert run_args(["pc-info", "/p9/cloud.ply"]) == 0
+            assert run_args(["pc-convert", "/p9/cloud.ply", "/p9/cloud.e57"]) == 0
+            assert run_args(["pc-filter", "/p9/cloud.copc.laz", "/p9/ground.laz", "--class", "2"]) == 0
+            assert run_args(["pc-grid", "/p9/ground.laz", "/p9/dem.tif", "--resolution", "2.0", "--stat", "idw"]) == 0
+            assert run_args(["pc-query", "/p9/cloud.copc.laz", "--bounds", "99", "199", "106", "206"]) == 0
+            assert run_args(["pc-query", "/p9/cloud.ply", "--point", "100", "200", "10", "--knn", "2"]) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("COPC")
+            assert out.contains("Format:      PLY")
+            assert out.contains("Filtered 3 points")
+            assert out.contains("Gridded 3 points")
+            assert out.contains("COPC query matched 3 points")
+            assert out.contains("Matched 2 nearest neighbors")
+        }
+    }
+}

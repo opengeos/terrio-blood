@@ -1,0 +1,705 @@
+// Phase 9 Point Cloud Ecosystem:
+// PLY (ASCII & binary LE), E57 (ASTM E2807), EPT (Entwine Point Tiles),
+// VPC (Virtual Point Cloud), 3D KD-Tree spatial index (radius / kNN / bbox),
+// point cloud filtering & voxel thinning, and DEM gridding (min/max/mean/IDW/count).
+
+namespace terrio
+
+// ============================================================================
+// 1. PLY (Stanford Polygon File Format: ASCII and Binary Little-Endian)
+// ============================================================================
+
+/// Parse an ASCII or binary little-endian `.ply` point cloud into a `LasCloud`.
+pub fn parse_ply_bytes(raw: [u8]) -> LasCloud fails { TerrioError } {
+    // Locate `end_header\n` (or `\r\n`)
+    let hdr_end: Option<u64> = .None
+    let data_start: u64 = 0
+    for i in 0u64..raw.len() {
+        if i + 10 <= raw.len()
+            && raw[i] == 'e' && raw[i + 1] == 'n' && raw[i + 2] == 'd' && raw[i + 3] == '_'
+            && raw[i + 4] == 'h' && raw[i + 5] == 'e' && raw[i + 6] == 'a' && raw[i + 7] == 'd'
+            && raw[i + 8] == 'e' && raw[i + 9] == 'r'
+        {
+            hdr_end = .Some(i)
+            let p = i + 10
+            if p < raw.len() && raw[p] == '\r' { p += 1 }
+            if p < raw.len() && raw[p] == '\n' { p += 1 }
+            data_start = p
+            break
+        }
+    }
+    let .Some(he) = hdr_end else {
+        fail TerrioError.Format { message: "PLY missing end_header" }
+    }
+    let hdr_txt = std.text.from_utf8_slice(raw[0..he]) catch {
+        std.Malformed { .. } => fail TerrioError.Format { message: "PLY header is not valid UTF-8" }
+    }
+    let is_binary_le = false
+    let n_verts: u64 = 0
+    let in_vertex = false
+    let prop_names: Vec<str> = []
+    let prop_types: Vec<str> = []
+
+    for raw_line in hdr_txt.lines() {
+        let line = raw_line.trim()
+        let toks: Vec<str> = []
+        for t in line.split(" ") {
+            let tt = t.trim()
+            if !tt.is_empty() { toks.push(tt.clone()) }
+        }
+        if toks.len() == 0 { continue }
+        if toks[0] == "format" && toks.len() >= 2 {
+            if toks[1] == "binary_little_endian" { is_binary_le = true }
+            else if toks[1] != "ascii" {
+                fail TerrioError.Unsupported { feature: "PLY format `${toks[1]}`" }
+            }
+        } else if toks[0] == "element" && toks.len() >= 3 {
+            in_vertex = toks[1] == "vertex"
+            if in_vertex {
+                n_verts = std.num.parse_u64(toks[2]) catch { _ => fail TerrioError.Format { message: "invalid PLY vertex count" } }
+            }
+        } else if toks[0] == "property" && in_vertex && toks.len() >= 3 && toks[1] != "list" {
+            prop_types.push(toks[1].clone())
+            prop_names.push(toks[2].clone())
+        }
+    }
+
+    let pts: Vec<LasPoint> = Vec.with_capacity(n_verts)
+    if is_binary_le {
+        let pos = data_start
+        for _ in 0u64..n_verts {
+            let x = 0.0; let y = 0.0; let z = 0.0
+            let r: u16 = 0; let g: u16 = 0; let b: u16 = 0
+            let inten: u16 = 0; let cls: u8 = 0
+            for pi in 0u64..prop_names.len() {
+                let pt = prop_types[pi]
+                let val: f64 = match pt {
+                    "float" | "float32" => { let v = rd_f32_le(raw, pos); pos += 4; v }
+                    "double" | "float64" => { let v = rd_f64_le(raw, pos); pos += 8; v }
+                    "uchar" | "uint8" => { let v = raw[pos].to_f64(); pos += 1; v }
+                    "char" | "int8" => { let v = raw[pos].to_i64(); pos += 1; (if v >= 128 { v - 256 } else { v }).to_f64() }
+                    "ushort" | "uint16" => { let v = rd_u16_le(raw, pos).to_f64(); pos += 2; v }
+                    "short" | "int16" => { let u = rd_u16_le(raw, pos).to_i64(); pos += 2; (if u >= 32768 { u - 65536 } else { u }).to_f64() }
+                    "uint" | "uint32" => { let v = rd_u32_le(raw, pos).to_f64(); pos += 4; v }
+                    "int" | "int32" => { let u = rd_u32_le(raw, pos).to_i64(); pos += 4; (if u >= 2_147_483_648 { u - 4_294_967_296 } else { u }).to_f64() }
+                    _ => { pos += 4; 0.0 }
+                }
+                match prop_names[pi] {
+                    "x" => x = val
+                    "y" => y = val
+                    "z" => z = val
+                    "red" | "r" => r = std.f64.clamp(val, 0.0, 65535.0).to_u16()
+                    "green" | "g" => g = std.f64.clamp(val, 0.0, 65535.0).to_u16()
+                    "blue" | "b" => b = std.f64.clamp(val, 0.0, 65535.0).to_u16()
+                    "intensity" => inten = std.f64.clamp(val, 0.0, 65535.0).to_u16()
+                    "classification" => cls = std.f64.clamp(val, 0.0, 255.0).to_u8()
+                    _ => {}
+                }
+            }
+            pts.push(LasPoint { x, y, z, intensity: inten, classification: cls, return_number: 1, num_returns: 1, red: r, green: g, blue: b })
+        }
+    } else {
+        let body_txt = std.text.from_utf8_slice(raw[data_start..raw.len()]) catch {
+            std.Malformed { .. } => fail TerrioError.Format { message: "ASCII PLY body is not valid UTF-8" }
+        }
+        for raw_line in body_txt.lines() {
+            if pts.len() >= n_verts { break }
+            let t = raw_line.trim()
+            if t.is_empty() { continue }
+            let vals: Vec<f64> = []
+            for tok in t.split(" ") {
+                let s = tok.trim()
+                if s.is_empty() { continue }
+                if (try std.num.parse_f64(s)) is .Ok(v) { vals.push(v) }
+            }
+            let x = 0.0; let y = 0.0; let z = 0.0
+            let r: u16 = 0; let g: u16 = 0; let b: u16 = 0
+            let inten: u16 = 0; let cls: u8 = 0
+            for pi in 0u64..std.num.min(prop_names.len(), vals.len()) {
+                let val = vals[pi]
+                match prop_names[pi] {
+                    "x" => x = val
+                    "y" => y = val
+                    "z" => z = val
+                    "red" | "r" => r = std.f64.clamp(val, 0.0, 65535.0).to_u16()
+                    "green" | "g" => g = std.f64.clamp(val, 0.0, 65535.0).to_u16()
+                    "blue" | "b" => b = std.f64.clamp(val, 0.0, 65535.0).to_u16()
+                    "intensity" => inten = std.f64.clamp(val, 0.0, 65535.0).to_u16()
+                    "classification" => cls = std.f64.clamp(val, 0.0, 255.0).to_u8()
+                    _ => {}
+                }
+            }
+            pts.push(LasPoint { x, y, z, intensity: inten, classification: cls, return_number: 1, num_returns: 1, red: r, green: g, blue: b })
+        }
+    }
+    build_cloud_from_points(pts, .None)
+}
+
+/// Serialize points as ASCII `.ply`.
+pub fn to_ply_ascii(pts: Vec<LasPoint>) -> str {
+    let out = "ply\nformat ascii 1.0\nelement vertex ${pts.len()}\nproperty double x\nproperty double y\nproperty double z\nproperty ushort intensity\nproperty uchar classification\nproperty ushort red\nproperty ushort green\nproperty ushort blue\nend_header\n"
+    for p in pts {
+        out.push("${vd_fmt_f64(p.x)} ${vd_fmt_f64(p.y)} ${vd_fmt_f64(p.z)} ${p.intensity} ${p.classification} ${p.red} ${p.green} ${p.blue}\n")
+    }
+    out
+}
+
+/// Serialize points as binary little-endian `.ply`.
+pub fn to_ply_binary_bytes(pts: Vec<LasPoint>) -> Vec<u8> {
+    let hdr = "ply\nformat binary_little_endian 1.0\nelement vertex ${pts.len()}\nproperty double x\nproperty double y\nproperty double z\nproperty ushort intensity\nproperty uchar classification\nproperty ushort red\nproperty ushort green\nproperty ushort blue\nend_header\n"
+    let out = std.bytes.Bytes.with_capacity(hdr.len() + pts.len() * 33)
+    out.push_str(hdr)
+    for p in pts {
+        out.push_u64_le(std.f64.to_bits(p.x))
+        out.push_u64_le(std.f64.to_bits(p.y))
+        out.push_u64_le(std.f64.to_bits(p.z))
+        out.push_u16_le(p.intensity)
+        out.push_byte(p.classification)
+        out.push_u16_le(p.red)
+        out.push_u16_le(p.green)
+        out.push_u16_le(p.blue)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// 2. E57 (ASTM E2807 Point Cloud Container)
+// ============================================================================
+
+/// Encode points as an ASTM E2807 `.e57` file (48-byte `ASTM-E57` header + binary point section + XML metadata).
+pub fn to_e57_bytes(pts: Vec<LasPoint>) -> Vec<u8> {
+    let data_off: u64 = 48
+    let data_len: u64 = 16 + pts.len() * 32
+    let xml_str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><e57Root type=\"Structure\" xmlns=\"http://www.astm.org/COMMIT/E57/2010-e57-v1.0\"><formatName type=\"String\"><![CDATA[ASTM E57 3D Imaging Data File]]></formatName><data3D type=\"Vector\" allowHeterogeneousChildren=\"1\"><vectorChild type=\"Structure\"><points type=\"CompressedVector\" fileOffset=\"$data_off\" recordCount=\"${pts.len()}\"><prototype type=\"Structure\"><cartesianX type=\"Float\"/><cartesianY type=\"Float\"/><cartesianZ type=\"Float\"/><intensity type=\"Float\"/></prototype></points></vectorChild></data3D></e57Root>"
+    let xml_off = data_off + data_len
+    let total_len = xml_off + xml_str.len()
+
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    // 48-byte ASTM E57 file header
+    out.push_str("ASTM-E57")
+    out.push_u32_le(1) // major version
+    out.push_u32_le(0) // minor version
+    out.push_u64_le(total_len) // filePhysicalLength
+    out.push_u64_le(xml_off) // xmlPhysicalOffset
+    out.push_u64_le(xml_str.len()) // xmlLogicalLength
+    out.push_u64_le(1024) // pageSize
+
+    // CompressedVector section header (16 bytes) + packed f64 (x, y, z, intensity) records
+    out.push_byte(1) // sectionId = CompressedVector
+    for _ in 0..7 { out.push_byte(0) }
+    out.push_u64_le(pts.len())
+    for p in pts {
+        out.push_u64_le(std.f64.to_bits(p.x))
+        out.push_u64_le(std.f64.to_bits(p.y))
+        out.push_u64_le(std.f64.to_bits(p.z))
+        out.push_u64_le(std.f64.to_bits(p.intensity.to_f64()))
+    }
+    out.push_str(xml_str)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse an ASTM E2807 `.e57` file into a `LasCloud`.
+pub fn parse_e57_bytes(raw: [u8]) -> LasCloud fails { TerrioError } {
+    if raw.len() < 48 || raw[0] != 'A' || raw[1] != 'S' || raw[2] != 'T' || raw[3] != 'M' {
+        fail TerrioError.Format { message: "invalid E57 header (expected ASTM-E57)" }
+    }
+    let xml_off = rd_u64_le(raw, 24)
+    let xml_len = rd_u64_le(raw, 32)
+    if xml_off + xml_len > raw.len() {
+        fail TerrioError.Format { message: "E57 XML section out of bounds" }
+    }
+    let pts: Vec<LasPoint> = []
+    if 48 + 16 <= xml_off && raw[48] == 1 {
+        let count = rd_u64_le(raw, 56)
+        let p = 64u64
+        for _ in 0u64..count {
+            if p + 32 > xml_off { break }
+            let x = rd_f64_le(raw, p)
+            let y = rd_f64_le(raw, p + 8)
+            let z = rd_f64_le(raw, p + 16)
+            let inten = std.f64.clamp(rd_f64_le(raw, p + 24), 0.0, 65535.0).to_u16()
+            pts.push(LasPoint { x, y, z, intensity: inten, classification: 0, return_number: 1, num_returns: 1 })
+            p += 32
+        }
+    }
+    build_cloud_from_points(pts, .None)
+}
+
+// ============================================================================
+// 3. EPT (Entwine Point Tiles) & 4. VPC (Virtual Point Cloud)
+// ============================================================================
+
+/// Parsed Entwine Point Tiles (`ept.json`) metadata.
+pub struct EptMetadata {
+    pub bounds: Vec<f64>
+    pub bounds_conforming: Vec<f64>
+    pub data_type: str
+    pub hierarchy_type: str
+    pub points: u64
+    pub span: u64
+    pub crs_spec: Option<str>
+}
+
+priv fn ept_read_f64_arr(root: std.json.Cursor, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if (try root.field(key)) is .Ok(ac) {
+        let cur = ac
+        while true {
+            let e = cur.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = e else { break }
+            if (try ec.as_f64()) is .Ok(v) { out.push(v) }
+        }
+    }
+    out
+}
+
+/// Parse an Entwine Point Tiles `ept.json` descriptor.
+pub fn parse_ept_json(text: str) -> EptMetadata fails { TerrioError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let bounds = ept_read_f64_arr(root, "bounds")
+    if bounds.len() < 6 { fail TerrioError.Format { message: "EPT JSON missing 6-element bounds" } }
+    let bc = ept_read_f64_arr(root, "boundsConforming")
+    let dtype = if (try root.field("dataType")) is .Ok(c) { (try c.as_str()).ok() ?? "laszip" } else { "laszip" }
+    let htype = if (try root.field("hierarchyType")) is .Ok(c) { (try c.as_str()).ok() ?? "json" } else { "json" }
+    let points = if (try root.field("points")) is .Ok(c) { (try c.as_u64()).ok() ?? 0 } else { 0 }
+    let span = if (try root.field("span")) is .Ok(c) { (try c.as_u64()).ok() ?? 128 } else { 128 }
+    let crs: Option<str> = if (try root.field("srs")) is .Ok(sc) {
+        if (try sc.field("authority")) is .Ok(ac) && (try sc.field("horizontal")) is .Ok(hc) {
+            let auth = (try ac.as_str()).ok() ?? ""
+            let code = (try hc.as_str()).ok() ?? ""
+            if !auth.is_empty() && !code.is_empty() { .Some("$auth:$code") } else { .None }
+        } else if (try sc.field("wkt")) is .Ok(wc) {
+            (try wc.as_str()).ok()
+        } else { .None }
+    } else { .None }
+
+    EptMetadata { bounds, bounds_conforming: bc, data_type: dtype, hierarchy_type: htype, points, span, crs_spec: crs }
+}
+
+/// Format an `EptMetadata` descriptor as `ept.json`.
+pub fn to_ept_json(meta: EptMetadata) -> str {
+    let b = meta.bounds
+    let bs = "[${vd_fmt_f64(b[0])},${vd_fmt_f64(b[1])},${vd_fmt_f64(b[2])},${vd_fmt_f64(b[3])},${vd_fmt_f64(b[4])},${vd_fmt_f64(b[5])}]"
+    "{\"bounds\":$bs,\"boundsConforming\":$bs,\"dataType\":\"${meta.data_type}\",\"hierarchyType\":\"${meta.hierarchy_type}\",\"points\":${meta.points},\"span\":${meta.span}}"
+}
+
+/// One tile entry inside a Virtual Point Cloud (`.vpc` STAC ItemCollection).
+pub struct VpcTile {
+    pub id: str
+    pub href: str
+    pub bounds: Bounds2
+    pub point_count: u64
+}
+
+/// Virtual Point Cloud (`.vpc`) catalog aggregating multiple LAS/LAZ/COPC tiles.
+pub struct VpcCatalog {
+    pub tiles: Vec<VpcTile>
+}
+
+/// Parse a Virtual Point Cloud (`.vpc` JSON FeatureCollection).
+pub fn parse_vpc_json(text: str) -> VpcCatalog fails { TerrioError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let feats = root.field("features") catch { _ => fail TerrioError.Format { message: "VPC missing features array" } }
+    let cur = feats
+    let tiles: Vec<VpcTile> = []
+    while true {
+        let f_opt = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(fc) = f_opt else { break }
+        let id = if (try fc.field("id")) is .Ok(ic) { (try ic.as_str()).ok() ?? "" } else { "" }
+        let href = ""
+        if (try fc.field("assets")) is .Ok(ac) {
+            if (try ac.field("data")) is .Ok(dc) {
+                if (try dc.field("href")) is .Ok(hc) { href = (try hc.as_str()).ok() ?? "" }
+            }
+        }
+        let pcnt: u64 = 0
+        if (try fc.field("properties")) is .Ok(pc) {
+            if (try pc.field("pc:count")) is .Ok(cc) { pcnt = (try cc.as_u64()).ok() ?? 0 }
+        }
+        let bb: Vec<f64> = []
+        if (try fc.field("bbox")) is .Ok(bc) {
+            let bcur = bc
+            while true {
+                let be = bcur.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(ec) = be else { break }
+                if (try ec.as_f64()) is .Ok(v) { bb.push(v) }
+            }
+        }
+        if bb.len() >= 4 {
+            let b2 = Bounds2 { min_x: bb[0], min_y: bb[1], max_x: bb[2], max_y: bb[3] }
+            tiles.push(VpcTile { id, href, bounds: b2, point_count: pcnt })
+        }
+    }
+    VpcCatalog { tiles }
+}
+
+/// Format a `VpcCatalog` as a Virtual Point Cloud (`.vpc` STAC ItemCollection JSON).
+pub fn to_vpc_json(cat: VpcCatalog) -> str {
+    let out = "{\"type\":\"FeatureCollection\",\"features\":["
+    for i in 0u64..cat.tiles.len() {
+        if i > 0 { out.push(",") }
+        let t = cat.tiles[i]
+        let b = t.bounds
+        out.push("{\"type\":\"Feature\",\"stac_version\":\"1.0.0\",\"id\":\"${vd_json_esc(t.id)}\",\"bbox\":[${vd_fmt_f64(b.min_x)},${vd_fmt_f64(b.min_y)},${vd_fmt_f64(b.max_x)},${vd_fmt_f64(b.max_y)}],\"properties\":{\"pc:count\":${t.point_count}},\"assets\":{\"data\":{\"href\":\"${vd_json_esc(t.href)}\"}}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Return all VPC tiles intersecting `query_bbox`.
+pub fn vpc_query_bounds(cat: VpcCatalog, query_bbox: Bounds2) -> Vec<VpcTile> {
+    let out: Vec<VpcTile> = []
+    for t in cat.tiles {
+        if Bounds2.intersects(t.bounds, query_bbox) { out.push(t.clone()) }
+    }
+    out
+}
+
+// ============================================================================
+// 5. Balanced 3D KD-Tree Spatial Index (radius, k-NN, and bbox search)
+// ============================================================================
+
+@derive(Copy)
+priv struct KdNode {
+    point_idx: u64
+    axis: u8
+    left: i64
+    right: i64
+}
+
+/// Balanced 3D KD-tree over an indexed `Vec<LasPoint>` for fast radius, k-NN, and bbox queries.
+pub struct KdTree3D {
+    pub points: Vec<LasPoint>
+    priv nodes: Vec<KdNode>
+    priv root: i64
+}
+
+priv fn kd_coord(p: LasPoint, axis: u8) -> f64 {
+    if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z }
+}
+
+priv fn kd_build_rec(
+    pts: Vec<LasPoint>,
+    mut idxs: Vec<u64>,
+    lo: u64,
+    hi: u64,
+    depth: u64,
+    mut nodes: Vec<KdNode>,
+) -> i64 {
+    if lo >= hi { return -1 }
+    let axis = (depth % 3).to_u8()
+    let len = hi - lo
+    if len == 1 {
+        let nid = nodes.len().to_i64()
+        nodes.push(KdNode { point_idx: idxs[lo], axis, left: -1, right: -1 })
+        return nid
+    }
+    // Extract sub-slice, sort by axis, write back (fast and simple O(N log^2 N))
+    let sub: Vec<u64> = Vec.with_capacity(len)
+    for k in lo..hi { sub.push(idxs[k]) }
+    sub.sort_by { a, b =>
+        let ca = kd_coord(pts[a], axis)
+        let cb = kd_coord(pts[b], axis)
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Equal }
+    }
+    for k in 0u64..len { idxs[lo + k] = sub[k] }
+    let mid = lo + len / 2
+    let nid = nodes.len().to_i64()
+    nodes.push(KdNode { point_idx: idxs[mid], axis, left: -1, right: -1 })
+    let l = kd_build_rec(pts, mut idxs, lo, mid, depth + 1, mut nodes)
+    let r = kd_build_rec(pts, mut idxs, mid + 1, hi, depth + 1, mut nodes)
+    nodes[nid.to_u64()] = KdNode { point_idx: idxs[mid], axis, left: l, right: r }
+    nid
+}
+
+/// Build a balanced 3D KD-tree over `points`.
+pub fn KdTree3D.build(points: Vec<LasPoint>) -> KdTree3D {
+    let n = points.len()
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n { idxs.push(i) }
+    let nodes: Vec<KdNode> = Vec.with_capacity(n)
+    let root = kd_build_rec(points, mut idxs, 0, n, 0, mut nodes)
+    KdTree3D { points: points.clone(), nodes, root }
+}
+
+priv fn kd_radius_rec(tree: KdTree3D, nid: i64, cx: f64, cy: f64, cz: f64, r2: f64, mut out: Vec<u64>) {
+    if nid < 0 { return }
+    let nd = tree.nodes[nid.to_u64()]
+    let p = tree.points[nd.point_idx]
+    let dx = p.x - cx; let dy = p.y - cy; let dz = p.z - cz
+    if dx * dx + dy * dy + dz * dz <= r2 {
+        out.push(nd.point_idx)
+    }
+    let diff = if nd.axis == 0 { cx - p.x } else if nd.axis == 1 { cy - p.y } else { cz - p.z }
+    let near = if diff < 0.0 { nd.left } else { nd.right }
+    let far = if diff < 0.0 { nd.right } else { nd.left }
+    kd_radius_rec(tree, near, cx, cy, cz, r2, mut out)
+    if diff * diff <= r2 {
+        kd_radius_rec(tree, far, cx, cy, cz, r2, mut out)
+    }
+}
+
+/// Return indices of all points within 3D Euclidean `radius` of `(cx, cy, cz)`.
+pub fn KdTree3D.radius_search(tree: KdTree3D, cx: f64, cy: f64, cz: f64, radius: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if radius < 0.0 { return out }
+    kd_radius_rec(tree, tree.root, cx, cy, cz, radius * radius, mut out)
+    out
+}
+
+priv fn kd_knn_rec(tree: KdTree3D, nid: i64, cx: f64, cy: f64, cz: f64, k: u64, mut best: Vec<(f64, u64)>) {
+    if nid < 0 { return }
+    let nd = tree.nodes[nid.to_u64()]
+    let p = tree.points[nd.point_idx]
+    let dx = p.x - cx; let dy = p.y - cy; let dz = p.z - cz
+    let d2 = dx * dx + dy * dy + dz * dz
+    if best.len() < k || d2 < best[best.len() - 1].0 {
+        best.push((d2, nd.point_idx))
+        // Insertion bubble to keep `best` sorted ascending by d2
+        let j = best.len() - 1
+        while j > 0 && best[j].0 < best[j - 1].0 {
+            let tmp = best[j]
+            best[j] = best[j - 1]
+            best[j - 1] = tmp
+            j -= 1
+        }
+        if best.len() > k {
+            let _: (f64, u64) = best.pop() catch { NotFound => (0.0, 0u64) }
+        }
+    }
+    let diff = if nd.axis == 0 { cx - p.x } else if nd.axis == 1 { cy - p.y } else { cz - p.z }
+    let near = if diff < 0.0 { nd.left } else { nd.right }
+    let far = if diff < 0.0 { nd.right } else { nd.left }
+    kd_knn_rec(tree, near, cx, cy, cz, k, mut best)
+    let worst = if best.len() < k { std.f64.INFINITY } else { best[best.len() - 1].0 }
+    if diff * diff <= worst {
+        kd_knn_rec(tree, far, cx, cy, cz, k, mut best)
+    }
+}
+
+/// Return `(point_index, distance)` pairs for the `k` nearest neighbors to `(cx, cy, cz)`.
+pub fn KdTree3D.knn_search(tree: KdTree3D, cx: f64, cy: f64, cz: f64, k: u64) -> Vec<(u64, f64)> {
+    if k == 0 || tree.root < 0 { return [] }
+    let best: Vec<(f64, u64)> = []
+    kd_knn_rec(tree, tree.root, cx, cy, cz, k, mut best)
+    let out: Vec<(u64, f64)> = Vec.with_capacity(best.len())
+    for (d2, idx) in best { out.push((idx, std.f64.sqrt(d2))) }
+    out
+}
+
+priv fn kd_bbox_rec(tree: KdTree3D, nid: i64, b: Bounds2, mut out: Vec<u64>) {
+    if nid < 0 { return }
+    let nd = tree.nodes[nid.to_u64()]
+    let p = tree.points[nd.point_idx]
+    if p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y {
+        out.push(nd.point_idx)
+    }
+    if nd.axis == 0 {
+        if b.min_x <= p.x { kd_bbox_rec(tree, nd.left, b, mut out) }
+        if b.max_x >= p.x { kd_bbox_rec(tree, nd.right, b, mut out) }
+    } else if nd.axis == 1 {
+        if b.min_y <= p.y { kd_bbox_rec(tree, nd.left, b, mut out) }
+        if b.max_y >= p.y { kd_bbox_rec(tree, nd.right, b, mut out) }
+    } else {
+        kd_bbox_rec(tree, nd.left, b, mut out)
+        kd_bbox_rec(tree, nd.right, b, mut out)
+    }
+}
+
+/// Return indices of all points inside 2D XY bounding box `b`.
+pub fn KdTree3D.bbox_search(tree: KdTree3D, b: Bounds2) -> Vec<u64> {
+    let out: Vec<u64> = []
+    kd_bbox_rec(tree, tree.root, b, mut out)
+    out
+}
+
+// ============================================================================
+// 6. Point Cloud Filtering, Voxel Thinning & 7. DEM Gridding
+// ============================================================================
+
+/// Filter specification for `filter_points`.
+pub struct PointFilter {
+    pub bbox: Option<Bounds2> = .None
+    pub min_z: Option<f64> = .None
+    pub max_z: Option<f64> = .None
+    pub classes: Vec<u8> = []
+    pub exclude_classes: Vec<u8> = []
+    pub min_intensity: Option<u16> = .None
+    pub max_intensity: Option<u16> = .None
+    pub return_number: Option<u8> = .None
+    /// Optional 3D voxel thinning grid spacing (keeps first point per voxel cell).
+    pub voxel_size: Option<f64> = .None
+}
+
+pub fn PointFilter.none() -> PointFilter {
+    PointFilter {}
+}
+
+/// Filter and optionally voxel-thin a point cloud according to `flt`.
+pub fn filter_points(pts: Vec<LasPoint>, flt: PointFilter) -> Vec<LasPoint> {
+    let out: Vec<LasPoint> = []
+    let seen_voxels: Set<str> = Set.new()
+    for p in pts {
+        if flt.bbox is .Some(b) {
+            if !Bounds2.contains(b, Point2 { x: p.x, y: p.y }) { continue }
+        }
+        if flt.min_z is .Some(mz) && p.z < mz { continue }
+        if flt.max_z is .Some(xz) && p.z > xz { continue }
+        if flt.min_intensity is .Some(mi) && p.intensity < mi { continue }
+        if flt.max_intensity is .Some(xi) && p.intensity > xi { continue }
+        if flt.return_number is .Some(rn) && p.return_number != rn { continue }
+        if flt.classes.len() > 0 {
+            let ok = for c in flt.classes {
+                if c == p.classification { break true }
+            } else { false }
+            if !ok { continue }
+        }
+        if flt.exclude_classes.len() > 0 {
+            let excl = for c in flt.exclude_classes {
+                if c == p.classification { break true }
+            } else { false }
+            if excl { continue }
+        }
+        if flt.voxel_size is .Some(vs) && vs > 0.0 {
+            let vx = std.f64.floor(p.x / vs).to_i64()
+            let vy = std.f64.floor(p.y / vs).to_i64()
+            let vz = std.f64.floor(p.z / vs).to_i64()
+            let key = "$vx:$vy:$vz"
+            if !seen_voxels.insert(key) { continue }
+        }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Aggregation method for gridding a point cloud into a DEM raster.
+@derive(Copy, Show, Eq)
+pub enum GridMethod {
+    Min
+    Max
+    Mean
+    Idw
+    Count
+}
+
+/// Grid a point cloud into a single-band F32 DEM `RasterBuffer` at cell size `resolution`.
+pub fn grid_points_to_raster(
+    pts: Vec<LasPoint>,
+    resolution: f64,
+    method: GridMethod = .Mean,
+    crs_spec: Option<str> = .None,
+    idw_radius: f64 = 0.0,
+) -> RasterBuffer fails { TerrioError } {
+    if pts.len() == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot grid an empty point cloud" }
+    }
+    if resolution <= 0.0 || !std.f64.is_finite(resolution) {
+        fail TerrioError.InvalidArgument { message: "grid resolution must be finite and positive" }
+    }
+    let min_x = std.f64.INFINITY; let max_x = std.f64.NEG_INFINITY
+    let min_y = std.f64.INFINITY; let max_y = std.f64.NEG_INFINITY
+    for p in pts {
+        if p.x < min_x { min_x = p.x }; if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }; if p.y > max_y { max_y = p.y }
+    }
+    let w = std.f64.max(1.0, std.f64.ceil((max_x - min_x) / resolution)).to_u64()
+    let h = std.f64.max(1.0, std.f64.ceil((max_y - min_y) / resolution)).to_u64()
+    let n = w * h
+    let nd = -9999.0
+    let gt = GeoTransform.north_up(min_x, min_y + h.to_f64() * resolution, resolution, resolution)?
+
+    if method is .Idw {
+        let rad = if idw_radius > 0.0 { idw_radius } else { resolution * 2.5 }
+        let tree = KdTree3D.build(pts)
+        let data: Vec<f64> = Vec.filled(n, nd)
+        for r in 0u64..h {
+            for c in 0u64..w {
+                let wp = GeoTransform.pixel_to_world(gt, c.to_f64() + 0.5, r.to_f64() + 0.5)
+                let b_q = Bounds2 { min_x: wp.x - rad, min_y: wp.y - rad, max_x: wp.x + rad, max_y: wp.y + rad }
+                let idxs = KdTree3D.bbox_search(tree, b_q)
+                let wsum: f64 = 0.0
+                let vsum: f64 = 0.0
+                let exact = false
+                for idx in idxs {
+                    if exact { continue }
+                    let pt = pts[idx]
+                    let d = std.f64.hypot(pt.x - wp.x, pt.y - wp.y)
+                    if d <= rad {
+                        if d < 1.0e-9 {
+                            wsum = 1.0
+                            vsum = pt.z
+                            exact = true
+                        } else {
+                            let wt = 1.0 / (d * d)
+                            wsum += wt
+                            vsum += pt.z * wt
+                        }
+                    }
+                }
+                if wsum > 0.0 { data[r * w + c] = vsum / wsum }
+            }
+        }
+        return make_driver_raster(w, h, 1, .F32, gt, crs_spec, .Some(nd), move data)
+    }
+
+    let counts: Vec<u64> = Vec.filled(n, 0)
+    let accum: Vec<f64> = match method {
+        .Min => Vec.filled(n, std.f64.INFINITY)
+        .Max => Vec.filled(n, std.f64.NEG_INFINITY)
+        _ => Vec.filled(n, 0.0)
+    }
+    for p in pts {
+        let pp = GeoTransform.world_to_pixel(gt, p.x, p.y)?
+        let c = std.f64.clamp(std.f64.floor(pp.x), 0.0, (w - 1).to_f64()).to_u64()
+        let r = std.f64.clamp(std.f64.floor(pp.y), 0.0, (h - 1).to_f64()).to_u64()
+        let idx = r * w + c
+        counts[idx] += 1
+        match method {
+            .Min => { if p.z < accum[idx] { accum[idx] = p.z } }
+            .Max => { if p.z > accum[idx] { accum[idx] = p.z } }
+            .Mean => accum[idx] += p.z
+            .Count => accum[idx] = counts[idx].to_f64()
+            .Idw => {}
+        }
+    }
+    let data: Vec<f64> = Vec.filled(n, if method is .Count { 0.0 } else { nd })
+    for i in 0u64..n {
+        if counts[i] > 0 {
+            data[i] = if method is .Mean { accum[i] / counts[i].to_f64() } else { accum[i] }
+        }
+    }
+    make_driver_raster(w, h, 1, .F32, gt, crs_spec, if method is .Count { .None } else { .Some(nd) }, move data)
+}
+
+/// Build a `LasCloud` summary around an arbitrary `Vec<LasPoint>`.
+pub fn build_cloud_from_points(pts: Vec<LasPoint>, crs_spec: Option<str>) -> LasCloud {
+    let min_x = std.f64.INFINITY; let max_x = std.f64.NEG_INFINITY
+    let min_y = std.f64.INFINITY; let max_y = std.f64.NEG_INFINITY
+    let min_z = std.f64.INFINITY; let max_z = std.f64.NEG_INFINITY
+    for p in pts {
+        if p.x < min_x { min_x = p.x }; if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }; if p.y > max_y { max_y = p.y }
+        if p.z < min_z { min_z = p.z }; if p.z > max_z { max_z = p.z }
+    }
+    if pts.len() == 0 {
+        min_x = 0.0; max_x = 0.0; min_y = 0.0; max_y = 0.0; min_z = 0.0; max_z = 0.0
+    }
+    let hdr = LasHeader {
+        version_major: 1
+        version_minor: 4
+        system_id: "terrio-blood"
+        generating_software: "terrio-blood 0.1.0"
+        header_size: 375
+        offset_to_points: 375
+        num_vlrs: 0
+        point_format: 7
+        is_laz: false
+        point_record_len: 36
+        point_count: pts.len()
+        scale_x: 0.001, scale_y: 0.001, scale_z: 0.001
+        offset_x: min_x, offset_y: min_y, offset_z: min_z
+        min_x, max_x, min_y, max_y, min_z, max_z
+        crs_spec: crs_spec.clone()
+    }
+    LasCloud { header: hdr, points: pts.clone() }
+}

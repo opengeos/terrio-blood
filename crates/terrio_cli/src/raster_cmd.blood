@@ -102,6 +102,15 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Cli
         let copc = (try terrio.parse_copc_info(raw.view_of())).ok() ?? .None
         return write_out(format_las_info(path, byte_size, hdr, copc))
     }
+    if fmt is .Ply | .E57 | .Ept | .Vpc {
+        let out = format_pc_ext_info(path, fmt, byte_size, raw.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln(sanitize_terminal_str("error parsing point cloud $path: $e"))
+                return 1
+            }
+        }
+        return write_out(out)
+    }
     if fmt is .NetCdf {
         let nc = terrio.parse_netcdf_bytes(raw.view_of()) catch {
             e => {

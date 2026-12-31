@@ -203,6 +203,10 @@ pub enum FormatId {
     MbTiles
     Las
     Laz
+    Ply
+    E57
+    Ept
+    Vpc
     Zarr
     NetCdf
     Csv
@@ -248,6 +252,10 @@ pub fn FormatId.name(fmt: FormatId) -> str {
         .MbTiles => "MBTiles"
         .Las => "LAS"
         .Laz => "LAZ"
+        .Ply => "PLY"
+        .E57 => "E57"
+        .Ept => "EPT"
+        .Vpc => "VPC"
         .Zarr => "Zarr"
         .NetCdf => "NetCDF"
         .Csv => "CSV"
@@ -259,7 +267,7 @@ pub fn FormatId.driver_kind(fmt: FormatId) -> DriverKind {
     match fmt {
         .GeoTiff | .BigTiff | .MbTiles | .Png | .Jpeg | .Webp | .Jp2 | .AaiGrid | .SrtmHgt | .Dted | .Envi | .Ehdr | .Hfa | .Saga | .PcRaster | .Xyz | .Vrt => .Raster
         .GeoJson | .GeoPackage | .GeoParquet | .Shapefile | .FlatGeobuf | .Kml | .Gml | .Gpx | .TopoJson | .EsriJson | .EsriPbf | .Osm | .OsmPbf | .MapInfo | .CityJson | .CityGml | .Dxf | .Xlsx | .Csv => .Vector
-        .Las | .Laz => .PointCloud
+        .Las | .Laz | .Ply | .E57 | .Ept | .Vpc => .PointCloud
         .Zarr | .NetCdf => .Multidim
         .Unknown => .Unknown
     }

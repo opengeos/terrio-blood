@@ -1015,15 +1015,15 @@ pub fn read_laz_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
     if hdr.point_count > LAZ_MAX_POINTS {
         fail TerrioError.Format { message: "LAZ point count ${hdr.point_count} exceeds cap" }
     }
+    if vlr.options != TERRIO_LAZ_PT10_OPT {
+        return read_laszip_standard_bytes(b)?
+    }
     if vlr.compressor != 2
         || vlr.coder != 0
-        || vlr.options != TERRIO_LAZ_PT10_OPT
         || vlr.items.len() != 1
         || vlr.items[0].item_type != 6
     {
-        fail TerrioError.Unsupported {
-            feature: "LAZ point stream (compressor=${vlr.compressor}, coder=${vlr.coder}, items=${vlr.items.len()}); header and COPC metadata remain readable via parse_las_header / parse_copc_info"
-        }
+        return read_laszip_standard_bytes(b)?
     }
     let p_off = hdr.offset_to_points.to_u64()
     if p_off + 8 > b.len() {
