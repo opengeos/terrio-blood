@@ -72,7 +72,14 @@ pub fn parse_zarr_v3_meta(text: str) -> ZarrMeta fails { TerrioError } {
             let elem = cur.next_elem() catch { e => fail TerrioError.Format { message: "Zarr v3 codecs array error: $e" } }
             let .Some(ec) = elem else { break }
             let nm = (try ec.str_or("name", "")).ok() ?? ""
-            if nm == "zstd" || nm == "gzip" || nm == "zlib" {
+            if nm == "bytes" {
+                if (ec.get_field("configuration") catch { e => fail TerrioError.Format { message: "Zarr v3 bytes config error: $e" } }) is .Some(bcfg) {
+                    let end_str = (try bcfg.str_or("endian", "little")).ok() ?? "little"
+                    if end_str != "little" {
+                        fail TerrioError.Unsupported { feature: "Zarr bytes endianness `$end_str` (only little-endian supported)" }
+                    }
+                }
+            } else if nm == "zstd" || nm == "gzip" || nm == "zlib" {
                 codec = nm
             }
         }
@@ -144,16 +151,22 @@ pub fn read_zarr_v3_f32(dir: str) -> (ZarrMeta, Vec<f64>) needs { std.sys.Fs } f
     if meta.shape.len() != 2 || meta.chunks.len() != 2 || meta.shape[0] != meta.chunks[0] || meta.shape[1] != meta.chunks[1] {
         fail TerrioError.Unsupported { feature: "multi-chunk or non-2D Zarr array in read_zarr_v3_f32" }
     }
+    if meta.shape[0] > 65536 || meta.shape[1] > 65536 || meta.shape[0] * meta.shape[1] > 16_777_216 {
+        fail TerrioError.Format { message: "Zarr chunk exceeds in-memory sample limit" }
+    }
+    let expected_vals = meta.shape[0] * meta.shape[1]
+    let expected_bytes = expected_vals * 4
     let chunk_path = std.path.join(dir, "c/0/0")
     let raw = std.sys.Fs.read(chunk_path) catch {
         std.sys.IoError { kind, .. } => fail TerrioError.Io { path: chunk_path, message: "failed to read chunk: $kind" }
     }
     let decoded = if meta.codec == "zstd" {
-        std.compress.zstd.decompress(raw.view_of(), 67_108_864) catch {
+        std.compress.zstd.decompress(raw.view_of(), expected_bytes + 1024) catch {
             e => fail TerrioError.Format { message: "Zarr zstd decode failed: $e" }
         }
     } else if meta.codec == "zlib" {
-        std.compress.deflate.inflate_zlib(raw.view_of(), std.compress.deflate.Options.default()) catch {
+        let zopts = std.compress.deflate.Options { max_out: expected_bytes + 1024, ..std.compress.deflate.Options.default() }
+        std.compress.deflate.inflate_zlib(raw.view_of(), zopts) catch {
             e => fail TerrioError.Format { message: "Zarr zlib decode failed: $e" }
         }
     } else if meta.codec == "bytes" || meta.codec == "none" {
@@ -161,7 +174,10 @@ pub fn read_zarr_v3_f32(dir: str) -> (ZarrMeta, Vec<f64>) needs { std.sys.Fs } f
     } else {
         fail TerrioError.Unsupported { feature: "Zarr codec `${meta.codec}`" }
     }
-    let n = decoded.len() / 4
+    if decoded.len() != expected_bytes {
+        fail TerrioError.Format { message: "Zarr chunk byte length ${decoded.len()} does not match expected $expected_bytes" }
+    }
+    let n = expected_vals
     let vals: Vec<f64> = Vec.with_capacity(n)
     let dv = decoded.view_of()
     for i in 0u64..n {

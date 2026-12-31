@@ -314,9 +314,17 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
     out.push_u32_le(n_vlrs)
     out.push_byte(0) // Point format 0
     out.push_u16_le(20) // Record length
+    let ret_counts: Vec<u32> = [0, 0, 0, 0, 0]
+    for p in pts {
+        if p.return_number >= 1 && p.return_number <= 5 {
+            let ridx = (p.return_number - 1).to_u64()
+            ret_counts[ridx] += 1
+        }
+    }
     out.push_u32_le(pts.len().to_u32())
-    out.push_u32_le(pts.len().to_u32()) // Return 1 count
-    for _ in 0..4 { out.push_u32_le(0) } // Returns 2..5
+    for rc in ret_counts {
+        out.push_u32_le(rc)
+    }
     out.push_u64_le(std.f64.to_bits(scale))
     out.push_u64_le(std.f64.to_bits(scale))
     out.push_u64_le(std.f64.to_bits(scale))
