@@ -80,7 +80,7 @@ terrio bench
 
 ### MCP Server Configuration
 
-`terrio mcp` speaks newline-delimited JSON-RPC 2.0 (MCP `2024-11-05`) over stdio and exposes `terrio_formats`, `terrio_crs_info`, `terrio_crs_transform`, `terrio_wkt_metrics`, `terrio_info`, and `terrio_convert`. `terrio_convert` checks normalized path equality (`src` vs `dst`, without symlink resolution) and refuses to overwrite existing files unless `overwrite: true` is passed (failing closed if destination existence cannot be determined). `terrio_info` rejects loopback, link-local, metadata, and RFC1918 IP/hostname literals on MCP remote fetches; however, because host-level DNS resolution and redirects can still reach internal networks and local tools use the host process's filesystem privileges, run `terrio mcp` only with trusted MCP clients.
+`terrio mcp` speaks newline-delimited JSON-RPC 2.0 (MCP `2024-11-05`) over stdio and exposes `terrio_formats`, `terrio_crs_info`, `terrio_crs_transform`, `terrio_wkt_metrics`, `terrio_info`, and `terrio_convert`. `terrio_convert` normalizes `.` and `..` path segments when checking `src` vs `dst` (without resolving symlinks) and refuses to overwrite existing files unless `overwrite: true` is passed (failing closed if destination existence cannot be determined). `terrio_info` rejects IP literals (IPv4/IPv6), URL userinfo, and local or internal hostnames on MCP remote fetches; however, because host-level DNS resolution and redirects can still reach internal networks and local tools use the host process's filesystem privileges, run `terrio mcp` only with trusted MCP clients.
 
 ```json
 {

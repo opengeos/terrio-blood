@@ -89,63 +89,86 @@ priv fn mcp_tools_list_json() -> str {
 
 priv fn mcp_normalize_path(path: str) -> str {
     let raw = std.bytes.of_str(path)
-    let out: Vec<u8> = Vec.with_capacity(raw.len())
-    let prev_slash = false
+    let is_abs = raw.len() > 0 && (raw[0] == 47 || raw[0] == 92)
+    let segs: Vec<str> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
     for b in raw.view_of() {
-        let ch: u8 = if b == 92 { 47 } else { b }
-        if ch == 47 {
-            if !prev_slash {
-                out.push(47)
-                prev_slash = true
+        if b == 47 || b == 92 {
+            if cur.len() > 0 {
+                let tok = (try std.text.from_utf8(cur)).ok() ?? ""
+                cur = Vec.new()
+                if tok == "." {
+                    // skip current-dir segment
+                } else if tok == ".." {
+                    if segs.len() > 0 && segs[segs.len() - 1] != ".." {
+                        let _ = try segs.pop()
+                    } else if !is_abs {
+                        segs.push("..")
+                    }
+                } else {
+                    segs.push(tok)
+                }
             }
         } else {
-            out.push(ch)
-            prev_slash = false
+            cur.push(b)
         }
     }
-    let s = (try std.text.from_utf8(out)).ok() ?? path.clone()
-    while s.starts_with("./") && s.len() > 2 {
-        let v: view str = s[2..]
-        s = v.to_owned()
+    if cur.len() > 0 {
+        let tok = (try std.text.from_utf8(cur)).ok() ?? ""
+        if tok == "." {
+            // skip
+        } else if tok == ".." {
+            if segs.len() > 0 && segs[segs.len() - 1] != ".." {
+                let _ = try segs.pop()
+            } else if !is_abs {
+                segs.push("..")
+            }
+        } else {
+            segs.push(tok)
+        }
     }
-    while s.len() > 1 && s.ends_with("/") {
-        let v: view str = s[0..(s.len() - 1)]
-        s = v.to_owned()
+    let out = if is_abs { "/" } else { "" }
+    for i in 0..segs.len() {
+        if i > 0 { out.push("/") }
+        out.push(segs[i])
     }
-    s
+    if out.is_empty() { "." } else { out }
 }
 
-priv fn mcp_is_all_ascii_digits(s: str) -> bool {
-    if s.is_empty() { return false }
-    for b in std.bytes.of_str(s).view_of() {
+priv fn mcp_is_numeric_label(tok: str) -> bool {
+    if tok.is_empty() { return false }
+    let bs = std.bytes.of_str(tok)
+    if bs.len() > 2 && bs[0] == 48 && (bs[1] == 120 || bs[1] == 88) {
+        for i in 2..bs.len() {
+            let b = bs[i]
+            let is_hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+            if !is_hex { return false }
+        }
+        return true
+    }
+    for b in bs.view_of() {
         if b < 48 || b > 57 { return false }
     }
     true
 }
 
-priv fn mcp_parse_ipv4(host: str) -> Option<(u64, u64, u64, u64)> {
-    let parts: Vec<u64> = Vec.new()
-    let cur: Vec<u8> = Vec.new()
+/// Return true if every dot-separated label is a decimal, octal, or `0x` hex number
+/// (catches dotted-quad, shorthand `127.1`, octal `0177.0.0.1`, hex `0x7f.0.0.1`, and integer IPs).
+priv fn mcp_is_ip_literal_host(host: str) -> bool {
+    if host.is_empty() { return false }
     let bs = std.bytes.of_str(host)
+    let cur: Vec<u8> = Vec.new()
     for b in bs.view_of() {
         if b == 46 {
             let tok = (try std.text.from_utf8(cur)).ok() ?? ""
             cur = Vec.new()
-            if !mcp_is_all_ascii_digits(tok) { return .None }
-            let n = (try std.text.parse_u64(tok)).ok() ?? 999
-            if n > 255 { return .None }
-            parts.push(n)
+            if !mcp_is_numeric_label(tok) { return false }
         } else {
             cur.push(b)
         }
     }
     let last = (try std.text.from_utf8(cur)).ok() ?? ""
-    if !mcp_is_all_ascii_digits(last) { return .None }
-    let ln = (try std.text.parse_u64(last)).ok() ?? 999
-    if ln > 255 { return .None }
-    parts.push(ln)
-    if parts.len() != 4 { return .None }
-    .Some((parts[0], parts[1], parts[2], parts[3]))
+    mcp_is_numeric_label(last)
 }
 
 priv fn mcp_validate_remote_url(uri: str) fails { terrio.TerrioError } {
@@ -168,58 +191,32 @@ priv fn mcp_validate_remote_url(uri: str) fails { terrio.TerrioError } {
     }
     let auth_v: view str = rest[0..auth_end]
     let auth = auth_v.to_owned()
-    // Strip userinfo@
-    if (try auth.find("@")) is .Ok(at_pos) {
-        let after_v: view str = auth[(at_pos + 1)..]
-        auth = after_v.to_owned()
+    // Reject userinfo outright: URL parsers disagree on which '@' delimits it.
+    if auth.contains("@") {
+        fail terrio.TerrioError.InvalidArgument { message: "refusing MCP remote fetch with userinfo in `$uri`" }
     }
     let lo = std.text.ascii_lower_str(auth)
-    let host = if lo.starts_with("[") {
-        let close_pos = match try lo.find("]") {
-            .Ok(p) => p
-            .Err(_) => fail terrio.TerrioError.InvalidArgument { message: "malformed IPv6 host in `$uri`" }
-        }
-        let inner_v: view str = lo[1..close_pos]
-        let inner = inner_v.to_owned()
-        // Reject loopback, unspecified, link-local, unique-local, IPv4-mapped IPv6
-        if inner == "::1" || inner == "::" || inner == "0:0:0:0:0:0:0:1"
-            || inner.starts_with("fe80:") || inner.starts_with("fc")
-            || inner.starts_with("fd") || inner.starts_with("::ffff:")
-        {
-            fail terrio.TerrioError.InvalidArgument { message: "refusing MCP remote fetch to private or loopback IPv6 host `$inner`" }
-        }
-        inner
+    if lo.starts_with("[") || lo.contains("]") {
+        fail terrio.TerrioError.InvalidArgument { message: "refusing MCP remote fetch to IPv6 literal host in `$uri`" }
+    }
+    let host = if (try lo.find(":")) is .Ok(colon_pos) {
+        let hv: view str = lo[0..colon_pos]
+        hv.to_owned()
     } else {
-        let h = if (try lo.find(":")) is .Ok(colon_pos) {
-            let hv: view str = lo[0..colon_pos]
-            hv.to_owned()
-        } else {
-            lo
-        }
-        while h.ends_with(".") && h.len() > 1 {
-            let hv: view str = h[0..(h.len() - 1)]
-            h = hv.to_owned()
-        }
-        h
+        lo
+    }
+    while host.ends_with(".") && host.len() > 1 {
+        let hv: view str = host[0..(host.len() - 1)]
+        host = hv.to_owned()
     }
     if host.is_empty() {
         fail terrio.TerrioError.InvalidArgument { message: "empty host in remote URL `$uri`" }
     }
     if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
         || host.ends_with(".internal") || host == "metadata.goog"
-        || mcp_is_all_ascii_digits(host) || host.starts_with("0x")
+        || mcp_is_ip_literal_host(host)
     {
-        fail terrio.TerrioError.InvalidArgument { message: "refusing MCP remote fetch to local or internal host `$host`" }
-    }
-    if mcp_parse_ipv4(host) is .Some((a, b, _, _)) {
-        let blocked = a == 0 || a == 10 || a == 127
-            || (a == 100 && b >= 64 && b <= 127)
-            || (a == 169 && b == 254)
-            || (a == 172 && b >= 16 && b <= 31)
-            || (a == 192 && b == 168)
-        if blocked {
-            fail terrio.TerrioError.InvalidArgument { message: "refusing MCP remote fetch to private, loopback, or link-local IPv4 host `$host`" }
-        }
+        fail terrio.TerrioError.InvalidArgument { message: "refusing MCP remote fetch to local, internal, or IP-literal host `$host`" }
     }
 }
 
