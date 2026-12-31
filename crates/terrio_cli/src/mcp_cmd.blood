@@ -121,8 +121,8 @@ priv fn mcp_inspect_path(path: str) -> str needs { std.sys.Fs, http.Client } fai
         if !(st.kind is .File) {
             fail terrio.TerrioError.InvalidArgument { message: "refusing to read non-regular file `$path`" }
         }
-        if st.size > 67_108_864 {
-            fail terrio.TerrioError.InvalidArgument { message: "file `$path` (${st.size} bytes) exceeds 64 MiB MCP inspection cap" }
+        if st.len > 67_108_864 {
+            fail terrio.TerrioError.InvalidArgument { message: "file `$path` (${st.len} bytes) exceeds 64 MiB MCP inspection cap" }
         }
         let local = std.sys.Fs.read(path) catch {
             std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: path.clone(), message: "failed to read $path: $kind" }
