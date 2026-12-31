@@ -1,6 +1,6 @@
 # Command Line (CLI)
 
-The CLI lives in `crates/terrio_cli` (`terrio_cli.main`). Run it with `blood run terrio_cli.main -- ...` or compile a standalone binary with `blood build terrio_cli.main -o terrio`.
+The CLI lives in `crates/terrio_cli` (`terrio_cli.main`). Run it directly with `blood run terrio_cli.main -- ...` or compile a standalone native binary with `blood build terrio_cli.main -o terrio`.
 
 ## Usage
 
@@ -9,24 +9,58 @@ terrio <COMMAND> [ARGS...]
 
 Commands:
   crs ...                     Transform coordinates/bounds, inspect, identify, or export CRS
-  info <PATH>                 Inspect dataset metadata, CRS, bounds, and COG status
+  info <PATH>                 Inspect raster, vector, LAS, or Zarr metadata, CRS, bounds, and COG status
   stats <PATH>                Compute per-band raster statistics
-  convert <SRC> <DST>         Convert GeoTIFF (`--cog`, `--compress`, `--tile-size`)
-  clip <SRC> <DST>            Clip GeoTIFF to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
+  convert <SRC> <DST>         Convert raster (GeoTIFF/COG) or vector (GeoJSON/Shapefile/CSV)
+  clip <SRC> <DST>            Clip raster or vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
   warp <SRC> <DST>            Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`)
+  reproject <SRC> <DST>       Reproject vector layer (`--to <CRS>`)
+  filter <SRC> <DST>          Filter vector features (`--where KEY=VALUE`)
   cog validate <PATH>         Validate Cloud-Optimized GeoTIFF layout
-  formats                     List recognized geospatial formats (raster, vector, point cloud, multidim)
+  stac info <FILE>            Inspect a STAC Item or FeatureCollection JSON
+  bench [--quick]             Run built-in CRS, GeoTIFF, vector, and LAS benchmarks
+  formats                     List recognized geospatial formats
   --version                   Print terrio-blood version
   --help                      Show this help message
 ```
 
 ## Examples
 
+### Coordinate Reference Systems
+
 ```sh
-blood run terrio_cli.main -- --version
-blood run terrio_cli.main -- formats
-blood run terrio_cli.main -- info sample.tif
-blood run terrio_cli.main -- crs EPSG:4326 --to EPSG:3857 -122.4194 37.7749
-blood run terrio_cli.main -- crs --identify "+proj=utm +zone=10 +datum=WGS84 +units=m"
-blood run terrio_cli.main -- crs --catalog-stats
+terrio crs EPSG:4326 --to EPSG:3857 -122.4194 37.7749
+terrio crs --info EPSG:32610
+terrio crs --identify "+proj=utm +zone=10 +datum=WGS84 +units=m"
+terrio crs --catalog-stats
+```
+
+### Raster (GeoTIFF & COG)
+
+```sh
+terrio info dem.tif
+terrio stats dem.tif
+terrio convert dem.tif dem_cog.tif --cog --compress zstd --tile-size 256
+terrio clip dem.tif sub.tif --bounds -122.5 37.5 -122.0 38.0
+terrio warp dem.tif dem_3857.tif --to EPSG:3857 --resampling bilinear --cog
+terrio cog validate dem_cog.tif
+```
+
+### Vector (GeoJSON, Shapefile, CSV)
+
+```sh
+terrio info parcels.geojson
+terrio convert parcels.geojson parcels.shp
+terrio reproject parcels.geojson parcels_3857.geojson --to EPSG:3857
+terrio clip parcels.geojson sub.geojson --bounds -122.5 37.5 -122.0 38.0
+terrio filter parcels.geojson residential.geojson --where zone=R1
+```
+
+### Point Clouds, Zarr, STAC & Benchmarks
+
+```sh
+terrio info lidar.las
+terrio info cube.zarr
+terrio stac info items.json
+terrio bench
 ```

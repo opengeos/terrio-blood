@@ -12,6 +12,8 @@ nav = [
   { "Get Started" = [
     { "Installation" = "installation.md" },
     { "Command Line (CLI)" = "cli.md" },
+    { "Formats & Drivers" = "formats.md" },
+    { "WebAssembly" = "wasm.md" },
   ] },
   { "Project" = [
     { "Architecture" = "architecture.md" },

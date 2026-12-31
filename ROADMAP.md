@@ -40,8 +40,10 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 - [x] STAC 1.0/1.1 Item and ItemCollection parser + `terrio stac info` (`crates/terrio/src/stac.blood`)
 - [ ] LAZ/COPC point decompression, NetCDF arrays, and HTTP/S3/GCS virtual filesystem (`http`, `tls`, `cache`)
 
-## Phase 5: Interfaces & Ecosystem
+## Phase 5: Interfaces & Ecosystem (In Progress)
 
-- [ ] Expanded zero-import browser WebAssembly bindings (`wasm/`) and interactive web playground on `blood.terrio.dev`
+- [x] Expanded zero-import browser WebAssembly bindings (`wasm/`: magic detection, EPSG point/bounds transforms, WKT metrics, GeoTIFF/COG probe, GeoJSON summary) and interactive web playground (`web/terrio.js`, `web/index.html`)
+- [x] Built-in benchmark suite (`terrio bench`) and cross-verification against Rust `terrio` v0.16.1
+- [x] Complete Zensical documentation site (`blood.terrio.dev`: CLI, formats, WebAssembly, architecture, roadmap)
 - [ ] MCP server (`mcp`) for AI agent geospatial inspection and conversion
-- [ ] Cross-verification conformance and benchmark suite against `terrio` and GDAL
+- [ ] Expanded GDAL conformance test matrix

@@ -1,0 +1,176 @@
+// Pure-Blood benchmark suite (`terrio bench`).
+
+namespace terrio_cli
+
+/// Single benchmark row result.
+pub struct BenchRow {
+    pub name: str
+    pub items: u64
+    pub elapsed_ns: u64
+    pub unit: str
+}
+
+/// Run the core terrio-blood benchmarks scaled by `scale` (`100` for default CLI, `1` for fast tests).
+pub fn run_benchmarks(scale: u64) -> Vec<BenchRow> needs { std.sys.Clock } fails { terrio.TerrioError } {
+    let rows: Vec<BenchRow> = []
+    let s = if scale == 0 { 1u64 } else { scale }
+
+    // 1. CRS: EPSG:4326 -> EPSG:3857
+    let n_pts = 1000u64 * s
+    let tf_merc = terrio.make_transform("EPSG:4326", "EPSG:3857")?
+    let t0 = std.sys.Clock.now()
+    let acc: f64 = 0.0
+    for i in 0u64..n_pts {
+        let lon = -180.0 + (i % 360).to_f64() * 0.99
+        let lat = -80.0 + (i % 160).to_f64() * 0.99
+        let pt = terrio_crs.Transform.transform_2d(tf_merc, lon, lat) catch {
+            e => fail terrio.TerrioError.Crs { message: e.message.clone() }
+        }
+        acc += pt.x + pt.y
+    }
+    let dt_merc = std.sys.Clock.now() - t0
+    if acc == 1.0e300 { fail terrio.TerrioError.Unsupported { feature: "unreachable" } }
+    rows.push(BenchRow { name: "crs 4326->3857", items: n_pts, elapsed_ns: dt_merc, unit: "pts/s" })
+
+    // 2. CRS: EPSG:4326 -> EPSG:32610 (Transverse Mercator UTM 10N)
+    let tf_utm = terrio.make_transform("EPSG:4326", "EPSG:32610")?
+    let t1 = std.sys.Clock.now()
+    let acc2: f64 = 0.0
+    for i in 0u64..n_pts {
+        let lon = -125.0 + (i % 400).to_f64() * 0.01
+        let lat = 32.0 + (i % 1200).to_f64() * 0.01
+        let pt = terrio_crs.Transform.transform_2d(tf_utm, lon, lat) catch {
+            e => fail terrio.TerrioError.Crs { message: e.message.clone() }
+        }
+        acc2 += pt.x + pt.y
+    }
+    let dt_utm = std.sys.Clock.now() - t1
+    if acc2 == 1.0e300 { fail terrio.TerrioError.Unsupported { feature: "unreachable" } }
+    rows.push(BenchRow { name: "crs 4326->32610 (UTM)", items: n_pts, elapsed_ns: dt_utm, unit: "pts/s" })
+
+    // 3. GeoTIFF COG (tiled DEFLATE) write + read + band stats
+    let side = if s >= 10 { 256u64 } else { 32u64 }
+    let npix = side * side
+    let vals: Vec<f64> = Vec.with_capacity(npix)
+    for i in 0u64..npix {
+        vals.push((i % 255).to_f64() * 0.5)
+    }
+    let rbuf = terrio.RasterBuffer {
+        width: side
+        height: side
+        band_count: 1
+        pixel_type: .F32
+        compression: 8
+        is_tiled: true
+        tile_width: 256
+        tile_length: 256
+        is_bigtiff: false
+        overview_count: 0
+        transform: terrio.GeoTransform.north_up(-122.5, 38.0, 0.001, 0.001)?
+        crs_spec: .Some("EPSG:4326")
+        nodata: .None
+        data: vals
+    }
+    let t2 = std.sys.Clock.now()
+    let tif_bytes = terrio.write_geotiff_bytes(rbuf, terrio.GeoTiffWriteOptions.cog_deflate())?
+    let decoded = terrio.read_geotiff_bytes(tif_bytes.view_of())?
+    let st = terrio.compute_band_stats(decoded, 0)?
+    let dt_tif = std.sys.Clock.now() - t2
+    if st.valid_count != npix { fail terrio.TerrioError.Format { message: "bench raster count mismatch" } }
+    rows.push(BenchRow { name: "geotiff cog ${side}x${side} f32", items: npix, elapsed_ns: dt_tif, unit: "px/s" })
+
+    // 4. GeoJSON + WKB round-trip
+    let n_feat = 10u64 * s
+    let feats: Vec<terrio.Feature> = Vec.with_capacity(n_feat)
+    for i in 0u64..n_feat {
+        let bx = (i % 100).to_f64()
+        let by = (i / 100).to_f64()
+        let ring: Vec<terrio.Point2> = [
+            terrio.Point2 { x: bx, y: by }
+            terrio.Point2 { x: bx + 1.0, y: by }
+            terrio.Point2 { x: bx + 1.0, y: by + 1.0 }
+            terrio.Point2 { x: bx, y: by + 1.0 }
+            terrio.Point2 { x: bx, y: by }
+        ]
+        let props: Map<str, terrio.FieldValue> = Map.new()
+        props.insert("idx", .Int(i.to_i64()))
+        feats.push(terrio.Feature { id: .Some(i.to_i64()), geometry: .Some(.Polygon([ring])), properties: props })
+    }
+    let layer = terrio.VectorLayer { name: "bench", crs_spec: .Some("EPSG:4326"), features: feats }
+    let t3 = std.sys.Clock.now()
+    let gj = terrio.to_geojson(layer)
+    let parsed_layer = terrio.parse_geojson(gj, "bench")?
+    let wkb_bytes_total = 0u64
+    for f in parsed_layer.features {
+        if f.geometry is .Some(g) {
+            let w = terrio.to_wkb_geom(g)
+            wkb_bytes_total += w.len()
+            let _ = terrio.parse_wkb_geom(w.view_of())?
+        }
+    }
+    let dt_vec = std.sys.Clock.now() - t3
+    if wkb_bytes_total == 0 { fail terrio.TerrioError.Format { message: "bench wkb empty" } }
+    rows.push(BenchRow { name: "geojson+wkb polygons", items: n_feat, elapsed_ns: dt_vec, unit: "feat/s" })
+
+    // 5. LAS 1.2 binary point cloud round-trip
+    let n_las = 100u64 * s
+    let lpts: Vec<terrio.LasPoint> = Vec.with_capacity(n_las)
+    for i in 0u64..n_las {
+        lpts.push(terrio.LasPoint {
+            x: 500000.0 + (i % 500).to_f64() * 0.1
+            y: 4100000.0 + (i / 500).to_f64() * 0.1
+            z: 100.0 + (i % 50).to_f64() * 0.25
+            intensity: (i % 1000).to_u16()
+            classification: 2
+            return_number: 1
+            num_returns: 1
+        })
+    }
+    let t4 = std.sys.Clock.now()
+    let las_bytes = terrio.write_las_bytes(lpts, .Some("EPSG:32610"))?
+    let las_cloud = terrio.read_las_bytes(las_bytes.view_of())?
+    let dt_las = std.sys.Clock.now() - t4
+    if las_cloud.points.len() != n_las { fail terrio.TerrioError.Format { message: "bench las count mismatch" } }
+    rows.push(BenchRow { name: "las 1.2 round-trip", items: n_las, elapsed_ns: dt_las, unit: "pts/s" })
+
+    rows
+}
+
+/// Format benchmark rows as a human-readable table.
+pub fn format_bench_rows(rows: Vec<BenchRow>) -> str {
+    let out = "terrio-blood ${terrio.VERSION} benchmark results\n"
+    out.push("------------------------------------------------------------------\n")
+    for r in rows {
+        let ms = r.elapsed_ns.to_f64() / 1_000_000.0
+        let rate = if r.elapsed_ns > 0 {
+            (r.items.to_f64() * 1_000_000_000.0) / r.elapsed_ns.to_f64()
+        } else {
+            0.0
+        }
+        let ms_i = (ms * 100.0).to_i64()
+        let ms_whole = ms_i / 100
+        let ms_rem = ms_i % 100
+        let ms_frac = if ms_rem < 0 { -ms_rem } else { ms_rem }
+        let frac_str = if ms_frac < 10 { "0$ms_frac" } else { "$ms_frac" }
+        let rate_u = rate.to_u64()
+        out.push("  ${r.name}: ${r.items} items in ${ms_whole}.${frac_str} ms (${rate_u} ${r.unit})\n")
+    }
+    out
+}
+
+/// Run `terrio bench [--quick]`.
+pub fn run_bench_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let scale = 100u64
+    for a in args {
+        if a == "--quick" {
+            scale = 10
+        }
+    }
+    let rows = run_benchmarks(scale) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(format_bench_rows(rows))
+}

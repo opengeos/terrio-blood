@@ -17,6 +17,7 @@ priv fn usage_text() -> str {
       terrio filter <SRC> <DST>   Filter vector features (`--where KEY=VALUE`)
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
       terrio stac info <FILE>     Inspect a STAC Item or FeatureCollection JSON
+      terrio bench [--quick]      Run built-in CRS, GeoTIFF, vector, and LAS benchmarks
       terrio formats              List recognized geospatial formats
       terrio --version            Print version
       terrio --help               Show this help message
@@ -54,7 +55,7 @@ priv fn write_out(s: str) -> u8 needs { std.sys.Stdio } {
 }
 
 /// Execute CLI commands with explicit argument slice (testable with `MemFs`).
-pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     if args.len() == 0 {
         return write_out("${usage_text()}\n")
     }
@@ -110,10 +111,13 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if cmd == "stac" {
         return run_stac_cmd(sub_args)
     }
+    if cmd == "bench" {
+        return run_bench_cmd(sub_args)
+    }
     std.sys.Stdio.eprintln("error: unknown command `$cmd` (try `terrio --help`)")
     2
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     run_args(std.os.args())
 }

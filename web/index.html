@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>terrio-blood WebAssembly Playground</title>
+    <style>
+      body { font-family: system-ui, -apple-system, sans-serif; max-width: 820px; margin: 2rem auto; padding: 0 1rem; color: #1b242c; }
+      h1 { margin-bottom: 0.25rem; }
+      section { border: 1px solid #d8dee4; border-radius: 8px; padding: 1rem 1.25rem; margin: 1rem 0; }
+      label { display: inline-block; margin-right: 0.75rem; margin-bottom: 0.5rem; }
+      input, textarea { font-family: ui-monospace, monospace; padding: 0.35rem 0.5rem; border: 1px solid #bfc7d0; border-radius: 4px; }
+      textarea { width: 100%; box-sizing: border-box; min-height: 70px; }
+      button { background: #0f766e; color: #fff; border: 0; border-radius: 4px; padding: 0.45rem 0.9rem; cursor: pointer; }
+      pre { background: #f6f8fa; padding: 0.75rem; border-radius: 6px; overflow-x: auto; }
+    </style>
+  </head>
+  <body>
+    <h1>terrio-blood WebAssembly Playground</h1>
+    <p>Zero-import pure-Blood geospatial engine running locally in your browser. Build <code>web/terrio.wasm</code> with:</p>
+    <pre>blood build terrio_wasm --target wasm32-unknown-unknown --emit cdylib -o web/terrio.wasm</pre>
+    <div id="status">Loading <code>./terrio.wasm</code>...</div>
+
+    <section>
+      <h2>CRS Transform (EPSG)</h2>
+      <label>From EPSG <input id="srcEpsg" type="number" value="4326" style="width: 80px" /></label>
+      <label>To EPSG <input id="dstEpsg" type="number" value="3857" style="width: 80px" /></label>
+      <label>X / Lon <input id="ptX" type="number" step="any" value="-122.4194" style="width: 110px" /></label>
+      <label>Y / Lat <input id="ptY" type="number" step="any" value="37.7749" style="width: 110px" /></label>
+      <button id="btnCrs">Transform</button>
+      <pre id="outCrs"></pre>
+    </section>
+
+    <section>
+      <h2>WKT Geometry Metrics</h2>
+      <textarea id="wktInput">POLYGON ((0 0, 10 0, 10 5, 0 5, 0 0))</textarea>
+      <button id="btnWkt">Measure</button>
+      <pre id="outWkt"></pre>
+    </section>
+
+    <section>
+      <h2>Inspect Local GeoTIFF or GeoJSON</h2>
+      <input id="fileInput" type="file" accept=".tif,.tiff,.geojson,.json" />
+      <pre id="outFile">Choose a local .tif or .geojson file (processed 100% locally in WebAssembly).</pre>
+    </section>
+
+    <script type="module">
+      import { loadTerrio } from "./terrio.js";
+      const status = document.getElementById("status");
+      try {
+        const terrio = await loadTerrio("./terrio.wasm");
+        status.textContent = "Loaded terrio.wasm (zero host imports).";
+
+        const runCrs = () => {
+          const r = terrio.transformEpsg(
+            Number(document.getElementById("srcEpsg").value),
+            Number(document.getElementById("dstEpsg").value),
+            Number(document.getElementById("ptX").value),
+            Number(document.getElementById("ptY").value),
+            0
+          );
+          document.getElementById("outCrs").textContent = JSON.stringify(r, null, 2);
+        };
+        document.getElementById("btnCrs").addEventListener("click", runCrs);
+        runCrs();
+
+        const runWkt = () => {
+          const r = terrio.wktMetrics(document.getElementById("wktInput").value);
+          document.getElementById("outWkt").textContent = JSON.stringify(r, null, 2);
+        };
+        document.getElementById("btnWkt").addEventListener("click", runWkt);
+        runWkt();
+
+        document.getElementById("fileInput").addEventListener("change", async (ev) => {
+          const file = ev.target.files?.[0];
+          if (!file) return;
+          const buf = new Uint8Array(await file.arrayBuffer());
+          const fmt = terrio.detectMagic4(buf);
+          let summary;
+          if (fmt === "GeoTIFF" || fmt === "BigTIFF") {
+            summary = { format: fmt, ...terrio.probeGeoTiff(buf) };
+          } else {
+            summary = { format: fmt, ...terrio.summarizeGeoJson(buf) };
+          }
+          document.getElementById("outFile").textContent = JSON.stringify(summary, null, 2);
+        });
+      } catch (err) {
+        status.textContent = `Could not load ./terrio.wasm: ${err.message}`;
+      }
+    </script>
+  </body>
+</html>

@@ -13,3 +13,15 @@ test "format_dataset_info prints format, kind, and byte size" {
         assert rendered.contains("Kind:   Vector")
     }
 }
+
+test "run_benchmarks executes all workloads cleanly" {
+    provide { std.sys.Clock.Live } {
+        let rows = run_benchmarks(1)?
+        assert rows.len() == 5
+        let text = format_bench_rows(rows)
+        assert text.contains("crs 4326->3857")
+        assert text.contains("geotiff cog")
+        assert text.contains("geojson+wkb polygons")
+        assert text.contains("las 1.2 round-trip")
+    }
+}

@@ -1,4 +1,4 @@
-// Zero-import WebAssembly C ABI scaffold for terrio-blood.
+// Zero-import WebAssembly C ABI for terrio-blood.
 
 namespace terrio_wasm
 
@@ -83,7 +83,104 @@ pub fn transform_bounds_epsg(
     0
 }
 
-test "detect_magic4 and EPSG transform exports" {
+/// Parse an OGC WKT geometry from UTF-8 bytes and write
+/// `[area, length, min_x, min_y, max_x, max_y, valid_flag]` into `out` (length >= 7).
+/// Returns `0` on success, `-1` if `out.len() < 7`, `-2` on parse failure.
+@export("terrio_wkt_metrics")
+pub fn wkt_metrics(wkt_utf8: [u8], mut out: [f64]) -> i32 {
+    if out.len() < 7 {
+        return -1
+    }
+    let txt = std.text.from_utf8_slice(wkt_utf8) catch {
+        std.Malformed { .. } => return -2
+    }
+    let geom = terrio.parse_wkt_geom(txt) catch {
+        terrio.TerrioError.Io { .. } | terrio.TerrioError.Format { .. } | terrio.TerrioError.Unsupported { .. } | terrio.TerrioError.InvalidArgument { .. } | terrio.TerrioError.Crs { .. } => return -2
+    }
+    out[0] = terrio.Geometry.area(geom)
+    out[1] = terrio.Geometry.length(geom)
+    if terrio.Geometry.bounds(geom) is .Some(b) {
+        out[2] = b.min_x
+        out[3] = b.min_y
+        out[4] = b.max_x
+        out[5] = b.max_y
+    } else {
+        out[2] = 0.0
+        out[3] = 0.0
+        out[4] = 0.0
+        out[5] = 0.0
+    }
+    out[6] = if terrio.Geometry.is_valid(geom) { 1.0 } else { 0.0 }
+    0
+}
+
+/// Inspect an in-memory GeoTIFF / BigTIFF buffer and write
+/// `[width, height, bands, epsg_or_0, min_x, min_y, max_x, max_y, is_cog_flag]` into `out` (length >= 9).
+/// Returns `0` on success, `-1` if `out.len() < 9`, `-2` on parse failure.
+@export("terrio_geotiff_probe")
+pub fn geotiff_probe(data: [u8], mut out: [f64]) -> i32 {
+    if out.len() < 9 {
+        return -1
+    }
+    let buf = terrio.read_geotiff_bytes(data) catch {
+        terrio.TerrioError.Io { .. } | terrio.TerrioError.Format { .. } | terrio.TerrioError.Unsupported { .. } | terrio.TerrioError.InvalidArgument { .. } | terrio.TerrioError.Crs { .. } => return -2
+    }
+    out[0] = buf.width.to_f64()
+    out[1] = buf.height.to_f64()
+    out[2] = buf.band_count.to_f64()
+    let epsg_num = 0.0
+    if buf.crs_spec is .Some(spec) {
+        if spec.starts_with("EPSG:") {
+            let parsed: Option<u64> = (try std.num.parse_u64(spec[5..spec.len()])).ok()
+            if parsed is .Some(code) {
+                epsg_num = code.to_f64()
+            }
+        }
+    }
+    out[3] = epsg_num
+    let b = terrio.GeoTransform.raster_bounds(buf.transform, buf.width, buf.height)
+    out[4] = b.min_x
+    out[5] = b.min_y
+    out[6] = b.max_x
+    out[7] = b.max_y
+    let cog_ok = (try terrio.validate_cog_bytes(data)).ok()
+    out[8] = match cog_ok {
+        .Some(rep) => if rep.is_valid { 1.0 } else { 0.0 }
+        .None => 0.0
+    }
+    0
+}
+
+/// Inspect an in-memory GeoJSON UTF-8 buffer and write
+/// `[feature_count, min_x, min_y, max_x, max_y]` into `out` (length >= 5).
+/// Returns `0` on success, `-1` if `out.len() < 5`, `-2` on parse failure.
+@export("terrio_geojson_summary")
+pub fn geojson_summary(json_utf8: [u8], mut out: [f64]) -> i32 {
+    if out.len() < 5 {
+        return -1
+    }
+    let txt = std.text.from_utf8_slice(json_utf8) catch {
+        std.Malformed { .. } => return -2
+    }
+    let layer = terrio.parse_geojson(txt, "wasm") catch {
+        terrio.TerrioError.Io { .. } | terrio.TerrioError.Format { .. } | terrio.TerrioError.Unsupported { .. } | terrio.TerrioError.InvalidArgument { .. } | terrio.TerrioError.Crs { .. } => return -2
+    }
+    out[0] = layer.features.len().to_f64()
+    if terrio.VectorLayer.bounds(layer) is .Some(b) {
+        out[1] = b.min_x
+        out[2] = b.min_y
+        out[3] = b.max_x
+        out[4] = b.max_y
+    } else {
+        out[1] = 0.0
+        out[2] = 0.0
+        out[3] = 0.0
+        out[4] = 0.0
+    }
+    0
+}
+
+test "detect_magic4, EPSG transform, WKT, GeoTIFF, and GeoJSON WASM exports" {
     let tiff_le: u32 = 0x002A4949
     let par1: u32 = 0x31524150
     assert detect_magic4(tiff_le) == 1
@@ -101,4 +198,44 @@ test "detect_magic4 and EPSG transform exports" {
     assert std.f64.abs(bb[0] - (-180.0)) < 1e-6
     assert std.f64.abs(bb[1] - (-90.0)) < 1e-6
     assert std.f64.abs(bb[2] - 180.0) < 1e-6
+
+    let wkt_bytes = std.bytes.of_str("POLYGON ((0 0, 10 0, 10 5, 0 5, 0 0))")
+    let wout: Vec<f64> = Vec.filled(7, 0.0)
+    assert wkt_metrics(wkt_bytes.view_of(), mut wout.view_of_mut()) == 0
+    assert std.f64.abs(wout[0] - 50.0) < 1e-9
+    assert std.f64.abs(wout[1] - 30.0) < 1e-9
+    assert std.f64.abs(wout[4] - 10.0) < 1e-9
+    assert std.f64.abs(wout[6] - 1.0) < 1e-9
+
+    let vals: Vec<f64> = Vec.filled(64, 42.0)
+    let rbuf = terrio.RasterBuffer {
+        width: 8
+        height: 8
+        band_count: 1
+        pixel_type: .F32
+        compression: 8
+        is_tiled: true
+        tile_width: 256
+        tile_length: 256
+        is_bigtiff: false
+        overview_count: 0
+        transform: terrio.GeoTransform.north_up(100.0, 200.0, 2.0, 2.0)?
+        crs_spec: .Some("EPSG:3857")
+        nodata: .None
+        data: vals
+    }
+    let tif_bytes = terrio.write_geotiff_bytes(rbuf, terrio.GeoTiffWriteOptions.cog_deflate())?
+    let gout: Vec<f64> = Vec.filled(9, 0.0)
+    assert geotiff_probe(tif_bytes.view_of(), mut gout.view_of_mut()) == 0
+    assert std.f64.abs(gout[0] - 8.0) < 1e-9
+    assert std.f64.abs(gout[1] - 8.0) < 1e-9
+    assert std.f64.abs(gout[3] - 3857.0) < 1e-9
+    assert std.f64.abs(gout[8] - 1.0) < 1e-9
+
+    let gj = std.bytes.of_str("{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[-122.4,37.8]},\"properties\":{}},{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[-74.0,40.7]},\"properties\":{}}]}")
+    let jout: Vec<f64> = Vec.filled(5, 0.0)
+    assert geojson_summary(gj.view_of(), mut jout.view_of_mut()) == 0
+    assert std.f64.abs(jout[0] - 2.0) < 1e-9
+    assert std.f64.abs(jout[1] - (-122.4)) < 1e-9
+    assert std.f64.abs(jout[4] - 40.7) < 1e-9
 }
