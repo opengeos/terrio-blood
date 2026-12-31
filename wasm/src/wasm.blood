@@ -82,8 +82,14 @@ pub fn transform_bounds_epsg(
     if !std.f64.is_finite(min_x) || !std.f64.is_finite(min_y) || !std.f64.is_finite(max_x) || !std.f64.is_finite(max_y) {
         return -3
     }
+    if min_x > max_x || min_y > max_y {
+        return -2
+    }
     let b = try {
         let (src, dst) = terrio_crs.Crs.from_epsg_pair(src_epsg, dst_epsg)?
+        if src.is_geographic && (std.f64.abs(min_y * src.to_deg) > 90.0 || std.f64.abs(max_y * src.to_deg) > 90.0) {
+            return -2
+        }
         let tf = terrio_crs.Transform.new(src, dst)
         terrio_crs.Transform.transform_bounds(tf, terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y })?
     } catch {
@@ -127,4 +133,6 @@ test "detect_magic4 and EPSG transform exports" {
     assert std.f64.abs(bb[1] - (-90.0)) < 1e-6
     assert std.f64.abs(bb[2] - 180.0) < 1e-6
     assert transform_bounds_epsg(4326, 3857, std.f64.NAN, 0.0, 1.0, 1.0, mut bb.view_of_mut()) == -3
+    assert transform_bounds_epsg(4326, 3857, 10.0, 0.0, 0.0, 1.0, mut bb.view_of_mut()) == -2
+    assert transform_bounds_epsg(4326, 3857, 0.0, -10.0, 10.0, 100.0, mut bb.view_of_mut()) == -2
 }

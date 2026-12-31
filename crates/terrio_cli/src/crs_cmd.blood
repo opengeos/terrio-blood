@@ -288,6 +288,17 @@ pub fn run_crs_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             let min_y = parse_f64_arg(clean[5], "min_y")?
             let max_x = parse_f64_arg(clean[6], "max_x")?
             let max_y = parse_f64_arg(clean[7], "max_y")?
+            if min_x > max_x || min_y > max_y {
+                fail terrio_crs.proj.CrsError { message: "bounds min must not exceed max" }
+            }
+            terrio.validate_crs_coord(tf, min_x, min_y) catch {
+                terrio.TerrioError.Crs { message } => fail terrio_crs.proj.CrsError { message }
+                e => fail terrio_crs.proj.CrsError { message: "$e" }
+            }
+            terrio.validate_crs_coord(tf, max_x, max_y) catch {
+                terrio.TerrioError.Crs { message } => fail terrio_crs.proj.CrsError { message }
+                e => fail terrio_crs.proj.CrsError { message: "$e" }
+            }
             let b = terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y }
             let out_b = if grids.len() > 0 {
                 terrio_crs.Transform.transform_bounds_with_grids(tf, b, grids)?
