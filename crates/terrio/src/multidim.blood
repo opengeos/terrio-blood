@@ -54,12 +54,21 @@ pub fn md_c_strides(shape: Vec<u64>) -> Vec<u64> {
     let nd = shape.len()
     let strides: Vec<u64> = Vec.filled(nd, 1)
     if nd <= 1 { return strides }
+    for s in shape {
+        if s == 0 { return Vec.filled(nd, 0) }
+    }
     let acc: u64 = 1
     let i = nd
     while i > 0 {
         i -= 1
         strides[i] = acc
-        acc *= shape[i]
+        if i > 0 {
+            if shape[i] > 0 && acc > MD_MAX_ELEMENTS / shape[i] {
+                acc = MD_MAX_ELEMENTS
+            } else {
+                acc *= shape[i]
+            }
+        }
     }
     strides
 }
@@ -69,6 +78,9 @@ pub fn md_total_elems(shape: Vec<u64>) -> u64 fails { TerrioError } {
     if shape.len() == 0 { return 0 }
     let tot: u64 = 1
     for s in shape {
+        if s > MD_MAX_ELEMENTS {
+            fail TerrioError.InvalidArgument { message: "N-D array dimension size $s exceeds in-memory limit" }
+        }
         if s > 0 && tot > MD_MAX_ELEMENTS / s {
             fail TerrioError.InvalidArgument { message: "N-D array size exceeds in-memory limit" }
         }
@@ -118,7 +130,7 @@ pub fn MdArray.slice(arr: MdArray, ranges: Vec<(u64, u64, u64)>) -> MdArray fail
             fail TerrioError.InvalidArgument { message: "slice step must be positive for dimension `${dim.name}`" }
         }
         let stop = std.num.min(sp, dim.size)
-        let cnt = if st >= stop { 0u64 } else { (stop - st + step - 1) / step }
+        let cnt = if st >= stop { 0u64 } else { (stop - st - 1) / step + 1 }
         let coords: Vec<f64> = []
         if dim.coords.len() == dim.size {
             for k in 0u64..cnt {
@@ -471,16 +483,17 @@ pub fn zarr_blosc_decompress(raw: [u8], max_out: u64) -> Vec<u8> fails { TerrioE
     for bi in 0u64..nblocks {
         let boff = std.bytes.load_u32_le(raw, 16 + bi * 4).to_u64()
         let expect = std.num.min(bs, nbytes - bi * bs)
-        if boff + 4 > raw.len() { fail TerrioError.Format { message: "Blosc block $bi truncated" } }
+        if boff > raw.len() || raw.len() - boff < 4 { fail TerrioError.Format { message: "Blosc block $bi truncated" } }
         let blen_i = std.bytes.load_i32_le(raw, boff)
+        let data_off = boff + 4
         let decoded: Vec<u8> = if blen_i < 0 {
-            let ulen = (-blen_i).to_u64()
-            if boff + 4 + ulen > raw.len() { fail TerrioError.Format { message: "Blosc raw block truncated" } }
-            raw[(boff + 4)..(boff + 4 + ulen)].to_vec()
+            let ulen = (-blen_i.to_i64()).to_u64()
+            if ulen > raw.len() - data_off { fail TerrioError.Format { message: "Blosc raw block truncated" } }
+            raw[data_off..(data_off + ulen)].to_vec()
         } else {
             let clen = blen_i.to_u64()
-            if boff + 4 + clen > raw.len() { fail TerrioError.Format { message: "Blosc compressed block truncated" } }
-            let cslice = raw[(boff + 4)..(boff + 4 + clen)]
+            if clen > raw.len() - data_off { fail TerrioError.Format { message: "Blosc compressed block truncated" } }
+            let cslice = raw[data_off..(data_off + clen)]
             if comp_code == 5 {
                 std.compress.zstd.decompress(cslice, expect + 64) catch {
                     e => fail TerrioError.Format { message: "Blosc zstd decode failed: $e" }
@@ -504,6 +517,9 @@ pub fn zarr_blosc_decompress(raw: [u8], max_out: u64) -> Vec<u8> fails { TerrioE
             md_byte_unshuffle(decoded.view_of(), typesize)
         } else {
             decoded
+        }
+        if unshuf.len() != expect || unshuf.len() > max_out - out.len() {
+            fail TerrioError.Format { message: "Blosc block $bi decoded length ${unshuf.len()} != expected $expect" }
         }
         out.push_bytes(unshuf.view_of())
     }
@@ -576,10 +592,10 @@ pub fn encode_zarr_shard(inner_chunks: Vec<Option<Vec<u8>>>) -> Vec<u8> {
 /// Decode a Zarr v3 `sharding_indexed` binary shard into `n_inner` optional inner chunk byte buffers,
 /// verifying the trailing CRC32C index checksum.
 pub fn decode_zarr_shard(shard: [u8], n_inner: u64) -> Vec<Option<Vec<u8>>> fails { TerrioError } {
-    let footer_len = n_inner * 16 + 4
-    if shard.len() < footer_len {
-        fail TerrioError.Format { message: "Zarr v3 shard truncated (expected at least $footer_len footer bytes)" }
+    if shard.len() < 4 || n_inner > (shard.len() - 4) / 16 {
+        fail TerrioError.Format { message: "Zarr v3 shard truncated for $n_inner inner chunks" }
     }
+    let footer_len = n_inner * 16 + 4
     let idx_start = shard.len() - footer_len
     let idx_end = shard.len() - 4
     let stored_crc = std.bytes.load_u32_le(shard, idx_end)
@@ -665,6 +681,40 @@ priv fn md_decode_scalar_le(b: [u8], off: u64, pt: PixelType) -> f64 {
     }
 }
 
+priv fn md_decode_scalar_be(b: [u8], off: u64, pt: PixelType) -> f64 {
+    match pt {
+        .U8 => b[off].to_f64()
+        .I8 => b[off].to_i8().to_f64()
+        .U16 => ((b[off].to_u16() << 8) | b[off + 1].to_u16()).to_f64()
+        .I16 => ((b[off].to_u16() << 8) | b[off + 1].to_u16()).to_i16().to_f64()
+        .U32 => ((b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()).to_f64()
+        .I32 => ((b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()).to_i32().to_f64()
+        .U64 => {
+            let hi = ((b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()).to_u64()
+            let lo = ((b[off + 4].to_u32() << 24) | (b[off + 5].to_u32() << 16) | (b[off + 6].to_u32() << 8) | b[off + 7].to_u32()).to_u64()
+            ((hi << 32) | lo).to_f64()
+        }
+        .I64 => {
+            let hi = ((b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()).to_u64()
+            let lo = ((b[off + 4].to_u32() << 24) | (b[off + 5].to_u32() << 16) | (b[off + 6].to_u32() << 8) | b[off + 7].to_u32()).to_u64()
+            ((hi << 32) | lo).to_i64().to_f64()
+        }
+        .F32 => {
+            let u = (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
+            std.f32.from_bits(u).to_f64()
+        }
+        .F64 => {
+            let hi = ((b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()).to_u64()
+            let lo = ((b[off + 4].to_u32() << 24) | (b[off + 5].to_u32() << 16) | (b[off + 6].to_u32() << 8) | b[off + 7].to_u32()).to_u64()
+            std.f64.from_bits((hi << 32) | lo)
+        }
+    }
+}
+
+priv fn md_decode_scalar(b: [u8], off: u64, pt: PixelType, big_endian: bool) -> f64 {
+    if big_endian { md_decode_scalar_be(b, off, pt) } else { md_decode_scalar_le(b, off, pt) }
+}
+
 priv fn md_format_u64_arr(xs: Vec<u64>) -> str {
     let s = "["
     for i in 0u64..xs.len() {
@@ -689,10 +739,18 @@ pub fn write_zarr_nd(
     if nd == 0 || chunk_shape.len() != nd {
         fail TerrioError.InvalidArgument { message: "write_zarr_nd chunk_shape rank mismatch" }
     }
+    for cs in chunk_shape {
+        if cs == 0 { fail TerrioError.InvalidArgument { message: "write_zarr_nd chunk_shape dimensions must be positive" } }
+    }
+    let use_sharding = inner_chunk_shape.len() == nd
+    if use_sharding {
+        for ics in inner_chunk_shape {
+            if ics == 0 { fail TerrioError.InvalidArgument { message: "write_zarr_nd inner_chunk_shape dimensions must be positive" } }
+        }
+    }
     let shape = MdArray.shape(arr)
     let strides = md_c_strides(shape)
     let esz = PixelType.byte_size(arr.dtype)
-    let use_sharding = inner_chunk_shape.len() == nd
     let c_lo = std.text.ascii_lower_str(codec.trim())
 
     std.sys.Fs.make_dir_all(dir) catch {
@@ -862,12 +920,22 @@ pub fn md_decompress_codec(codec: str, raw: [u8], expected_bytes: u64) -> Vec<u8
 pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs } fails { TerrioError } {
     let v3_path = std.path.join(dir, "zarr.json")
     let meta = read_zarr_meta(dir)?
+    if meta.unsupported_codec is .Some(bad_c) {
+        fail TerrioError.Unsupported { feature: "Zarr codec `$bad_c`" }
+    }
+    if meta.chunk_key_0_0 is .None {
+        fail TerrioError.Unsupported { feature: "Zarr chunk_key_encoding" }
+    }
     let shape = meta.shape
     let chunks = meta.chunks
     let nd = shape.len()
     if nd == 0 || chunks.len() != nd {
         fail TerrioError.Format { message: "Zarr N-D shape/chunk rank mismatch" }
     }
+    for cs in chunks {
+        if cs == 0 { fail TerrioError.Format { message: "Zarr N-D chunk dimensions must be positive" } }
+    }
+    let c_elems_total = md_total_elems(chunks)?
     let pt = md_zarr_dtype_to_pixel(meta.data_type)
     let esz = PixelType.byte_size(pt)
 
@@ -922,12 +990,28 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
         dims.push(MdDim { name: dname, size: shape[d] })
     }
     let tot = md_total_elems(shape)?
+    if tot == 0 {
+        return MdArray {
+            name: name.clone()
+            dims
+            dtype: pt
+            data: []
+            nodata: .Some(meta.fill_value)
+            attrs: []
+        }
+    }
     let out: Vec<f64> = Vec.filled(tot, meta.fill_value)
     let strides = md_c_strides(shape)
     let grid_counts: Vec<u64> = Vec.with_capacity(nd)
-    for d in 0u64..nd { grid_counts.push((shape[d] + chunks[d] - 1) / chunks[d]) }
+    for d in 0u64..nd { grid_counts.push((shape[d] - 1) / chunks[d] + 1) }
 
     let use_sharding = inner_shape.len() == nd
+    if use_sharding {
+        for ics in inner_shape {
+            if ics == 0 { fail TerrioError.Format { message: "Zarr v3 shard inner chunk dimensions must be positive" } }
+        }
+        let _ = md_total_elems(inner_shape)?
+    }
     let cidx: Vec<u64> = Vec.filled(nd, 0)
     let running = true
     while running {
@@ -947,14 +1031,11 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
         if raw_opt is .Some(raw) {
             if use_sharding {
                 let igrid: Vec<u64> = Vec.with_capacity(nd)
-                let n_inner: u64 = 1
-                let inner_elems: u64 = 1
                 for d in 0u64..nd {
-                    let g = (chunks[d] + inner_shape[d] - 1) / inner_shape[d]
-                    igrid.push(g)
-                    n_inner *= g
-                    inner_elems *= inner_shape[d]
+                    igrid.push((chunks[d] - 1) / inner_shape[d] + 1)
                 }
+                let n_inner = md_total_elems(igrid)?
+                let inner_elems = md_total_elems(inner_shape)?
                 let inner_chunks = decode_zarr_shard(raw.view_of(), n_inner)?
                 let icur: Vec<u64> = Vec.filled(nd, 0)
                 let ii: u64 = 0
@@ -975,7 +1056,7 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
                                 gidx[d] = g
                             }
                             if in_b && (li + 1) * esz <= dv.len() {
-                                out[md_flat_index(gidx, strides)] = md_decode_scalar_le(dv, li * esz, pt)
+                                out[md_flat_index(gidx, strides)] = md_decode_scalar(dv, li * esz, pt, meta.big_endian)
                             }
                             li += 1
                             lrun = md_next_index(mut lcur, inner_shape)
@@ -985,9 +1066,7 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
                     irun = md_next_index(mut icur, igrid)
                 }
             } else {
-                let c_elems: u64 = 1
-                for d in 0u64..nd { c_elems *= chunks[d] }
-                let dec = md_decompress_codec(inner_codec, raw.view_of(), c_elems * esz)?
+                let dec = md_decompress_codec(inner_codec, raw.view_of(), c_elems_total * esz)?
                 let dv = dec.view_of()
                 let lcur: Vec<u64> = Vec.filled(nd, 0)
                 let li: u64 = 0
@@ -1001,7 +1080,7 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
                         gidx[d] = g
                     }
                     if in_b && (li + 1) * esz <= dv.len() {
-                        out[md_flat_index(gidx, strides)] = md_decode_scalar_le(dv, li * esz, pt)
+                        out[md_flat_index(gidx, strides)] = md_decode_scalar(dv, li * esz, pt, meta.big_endian)
                     }
                     li += 1
                     lrun = md_next_index(mut lcur, chunks)

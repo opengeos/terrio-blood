@@ -55,6 +55,9 @@ pub fn parse_zarr_v2_meta(text: str) -> ZarrMeta fails { TerrioError } {
     let .Some(cc) = chunks_c else { fail TerrioError.Format { message: "Zarr v2 missing chunks" } }
     let dtype = c.str_or("dtype", "<f4") catch { e => fail TerrioError.Format { message: "Zarr v2 error: $e" } }
     let sep = (try c.str_or("dimension_separator", ".")).ok() ?? "."
+    if sep != "." && sep != "/" {
+        fail TerrioError.Format { message: "Zarr v2 invalid dimension_separator `$sep` (must be `.` or `/`)" }
+    }
     let codec = "none"
     let unsupported_codec: Option<str> = .None
     let order = (try c.str_or("order", "C")).ok() ?? "C"

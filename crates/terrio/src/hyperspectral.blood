@@ -102,6 +102,10 @@ pub fn read_hyperspectral_envi(path: str) -> HyperspectralCube needs { std.sys.F
     if wavelengths.len() < nb {
         wavelengths.reserve(nb)
         for b in wavelengths.len()..nb { wavelengths.push(400.0 + b.to_f64() * 10.0) }
+    } else if wavelengths.len() > nb {
+        let trimmed: Vec<f64> = Vec.with_capacity(nb)
+        for b in 0u64..nb { trimmed.push(wavelengths[b]) }
+        wavelengths = trimmed
     }
     let bad_bands: Vec<bool> = Vec.with_capacity(nb)
     for b in 0u64..nb {
@@ -172,19 +176,20 @@ pub fn hs_info_summary(cube: HyperspectralCube) -> str {
 
 /// Find the 0-based band index whose wavelength is closest to `target_nm` (ignoring bad bands when possible).
 pub fn hs_nearest_band(cube: HyperspectralCube, target_nm: f64) -> u64 fails { TerrioError } {
-    if cube.wavelengths_nm.len() == 0 {
+    let limit = std.num.min(cube.wavelengths_nm.len(), cube.raster.band_count)
+    if limit == 0 {
         fail TerrioError.InvalidArgument { message: "hyperspectral cube has no wavelength metadata" }
     }
     let best_i: u64 = 0
     let best_d = std.f64.INFINITY
-    for i in 0u64..cube.wavelengths_nm.len() {
+    for i in 0u64..limit {
         if i < cube.bad_bands.len() && cube.bad_bands[i] { continue }
         let d = std.f64.abs(cube.wavelengths_nm[i] - target_nm)
         if d < best_d { best_d = d; best_i = i }
     }
     if !std.f64.is_finite(best_d) {
         // Fallback if all bands flagged bad
-        for i in 0u64..cube.wavelengths_nm.len() {
+        for i in 0u64..limit {
             let d = std.f64.abs(cube.wavelengths_nm[i] - target_nm)
             if d < best_d { best_d = d; best_i = i }
         }
@@ -230,7 +235,8 @@ pub fn hs_subset_band_indices(cube: HyperspectralCube, indices: Vec<u64>) -> Hyp
 /// Subset a `HyperspectralCube` to all good bands within `[min_nm, max_nm]`.
 pub fn hs_subset_wavelengths(cube: HyperspectralCube, min_nm: f64, max_nm: f64) -> HyperspectralCube fails { TerrioError } {
     let keep: Vec<u64> = []
-    for i in 0u64..cube.wavelengths_nm.len() {
+    let limit = std.num.min(cube.wavelengths_nm.len(), cube.raster.band_count)
+    for i in 0u64..limit {
         if i < cube.bad_bands.len() && cube.bad_bands[i] { continue }
         let wl = cube.wavelengths_nm[i]
         if wl >= min_nm && wl <= max_nm { keep.push(i) }
@@ -279,12 +285,15 @@ pub fn hs_spectral_index(cube: HyperspectralCube, index_name: str) -> RasterBuff
     let h = cube.raster.height
     let plane = w * h
     let nd = -9999.0
+    let src_nd = cube.raster.nodata
     let data: Vec<f64> = Vec.with_capacity(plane)
     for i in 0u64..plane {
         let a = cube.raster.data[ba * plane + i]
         let b = cube.raster.data[bb * plane + i]
+        let a_nd = src_nd is .Some(snd) && (if std.f64.is_nan(snd) { std.f64.is_nan(a) } else { std.f64.abs(a - snd) <= 1.0e-12 })
+        let b_nd = src_nd is .Some(snd) && (if std.f64.is_nan(snd) { std.f64.is_nan(b) } else { std.f64.abs(b - snd) <= 1.0e-12 })
         let denom = a + b
-        if !std.f64.is_finite(a) || !std.f64.is_finite(b) || std.f64.abs(denom) < 1.0e-12 {
+        if a_nd || b_nd || !std.f64.is_finite(a) || !std.f64.is_finite(b) || std.f64.abs(denom) < 1.0e-12 {
             data.push(nd)
         } else {
             data.push((a - b) / denom)

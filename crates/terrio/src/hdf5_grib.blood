@@ -325,14 +325,24 @@ pub fn write_hdf5_bytes(group: MdGroup, deflate: bool = true) -> Vec<u8> {
 }
 
 priv fn h5_parse_ohdr_msgs(b: [u8], off: u64) -> Vec<(u8, Vec<u8>)> fails { TerrioError } {
-    if off + 10 > b.len() || b[off] != 'O' || b[off + 1] != 'H' || b[off + 2] != 'D' || b[off + 3] != 'R' {
+    if off > b.len() || b.len() - off < 10 || b[off] != 'O' || b[off + 1] != 'H' || b[off + 2] != 'D' || b[off + 3] != 'R' {
         fail TerrioError.Format { message: "HDF5 missing OHDR signature at offset $off" }
     }
     let flags = b[off + 5]
     let pos = off + 6
-    if (flags & 0x20) != 0 { pos += 16 } // timestamps
-    if (flags & 0x10) != 0 { pos += 4 } // non-default attr phase change
+    if (flags & 0x20) != 0 {
+        if b.len() - pos < 16 { fail TerrioError.Format { message: "HDF5 OHDR timestamps truncated" } }
+        pos += 16
+    }
+    if (flags & 0x10) != 0 {
+        if b.len() - pos < 4 { fail TerrioError.Format { message: "HDF5 OHDR phase change truncated" } }
+        pos += 4
+    }
     let sz_code = flags & 0x03
+    let sz_bytes: u64 = if sz_code == 0 { 1 } else if sz_code == 1 { 2 } else if sz_code == 2 { 4 } else { 8 }
+    if b.len() - pos < sz_bytes {
+        fail TerrioError.Format { message: "HDF5 OHDR chunk0 size truncated" }
+    }
     let chunk0_sz: u64 = if sz_code == 0 {
         let v = b[pos].to_u64(); pos += 1; v
     } else if sz_code == 1 {
@@ -342,15 +352,18 @@ priv fn h5_parse_ohdr_msgs(b: [u8], off: u64) -> Vec<(u8, Vec<u8>)> fails { Terr
     } else {
         let v = std.bytes.load_u64_le(b, pos); pos += 8; v
     }
-    let end = std.num.min(pos + chunk0_sz, b.len())
+    let end = pos + std.num.min(chunk0_sz, b.len() - pos)
     let has_order = (flags & 0x04) != 0
     let msgs: Vec<(u8, Vec<u8>)> = []
-    while pos + 4 <= end {
+    while end - pos >= 4 {
         let mtype = b[pos]
         let mlen = std.bytes.load_u16_le(b, pos + 1).to_u64()
         pos += 4
-        if has_order { pos += 2 }
-        if pos + mlen > end { break }
+        if has_order {
+            if end - pos < 2 { break }
+            pos += 2
+        }
+        if mlen > end - pos { break }
         msgs.push((mtype, b[pos..(pos + mlen)].to_vec()))
         pos += mlen
     }
@@ -363,7 +376,7 @@ priv fn h5_parse_attr_msg(m: [u8]) -> Option<MdAttr> {
     let dt_sz = std.bytes.load_u16_le(m, 4).to_u64()
     let ds_sz = std.bytes.load_u16_le(m, 6).to_u64()
     let p = 9u64
-    if p + nlen + dt_sz + ds_sz > m.len() { return .None }
+    if nlen > m.len() - p || dt_sz > m.len() - p - nlen || ds_sz > m.len() - p - nlen - dt_sz { return .None }
     let name = (try std.text.from_utf8_slice(m[p..(p + nlen)])).ok() ?? ""
     let voff = p + nlen + dt_sz + ds_sz
     let val = (try std.text.from_utf8_slice(m[voff..m.len()])).ok() ?? ""
@@ -404,14 +417,15 @@ priv fn h5_parse_dataset(b: [u8], name: str, off: u64) -> MdArray fails { Terrio
             let nf = sl[1].to_u64()
             let fp = 2u64
             for _ in 0u64..nf {
-                if fp + 6 > sl.len() { break }
+                if sl.len() - fp < 6 { break }
                 let fid = std.bytes.load_u16_le(sl, fp)
                 let nparms = std.bytes.load_u16_le(sl, fp + 4).to_u64()
                 fp += 6
                 if fid == 1 { has_deflate = true }
-                if fid == 2 && nparms >= 1 && fp + 4 <= sl.len() {
+                if fid == 2 && nparms >= 1 && sl.len() - fp >= 4 {
                     shuffle_sz = std.bytes.load_u32_le(sl, fp).to_u64()
                 }
+                if nparms > (sl.len() - fp) / 4 { break }
                 fp += nparms * 4
             }
         } else if mt == 0x0C {
@@ -433,7 +447,7 @@ priv fn h5_parse_dataset(b: [u8], name: str, off: u64) -> MdArray fails { Terrio
 
     let tot = md_total_elems(shape)?
     let esz = PixelType.byte_size(pt)
-    let raw_bytes: Vec<u8> = if data_addr > 0 && data_addr + data_len <= b.len() {
+    let raw_bytes: Vec<u8> = if data_addr > 0 && data_addr <= b.len() && data_len <= b.len() - data_addr {
         let slice = b[data_addr..(data_addr + data_len)]
         let inflated = if has_deflate {
             let zopts = std.compress.deflate.Options { max_out: tot * esz + 1024, ..std.compress.deflate.Options.default() }
@@ -490,14 +504,16 @@ pub fn read_hdf5_bytes(b: [u8]) -> MdGroup fails { TerrioError } {
             let lflags = sl[1]
             let lsz_code = lflags & 0x03
             let p = 2u64
+            let lsz_bytes: u64 = if lsz_code == 0 { 1 } else if lsz_code == 1 { 2 } else if lsz_code == 2 { 4 } else { 8 }
+            if sl.len() - p < lsz_bytes { continue }
             let nlen: u64 = if lsz_code == 0 { let v = sl[p].to_u64(); p += 1; v }
                 else if lsz_code == 1 { let v = std.bytes.load_u16_le(sl, p).to_u64(); p += 2; v }
                 else if lsz_code == 2 { let v = std.bytes.load_u32_le(sl, p).to_u64(); p += 4; v }
                 else { let v = std.bytes.load_u64_le(sl, p); p += 8; v }
-            if p + nlen + 8 <= sl.len() {
+            if nlen <= sl.len() - p && sl.len() - p - nlen >= 8 {
                 let lname = (try std.text.from_utf8_slice(sl[p..(p + nlen)])).ok() ?? "dataset"
                 let taddr = std.bytes.load_u64_le(sl, p + nlen)
-                if taddr + 4 <= b.len() && b[taddr] == 'O' && b[taddr + 1] == 'H' {
+                if taddr <= b.len() && b.len() - taddr >= 4 && b[taddr] == 'O' && b[taddr + 1] == 'H' {
                     arrays.push(h5_parse_dataset(b, lname, taddr)?)
                 }
             }
@@ -639,14 +655,16 @@ pub fn read_hdf4_bytes(b: [u8]) -> MdGroup fails { TerrioError } {
     let sds: Vec<(u16, u64, u64)> = []
 
     let ddh_off: u64 = 4
+    let seen_ddh: Set<u64> = Set.new()
     let guard: u64 = 0
-    while ddh_off > 0 && ddh_off + 6 <= b.len() && guard < 1024 {
+    while ddh_off > 0 && ddh_off <= b.len() && b.len() - ddh_off >= 6 && guard < 1024 {
+        if !seen_ddh.insert(ddh_off) { break }
         guard += 1
         let n_dd = h5_be_u16(b, ddh_off).to_u64()
         let next_ddh = h5_be_u32(b, ddh_off + 2).to_u64()
         let pos = ddh_off + 6
         for _ in 0u64..n_dd {
-            if pos + 12 > b.len() { break }
+            if b.len() - pos < 12 { break }
             let tag = h5_be_u16(b, pos)
             let ref_id = h5_be_u16(b, pos + 2)
             let off = h5_be_u32(b, pos + 4).to_u64()
@@ -661,7 +679,7 @@ pub fn read_hdf4_bytes(b: [u8]) -> MdGroup fails { TerrioError } {
                 let sh: Vec<u64> = []
                 let p = off + 2
                 for _ in 0u64..rank {
-                    if p + 4 <= off + len { sh.push(h5_be_u32(b, p).to_u64()); p += 4 }
+                    if (off + len) - p >= 4 { sh.push(h5_be_u32(b, p).to_u64()); p += 4 } else { break }
                 }
                 let dtc = if p < off + len { b[p] } else { 5 }
                 sdds.insert(ref_id, (sh, dtc))
@@ -673,6 +691,7 @@ pub fn read_hdf4_bytes(b: [u8]) -> MdGroup fails { TerrioError } {
     }
 
     let arrays: Vec<MdArray> = []
+    let cumulative_elems: u64 = 0
     for (ref_id, off, len) in sds {
         let (shape, dtc): (Vec<u64>, u8) = if sdds.get_view(ref_id) is .Some(v) {
             v.to_owned()
@@ -693,6 +712,10 @@ pub fn read_hdf4_bytes(b: [u8]) -> MdGroup fails { TerrioError } {
             }
         }
         let tot = md_total_elems(shape)?
+        if tot > MD_MAX_ELEMENTS - cumulative_elems {
+            fail TerrioError.Format { message: "HDF4 cumulative dataset elements exceed safety limit" }
+        }
+        cumulative_elems += tot
         let pt: PixelType = match dtc {
             6 => .F64
             22 => .I16
@@ -827,11 +850,11 @@ pub fn write_grib2_bytes(arr: MdArray, bounds: Bounds2, bits_per_val: u8 = 16) -
     let lo2 = std.f64.round(bounds.max_x * 1_000_000.0).to_i32()
     let di = if ni > 1 { std.f64.round((bounds.max_x - bounds.min_x) / (ni - 1).to_f64() * 1_000_000.0).to_u32() } else { 0u32 }
     let dj = if nj > 1 { std.f64.round((bounds.max_y - bounds.min_y) / (nj - 1).to_f64() * 1_000_000.0).to_u32() } else { 0u32 }
-    h5_push_be_u32(mut sec3, la1.to_u32())
-    h5_push_be_u32(mut sec3, lo1.to_u32())
+    h5_push_be_u32(mut sec3, grib_encode_sign_mag_i32(la1))
+    h5_push_be_u32(mut sec3, grib_encode_sign_mag_i32(lo1))
     sec3.push_byte(0x30) // resolution flags
-    h5_push_be_u32(mut sec3, la2.to_u32())
-    h5_push_be_u32(mut sec3, lo2.to_u32())
+    h5_push_be_u32(mut sec3, grib_encode_sign_mag_i32(la2))
+    h5_push_be_u32(mut sec3, grib_encode_sign_mag_i32(lo2))
     h5_push_be_u32(mut sec3, di)
     h5_push_be_u32(mut sec3, dj)
     sec3.push_byte(0x00) // scanning mode (+i, -j)
@@ -899,6 +922,19 @@ priv fn grib_sign_mag_i16(raw: u16) -> i16 {
     }
 }
 
+priv fn grib_encode_sign_mag_i32(v: i32) -> u32 {
+    if v < 0 {
+        0x8000_0000u32 | ((-v.to_i64()).to_u32() & 0x7FFF_FFFF)
+    } else {
+        v.to_u32() & 0x7FFF_FFFF
+    }
+}
+
+priv fn grib_sign_mag_i32(raw: u32) -> i32 {
+    let mag = (raw & 0x7FFF_FFFF).to_i64()
+    if (raw & 0x8000_0000) != 0 { (-mag).to_i32() } else { mag.to_i32() }
+}
+
 /// Parse one or more WMO GRIB2 messages from raw bytes into an `MdGroup` and the geographic `Bounds2`.
 pub fn read_grib2_bytes(b: [u8]) -> (MdGroup, Bounds2) fails { TerrioError } {
     if b.len() < 16 || b[0] != 'G' || b[1] != 'R' || b[2] != 'I' || b[3] != 'B' {
@@ -909,13 +945,13 @@ pub fn read_grib2_bytes(b: [u8]) -> (MdGroup, Bounds2) fails { TerrioError } {
     let pos: u64 = 0
     let msg_idx: u64 = 0
 
-    while pos + 16 <= b.len() && b[pos] == 'G' && b[pos + 1] == 'R' && b[pos + 2] == 'I' && b[pos + 3] == 'B' {
+    while b.len() - pos >= 16 && b[pos] == 'G' && b[pos + 1] == 'R' && b[pos + 2] == 'I' && b[pos + 3] == 'B' {
         let edition = b[pos + 7]
         if edition != 2 {
             fail TerrioError.Unsupported { feature: "GRIB edition $edition (only GRIB2 supported)" }
         }
         let msg_len = h5_be_u64(b, pos + 8)
-        if msg_len < 20 || pos + msg_len > b.len() {
+        if msg_len < 20 || msg_len > b.len() - pos {
             fail TerrioError.Format { message: "GRIB2 message $msg_idx truncated" }
         }
         let msg_end = pos + msg_len
@@ -926,19 +962,23 @@ pub fn read_grib2_bytes(b: [u8]) -> (MdGroup, Bounds2) fails { TerrioError } {
         let has_bm = false
         let param_cat: u8 = 0; let param_num: u8 = 0
 
-        while sp + 4 <= msg_end {
+        while msg_end - sp >= 4 {
             if b[sp] == '7' && b[sp + 1] == '7' && b[sp + 2] == '7' && b[sp + 3] == '7' { break }
-            if sp + 5 > msg_end { break }
+            if msg_end - sp < 5 { break }
             let slen = h5_be_u32(b, sp).to_u64()
             let snum = b[sp + 4]
-            if slen < 5 || sp + slen > msg_end { break }
+            if slen < 5 || slen > msg_end - sp { break }
             if snum == 3 && slen >= 71 {
+                let grid_tmpl = h5_be_u16(b, sp + 12)
+                if grid_tmpl != 0 {
+                    fail TerrioError.Unsupported { feature: "GRIB2 Section 3 Grid Definition Template 3.$grid_tmpl (only Template 3.0 Lat/Lon supported)" }
+                }
                 ni = h5_be_u32(b, sp + 30).to_u64()
                 nj = h5_be_u32(b, sp + 34).to_u64()
-                let la1 = h5_be_u32(b, sp + 46).to_i32().to_f64() / 1_000_000.0
-                let lo1 = h5_be_u32(b, sp + 50).to_i32().to_f64() / 1_000_000.0
-                let la2 = h5_be_u32(b, sp + 55).to_i32().to_f64() / 1_000_000.0
-                let lo2 = h5_be_u32(b, sp + 59).to_i32().to_f64() / 1_000_000.0
+                let la1 = grib_sign_mag_i32(h5_be_u32(b, sp + 46)).to_f64() / 1_000_000.0
+                let lo1 = grib_sign_mag_i32(h5_be_u32(b, sp + 50)).to_f64() / 1_000_000.0
+                let la2 = grib_sign_mag_i32(h5_be_u32(b, sp + 55)).to_f64() / 1_000_000.0
+                let lo2 = grib_sign_mag_i32(h5_be_u32(b, sp + 59)).to_f64() / 1_000_000.0
                 out_bounds = Bounds2 {
                     min_x: std.f64.min(lo1, lo2)
                     min_y: std.f64.min(la1, la2)
@@ -949,14 +989,24 @@ pub fn read_grib2_bytes(b: [u8]) -> (MdGroup, Bounds2) fails { TerrioError } {
                 param_cat = b[sp + 9]
                 param_num = b[sp + 10]
             } else if snum == 5 && slen >= 20 {
+                let rep_tmpl = h5_be_u16(b, sp + 9)
+                if rep_tmpl != 0 {
+                    fail TerrioError.Unsupported { feature: "GRIB2 Section 5 Data Representation Template 5.$rep_tmpl (only Template 5.0 simple packing supported)" }
+                }
                 ref_v = std.f32.from_bits(h5_be_u32(b, sp + 11)).to_f64()
                 e_exp = grib_sign_mag_i16(h5_be_u16(b, sp + 15))
                 d_exp = grib_sign_mag_i16(h5_be_u16(b, sp + 17))
                 nbits = b[sp + 19].to_u64()
+                if nbits > 64 {
+                    fail TerrioError.Format { message: "GRIB2 bits_per_value $nbits exceeds 64" }
+                }
             } else if snum == 6 && slen >= 6 {
                 has_bm = b[sp + 5] == 0
                 if has_bm { bitmap = b[(sp + 6)..(sp + slen)].to_vec() }
             } else if snum == 7 {
+                if ni == 0 || nj == 0 || ni > MD_MAX_ELEMENTS / nj {
+                    fail TerrioError.Format { message: "GRIB2 grid dimensions (${ni}x${nj}) exceed safety limit" }
+                }
                 let n = ni * nj
                 let bscale = std.f64.pow(2.0, e_exp.to_f64())
                 let dscale = std.f64.pow(10.0, (-d_exp).to_f64())
