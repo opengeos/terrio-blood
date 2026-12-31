@@ -45,6 +45,11 @@ priv fn usage_text() -> str {
       terrio gpkg-edit <PATH>     Edit GeoPackage layers in place (`--add-geojson`, `--delete-where`, `--set`, `--drop-table`, `--rename-to`)
       terrio wfs <URL> ...        Fetch features from a WFS 2.0 endpoint (`--type-name`, `--bbox`, `--count`, `-o`)
       terrio ogc-api <URL> ...    Fetch features from an OGC API Features endpoint (`--collection`, `--bbox`, `--limit`, `-o`)
+      terrio pc-info <PATH>       Inspect LAS/LAZ/COPC/PLY/E57/EPT/VPC point clouds
+      terrio pc-convert <S> <D>   Convert point clouds between LAS, LAZ, COPC, PLY, E57, and vector formats
+      terrio pc-filter <S> <D>    Filter/thin point clouds (`--bounds`, `--min-z`, `--max-z`, `--class`, `--voxel-size`)
+      terrio pc-grid <S> <D>      Grid point cloud to GeoTIFF (`--resolution`, `--stat min|max|mean|idw|count`)
+      terrio pc-query <SRC> ...   Spatial query point cloud via COPC octree, KD-tree, or VPC (`--bounds`, `--point`, `--radius`, `--knn`)
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
       terrio stac info <FILE|URL> Inspect a STAC Item or FeatureCollection JSON
       terrio stac search <URL>    Query a STAC API endpoint (`--collections`, `--bbox`, `--datetime`, `--limit`)
@@ -226,6 +231,21 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     if cmd == "ogc-api" {
         return run_ogc_api_cmd(sub_args)
+    }
+    if cmd == "pc-info" {
+        return run_pc_info_cmd(sub_args)
+    }
+    if cmd == "pc-convert" {
+        return run_pc_convert_cmd(sub_args)
+    }
+    if cmd == "pc-filter" {
+        return run_pc_filter_cmd(sub_args)
+    }
+    if cmd == "pc-grid" {
+        return run_pc_grid_cmd(sub_args)
+    }
+    if cmd == "pc-query" {
+        return run_pc_query_cmd(sub_args)
     }
     if cmd == "cog" {
         return run_cog_cmd(sub_args)

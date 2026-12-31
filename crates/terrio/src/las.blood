@@ -30,8 +30,9 @@ pub struct LasHeader {
     pub crs_spec: Option<str>
 }
 
-/// Decoded 3D LiDAR point record.
-@derive(Copy, Show)
+/// Decoded 3D LiDAR point record supporting LAS 1.2-1.4 formats 0 through 10
+/// (GPS time, RGB, NIR, scan angle, user data, point source ID, and extra bytes).
+@derive(Show)
 pub struct LasPoint {
     pub x: f64
     pub y: f64
@@ -40,6 +41,15 @@ pub struct LasPoint {
     pub classification: u8
     pub return_number: u8
     pub num_returns: u8
+    pub gps_time: Option<f64> = .None
+    pub red: u16 = 0
+    pub green: u16 = 0
+    pub blue: u16 = 0
+    pub nir: u16 = 0
+    pub scan_angle_rank: i16 = 0
+    pub user_data: u8 = 0
+    pub point_source_id: u16 = 0
+    pub extra_bytes: Vec<u8> = []
 }
 
 /// In-memory LAS point cloud.
@@ -200,7 +210,31 @@ pub fn parse_las_header(b: [u8]) -> LasHeader fails { TerrioError } {
     }
 }
 
-/// Read a LAS 1.2-1.4 or chunked Point10 LAZ point cloud from raw bytes.
+/// Return the base byte length of a LAS point data record format (0..=10), excluding extra bytes.
+pub fn las_base_record_len(point_format: u8) -> u64 {
+    match point_format {
+        0 => 20
+        1 => 28
+        2 => 26
+        3 => 34
+        4 => 57
+        5 => 63
+        6 => 30
+        7 => 36
+        8 => 38
+        9 => 59
+        10 => 67
+        _ => 20
+    }
+}
+
+priv fn las_f64_le(b: [u8], off: u64) -> f64 {
+    let lo = las_u32(b, off).to_u64()
+    let hi = las_u32(b, off + 4).to_u64()
+    std.f64.from_bits(lo | (hi << 32))
+}
+
+/// Read a LAS 1.2-1.4 or LAZ/COPC point cloud (formats 0..=10) from raw bytes.
 pub fn read_las_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
     let hdr = parse_las_header(b)?
     if hdr.is_laz {
@@ -217,6 +251,8 @@ pub fn read_las_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
     if start > b.len() || hdr.point_count * rec_len > b.len() - start {
         fail TerrioError.Format { message: "LAS point records truncated" }
     }
+    let pf = hdr.point_format
+    let base_len = las_base_record_len(pf)
     let pts: Vec<LasPoint> = Vec.with_capacity(hdr.point_count)
     for i in 0u64..hdr.point_count {
         let p = start + i * rec_len
@@ -225,10 +261,46 @@ pub fn read_las_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
         let zi = las_i32(b, p + 8).to_f64()
         let intensity = las_u16(b, p + 12)
         let flags = b[p + 14]
-        let (ret_n, num_ret, cls) = if hdr.point_format >= 6 {
-            (flags & 0x0F, (flags >> 4) & 0x0F, b[p + 16])
+        let (ret_n, num_ret, cls, scan_angle, user_data, pt_src) = if pf >= 6 {
+            let sa = las_u16(b, p + 18).to_i16()
+            (flags & 0x0F, (flags >> 4) & 0x0F, b[p + 16], sa, b[p + 17], las_u16(b, p + 20))
         } else {
-            (flags & 0x07, (flags >> 3) & 0x07, b[p + 15] & 0x1F)
+            let sa_u8 = b[p + 16]
+            let sa_i16 = if sa_u8 >= 128 { sa_u8.to_i16() - 256 } else { sa_u8.to_i16() }
+            (flags & 0x07, (flags >> 3) & 0x07, b[p + 15] & 0x1F, sa_i16, b[p + 17], las_u16(b, p + 18))
+        }
+        let gps_time: Option<f64> = if pf >= 6 && rec_len >= 30 {
+            .Some(las_f64_le(b, p + 22))
+        } else if (pf == 1 || pf == 3 || pf == 4 || pf == 5) && rec_len >= 28 {
+            .Some(las_f64_le(b, p + 20))
+        } else {
+            .None
+        }
+        let rgb_off: Option<u64> = if pf == 2 && rec_len >= 26 {
+            .Some(20)
+        } else if (pf == 3 || pf == 5) && rec_len >= 34 {
+            .Some(28)
+        } else if (pf == 7 || pf == 8 || pf == 10) && rec_len >= 36 {
+            .Some(30)
+        } else {
+            .None
+        }
+        let (red, green, blue) = if rgb_off is .Some(ro) {
+            (las_u16(b, p + ro), las_u16(b, p + ro + 2), las_u16(b, p + ro + 4))
+        } else {
+            (0u16, 0u16, 0u16)
+        }
+        let nir = if (pf == 8 || pf == 10) && rec_len >= 38 {
+            las_u16(b, p + 36)
+        } else {
+            0u16
+        }
+        let extra_bytes: Vec<u8> = if rec_len > base_len {
+            let eb: Vec<u8> = Vec.with_capacity(rec_len - base_len)
+            for k in base_len..rec_len { eb.push(b[p + k]) }
+            eb
+        } else {
+            []
         }
         pts.push(LasPoint {
             x: xi * hdr.scale_x + hdr.offset_x
@@ -238,6 +310,15 @@ pub fn read_las_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
             classification: cls
             return_number: ret_n
             num_returns: num_ret
+            gps_time
+            red
+            green
+            blue
+            nir
+            scan_angle_rank: scan_angle
+            user_data
+            point_source_id: pt_src
+            extra_bytes
         })
     }
     LasCloud { header: hdr, points: pts }
@@ -252,6 +333,20 @@ priv fn push_fixed_ascii(mut b: std.bytes.Bytes, s: str, width: u64) {
 
 /// Encode points into an uncompressed LAS 1.2 (Point Format 0) byte buffer with optional GeoTIFF CRS VLRs.
 pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fails { TerrioError } {
+    write_las_bytes_fmt(pts, crs_spec, 0, 0)?
+}
+
+/// Encode points into an uncompressed LAS 1.2 (formats 0..=5) or LAS 1.4 (formats 6..=10) byte buffer.
+pub fn write_las_bytes_fmt(
+    pts: Vec<LasPoint>,
+    crs_spec: Option<str>,
+    point_format: u8,
+    extra_bytes_len: u16 = 0,
+) -> Vec<u8> fails { TerrioError } {
+    if point_format > 10 {
+        fail TerrioError.InvalidArgument { message: "unsupported LAS point format: $point_format" }
+    }
+    let is_las14 = point_format >= 6
     let min_x = std.f64.INFINITY
     let max_x = std.f64.NEG_INFINITY
     let min_y = std.f64.INFINITY
@@ -262,9 +357,14 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
         if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) {
             fail TerrioError.InvalidArgument { message: "LAS point coordinates must be finite" }
         }
-        if p.return_number > 7 || p.num_returns > 7 || p.classification > 31 {
+        if !is_las14 && (p.return_number > 7 || p.num_returns > 7 || p.classification > 31) {
             fail TerrioError.InvalidArgument {
-                message: "LAS Point Format 0 requires return_number <= 7, num_returns <= 7, classification <= 31"
+                message: "LAS 1.2 point format requires return_number <= 7, num_returns <= 7, classification <= 31"
+            }
+        }
+        if is_las14 && (p.return_number > 15 || p.num_returns > 15) {
+            fail TerrioError.InvalidArgument {
+                message: "LAS 1.4 point format requires return_number <= 15, num_returns <= 15"
             }
         }
         if p.x < min_x { min_x = p.x }
@@ -286,7 +386,6 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
     let oy = min_y
     let oz = min_z
 
-    // Quantize bounds to match actual encoded integer coordinates (prevents decoded points exceeding header max).
     let qmax_x = ox
     let qmax_y = oy
     let qmax_z = oz
@@ -299,7 +398,6 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
         qmax_z = oz + qz_i.to_f64() * scale
     }
 
-    // LAS 1.2 compliant GeoTIFF CRS VLRs (tags 34735 / 34736 / 34737)
     let vlrs = std.bytes.Bytes.new()
     let n_vlrs: u32 = 0
     if crs_spec is .Some(cspec) {
@@ -346,16 +444,18 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
         }
     }
     let vlr_vec = std.bytes.Bytes.into_vec(move vlrs)
-    let hdr_size: u16 = 227
+    let hdr_size: u16 = if is_las14 { 375 } else { 227 }
+    let base_len = las_base_record_len(point_format)
+    let rec_len: u16 = (base_len + extra_bytes_len.to_u64()).to_u16()
     let pts_off: u32 = hdr_size.to_u32() + vlr_vec.len().to_u32()
 
-    let out = std.bytes.Bytes.with_capacity(pts_off.to_u64() + pts.len() * 20)
+    let out = std.bytes.Bytes.with_capacity(pts_off.to_u64() + pts.len() * rec_len.to_u64())
     out.push_str("LASF")
     out.push_u16_le(0) // File Source ID
-    out.push_u16_le(0) // Global Encoding (0 for LAS 1.2 GeoTIFF CRS)
+    out.push_u16_le(0) // Global Encoding
     for _ in 0..16 { out.push_byte(0) } // Project ID GUID
     out.push_byte(1) // Version major
-    out.push_byte(2) // Version minor
+    out.push_byte(if is_las14 { 4 } else { 2 }) // Version minor
     push_fixed_ascii(mut out, "terrio-blood", 32)
     push_fixed_ascii(mut out, "terrio-blood 0.1.0", 32)
     out.push_u16_le(1) // Day of year
@@ -363,18 +463,21 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
     out.push_u16_le(hdr_size)
     out.push_u32_le(pts_off)
     out.push_u32_le(n_vlrs)
-    out.push_byte(0) // Point format 0
-    out.push_u16_le(20) // Record length
+    out.push_byte(point_format)
+    out.push_u16_le(rec_len)
     let ret_counts: Vec<u32> = [0, 0, 0, 0, 0]
+    let ext_ret_counts: Vec<u64> = Vec.filled(15, 0)
     for p in pts {
         if p.return_number >= 1 && p.return_number <= 5 {
-            let ridx = (p.return_number - 1).to_u64()
-            ret_counts[ridx] += 1
+            ret_counts[(p.return_number - 1).to_u64()] += 1
+        }
+        if p.return_number >= 1 && p.return_number <= 15 {
+            ext_ret_counts[(p.return_number - 1).to_u64()] += 1
         }
     }
-    out.push_u32_le(pts.len().to_u32())
+    out.push_u32_le(if is_las14 { 0 } else { pts.len().to_u32() })
     for rc in ret_counts {
-        out.push_u32_le(rc)
+        out.push_u32_le(if is_las14 { 0 } else { rc })
     }
     out.push_u64_le(std.f64.to_bits(scale))
     out.push_u64_le(std.f64.to_bits(scale))
@@ -388,6 +491,15 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
     out.push_u64_le(std.f64.to_bits(oy))
     out.push_u64_le(std.f64.to_bits(qmax_z))
     out.push_u64_le(std.f64.to_bits(oz))
+    if is_las14 {
+        out.push_u64_le(0) // start of waveform data packet record (227..235)
+        out.push_u64_le(0) // start of first EVLR (235..243)
+        out.push_u32_le(0) // number of EVLRs (243..247)
+        out.push_u64_le(pts.len()) // extended number of point records (247..255)
+        for erc in ext_ret_counts {
+            out.push_u64_le(erc) // extended return counts (255..375)
+        }
+    }
     out.push_bytes(vlr_vec.view_of())
 
     for p in pts {
@@ -398,12 +510,48 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
         out.push_u32_le((yi & 0xFFFF_FFFF).to_u32())
         out.push_u32_le((zi & 0xFFFF_FFFF).to_u32())
         out.push_u16_le(p.intensity)
-        let flags = (p.return_number & 0x07) | ((p.num_returns & 0x07) << 3)
-        out.push_byte(flags)
-        out.push_byte(p.classification & 0x1F)
-        out.push_byte(0) // Scan angle rank
-        out.push_byte(0) // User data
-        out.push_u16_le(0) // Point source ID
+        if is_las14 {
+            let flags = (p.return_number & 0x0F) | ((p.num_returns & 0x0F) << 4)
+            out.push_byte(flags)
+            out.push_byte(0) // class flags + scanner channel + scan dir + edge
+            out.push_byte(p.classification)
+            out.push_byte(p.user_data)
+            out.push_u16_le(p.scan_angle_rank.to_u16())
+            out.push_u16_le(p.point_source_id)
+            out.push_u64_le(std.f64.to_bits(p.gps_time ?? 0.0))
+            if point_format == 7 || point_format == 8 || point_format == 10 {
+                out.push_u16_le(p.red)
+                out.push_u16_le(p.green)
+                out.push_u16_le(p.blue)
+            }
+            if point_format == 8 || point_format == 10 {
+                out.push_u16_le(p.nir)
+            }
+            if point_format == 9 || point_format == 10 {
+                for _ in 0..29 { out.push_byte(0) } // Wavepacket14 placeholder
+            }
+        } else {
+            let flags = (p.return_number & 0x07) | ((p.num_returns & 0x07) << 3)
+            out.push_byte(flags)
+            out.push_byte(p.classification & 0x1F)
+            out.push_byte((p.scan_angle_rank & 0xFF).to_u8())
+            out.push_byte(p.user_data)
+            out.push_u16_le(p.point_source_id)
+            if point_format == 1 || point_format == 3 || point_format == 4 || point_format == 5 {
+                out.push_u64_le(std.f64.to_bits(p.gps_time ?? 0.0))
+            }
+            if point_format == 2 || point_format == 3 || point_format == 5 {
+                out.push_u16_le(p.red)
+                out.push_u16_le(p.green)
+                out.push_u16_le(p.blue)
+            }
+            if point_format == 4 || point_format == 5 {
+                for _ in 0..29 { out.push_byte(0) } // Wavepacket13 placeholder
+            }
+        }
+        for k in 0u64..extra_bytes_len.to_u64() {
+            out.push_byte(if k < p.extra_bytes.len() { p.extra_bytes[k] } else { 0 })
+        }
     }
     std.bytes.Bytes.into_vec(move out)
 }

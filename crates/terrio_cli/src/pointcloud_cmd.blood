@@ -1,0 +1,317 @@
+// Point cloud CLI subcommands: `pc-info`, `pc-convert`, `pc-filter`, `pc-grid`, `pc-query`.
+
+namespace terrio_cli
+
+priv fn pc_parse_f64(s: str, flag: str) -> f64 fails { terrio.TerrioError } {
+    let v: Option<f64> = try std.num.parse_f64(s)
+    let .Some(x) = v else {
+        fail terrio.TerrioError.InvalidArgument { message: "invalid numeric value for $flag: $s" }
+    }
+    x
+}
+
+priv fn pc_parse_u64(s: str, flag: str) -> u64 fails { terrio.TerrioError } {
+    let v: Option<u64> = try std.num.parse_u64(s)
+    let .Some(x) = v else {
+        fail terrio.TerrioError.InvalidArgument { message: "invalid integer value for $flag: $s" }
+    }
+    x
+}
+
+priv fn pc_read_cloud(path: str) -> terrio.LasCloud needs { std.sys.Fs } fails { terrio.TerrioError } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: path.clone(), message: "failed to read: $kind" }
+    }
+    let fmt = terrio.detect_format(path, raw.view_of())
+    match fmt {
+        .Las | .Laz => terrio.read_las_bytes(raw.view_of())?
+        .Ply => terrio.parse_ply_bytes(raw.view_of())?
+        .E57 => terrio.parse_e57_bytes(raw.view_of())?
+        _ => fail terrio.TerrioError.Unsupported { feature: "point cloud read for ${terrio.FormatId.name(fmt)}" }
+    }
+}
+
+priv fn pc_write_cloud(path: str, cloud: terrio.LasCloud, point_format: u8) -> u64 needs { std.sys.Fs } fails { terrio.TerrioError } {
+    let low = std.text.ascii_lower_str(path)
+    let out_bytes: Vec<u8> = if low.ends_with(".copc.laz") {
+        let pf = if point_format < 6 { 7u8 } else { point_format }
+        terrio.write_copc_laz_bytes(cloud.points, cloud.header.crs_spec, pf)?
+    } else if low.ends_with(".laz") {
+        terrio.write_laszip_bytes_fmt(cloud.points, cloud.header.crs_spec, point_format, 0, 50000)?
+    } else if low.ends_with(".las") {
+        terrio.write_las_bytes_fmt(cloud.points, cloud.header.crs_spec, point_format, 0)?
+    } else if low.ends_with(".ply") {
+        std.bytes.of_str(terrio.to_ply_ascii(cloud.points))
+    } else if low.ends_with(".e57") {
+        terrio.to_e57_bytes(cloud.points)
+    } else {
+        let layer = terrio.LasCloud.to_vector_layer(cloud, "points")
+        write_any_vector_file(path, layer)?
+        return cloud.points.len()
+    }
+    std.sys.Fs.write(path, out_bytes) catch {
+        std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: path.clone(), message: "failed to write: $kind" }
+    }
+    cloud.points.len()
+}
+
+pub fn format_pc_ext_info(path: str, fmt: terrio.FormatId, byte_size: u64, raw: [u8]) -> str fails { terrio.TerrioError } {
+    let fnm = terrio.FormatId.name(fmt)
+    if fmt is .Ept {
+        let txt = std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => fail terrio.TerrioError.Format { message: "EPT JSON is not valid UTF-8" }
+        }
+        let m = terrio.parse_ept_json(txt)?
+        let crs_s = m.crs_spec ?? "(none)"
+        return "Path:        $path\nFormat:      $fnm\nKind:        PointCloud\nBytes:       $byte_size\nPoints:      ${m.points}\nSpan:        ${m.span}\nDataType:    ${m.data_type}\nCRS:         $crs_s\n"
+    }
+    if fmt is .Vpc {
+        let txt = std.text.from_utf8_slice(raw) catch {
+            std.Malformed { .. } => fail terrio.TerrioError.Format { message: "VPC JSON is not valid UTF-8" }
+        }
+        let cat = terrio.parse_vpc_json(txt)?
+        let total: u64 = 0
+        for t in cat.tiles { total += t.point_count }
+        return "Path:        $path\nFormat:      $fnm\nKind:        PointCloud\nBytes:       $byte_size\nTiles:       ${cat.tiles.len()}\nPoints:      $total\n"
+    }
+    let cloud = match fmt {
+        .Ply => terrio.parse_ply_bytes(raw)?
+        .E57 => terrio.parse_e57_bytes(raw)?
+        _ => terrio.read_las_bytes(raw)?
+    }
+    let h = cloud.header
+    let x0 = fmt_f64_trim(h.min_x, 4); let x1 = fmt_f64_trim(h.max_x, 4)
+    let y0 = fmt_f64_trim(h.min_y, 4); let y1 = fmt_f64_trim(h.max_y, 4)
+    let z0 = fmt_f64_trim(h.min_z, 4); let z1 = fmt_f64_trim(h.max_z, 4)
+    "Path:        $path\nFormat:      $fnm\nKind:        PointCloud\nBytes:       $byte_size\nPoints:      ${h.point_count}\nBounds:      [$x0, $y0, $z0] .. [$x1, $y1, $z1]\n"
+}
+
+pub fn run_pc_info_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Client } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio pc-info <PATH>`")
+        return 2
+    }
+    run_info_cmd(args[0])
+}
+
+pub fn run_pc_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let fmt_opt: Option<u8> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--point-format" && i + 1 < args.len() {
+            let pf = pc_parse_u64(args[i + 1], "--point-format") catch {
+                e => { std.sys.Stdio.eprintln("error: $e"); return 2 }
+            }
+            fmt_opt = .Some(pf.to_u8())
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio pc-convert <SRC> <DST> [--point-format N]`")
+        return 2
+    }
+    let cnt = try {
+        let cloud = pc_read_cloud(pos[0])?
+        let pf = fmt_opt ?? cloud.header.point_format
+        pc_write_cloud(pos[1], cloud, pf)?
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out("Wrote $cnt points to ${pos[1]}\n")
+}
+
+pub fn run_pc_filter_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let bb: Option<terrio.Bounds2> = .None
+    let min_z: Option<f64> = .None
+    let max_z: Option<f64> = .None
+    let cls: Option<u8> = .None
+    let voxel: Option<f64> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--bounds" && i + 4 < args.len() {
+            let b = try {
+                terrio.Bounds2 {
+                    min_x: pc_parse_f64(args[i + 1], "--bounds")?
+                    min_y: pc_parse_f64(args[i + 2], "--bounds")?
+                    max_x: pc_parse_f64(args[i + 3], "--bounds")?
+                    max_y: pc_parse_f64(args[i + 4], "--bounds")?
+                }
+            } catch { e => { std.sys.Stdio.eprintln("error: $e"); return 2 } }
+            bb = .Some(b)
+            i += 5
+        } else if a == "--min-z" && i + 1 < args.len() {
+            min_z = .Some(pc_parse_f64(args[i + 1], "--min-z") catch { e => { std.sys.Stdio.eprintln("error: $e"); return 2 } })
+            i += 2
+        } else if a == "--max-z" && i + 1 < args.len() {
+            max_z = .Some(pc_parse_f64(args[i + 1], "--max-z") catch { e => { std.sys.Stdio.eprintln("error: $e"); return 2 } })
+            i += 2
+        } else if a == "--class" && i + 1 < args.len() {
+            let c = pc_parse_u64(args[i + 1], "--class") catch { e => { std.sys.Stdio.eprintln("error: $e"); return 2 } }
+            cls = .Some(c.to_u8())
+            i += 2
+        } else if a == "--voxel-size" && i + 1 < args.len() {
+            voxel = .Some(pc_parse_f64(args[i + 1], "--voxel-size") catch { e => { std.sys.Stdio.eprintln("error: $e"); return 2 } })
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio pc-filter <SRC> <DST> [--bounds ...] [--min-z Z] [--max-z Z] [--class C] [--voxel-size V]`")
+        return 2
+    }
+    let cnt = try {
+        let cloud = pc_read_cloud(pos[0])?
+        let cls_vec: Vec<u8> = if cls is .Some(cv) { [cv] } else { [] }
+        let spec = terrio.PointFilter {
+            bbox: bb
+            min_z
+            max_z
+            classes: cls_vec
+            voxel_size: voxel
+        }
+        let filtered = terrio.filter_points(cloud.points, spec)
+        let out_cloud = terrio.build_cloud_from_points(filtered, cloud.header.crs_spec)
+        pc_write_cloud(pos[1], out_cloud, cloud.header.point_format)?
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out("Filtered $cnt points to ${pos[1]}\n")
+}
+
+pub fn run_pc_grid_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let res = 1.0
+    let stat_name = "mean"
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--resolution" && i + 1 < args.len() {
+            res = pc_parse_f64(args[i + 1], "--resolution") catch { e => { std.sys.Stdio.eprintln("error: $e"); return 2 } }
+            i += 2
+        } else if a == "--stat" && i + 1 < args.len() {
+            stat_name = args[i + 1].clone()
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio pc-grid <SRC> <DST.tif> [--resolution R] [--stat min|max|mean|idw|count]`")
+        return 2
+    }
+    let stat = match std.text.ascii_lower_str(stat_name) {
+        "min" => terrio.GridMethod.Min
+        "max" => terrio.GridMethod.Max
+        "mean" => terrio.GridMethod.Mean
+        "idw" => terrio.GridMethod.Idw
+        "count" => terrio.GridMethod.Count
+        _ => {
+            std.sys.Stdio.eprintln("error: unknown --stat `$stat_name` (expected min|max|mean|idw|count)")
+            return 2
+        }
+    }
+    let msg = try {
+        let cloud = pc_read_cloud(pos[0])?
+        let raster = terrio.grid_points_to_raster(cloud.points, res, stat, cloud.header.crs_spec)?
+        terrio.write_raster_file(pos[1], raster)?
+        "Gridded ${cloud.points.len()} points to ${raster.width}x${raster.height} raster (${pos[1]})\n"
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(msg)
+}
+
+pub fn run_pc_query_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let bb: Option<terrio.Bounds2> = .None
+    let pt: Option<(f64, f64, f64)> = .None
+    let radius: Option<f64> = .None
+    let knn: Option<u64> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--bounds" && i + 4 < args.len() {
+            let b = try {
+                terrio.Bounds2 {
+                    min_x: pc_parse_f64(args[i + 1], "--bounds")?
+                    min_y: pc_parse_f64(args[i + 2], "--bounds")?
+                    max_x: pc_parse_f64(args[i + 3], "--bounds")?
+                    max_y: pc_parse_f64(args[i + 4], "--bounds")?
+                }
+            } catch { e => { std.sys.Stdio.eprintln("error: $e"); return 2 } }
+            bb = .Some(b)
+            i += 5
+        } else if a == "--point" && i + 3 < args.len() {
+            let p = try {
+                (pc_parse_f64(args[i + 1], "--point")?, pc_parse_f64(args[i + 2], "--point")?, pc_parse_f64(args[i + 3], "--point")?)
+            } catch { e => { std.sys.Stdio.eprintln("error: $e"); return 2 } }
+            pt = .Some(p)
+            i += 4
+        } else if a == "--radius" && i + 1 < args.len() {
+            radius = .Some(pc_parse_f64(args[i + 1], "--radius") catch { e => { std.sys.Stdio.eprintln("error: $e"); return 2 } })
+            i += 2
+        } else if a == "--knn" && i + 1 < args.len() {
+            knn = .Some(pc_parse_u64(args[i + 1], "--knn") catch { e => { std.sys.Stdio.eprintln("error: $e"); return 2 } })
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() != 1 {
+        std.sys.Stdio.eprintln("error: usage `terrio pc-query <SRC> (--bounds MINX MINY MAXX MAXY | --point X Y Z (--radius R | --knn K))`")
+        return 2
+    }
+    let out = try {
+        let raw = std.sys.Fs.read(pos[0]) catch {
+            std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[0].clone(), message: "failed to read: $kind" }
+        }
+        let fmt = terrio.detect_format(pos[0], raw.view_of())
+        if fmt is .Vpc {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail terrio.TerrioError.Format { message: "VPC is not valid UTF-8" }
+            }
+            let cat = terrio.parse_vpc_json(txt)?
+            let .Some(b) = bb else { fail terrio.TerrioError.InvalidArgument { message: "VPC query requires --bounds" } }
+            let hits = terrio.vpc_query_bounds(cat, b)
+            let s = "Matching VPC tiles: ${hits.len()}\n"
+            for t in hits { s.push("  ${t.id}: ${t.href} (${t.point_count} points)\n") }
+            s
+        } else if bb is .Some(b) && (fmt is .Laz) && (try terrio.parse_copc_info(raw.view_of())).ok() is .Some(.Some(_)) {
+            let sub = terrio.read_copc_bbox_bytes(raw.view_of(), b)?
+            "COPC query matched ${sub.points.len()} points\n"
+        } else {
+            let cloud = pc_read_cloud(pos[0])?
+            let tree = terrio.KdTree3D.build(cloud.points)
+            if bb is .Some(b) {
+                let idxs = terrio.KdTree3D.bbox_search(tree, b)
+                "Matched ${idxs.len()} points\n"
+            } else if pt is .Some((cx, cy, cz)) {
+                if radius is .Some(r) {
+                    let idxs = terrio.KdTree3D.radius_search(tree, cx, cy, cz, r)
+                    "Matched ${idxs.len()} points within radius ${fmt_f64_trim(r, 4)}\n"
+                } else if knn is .Some(k) {
+                    let idxs = terrio.KdTree3D.knn_search(tree, cx, cy, cz, k)
+                    "Matched ${idxs.len()} nearest neighbors\n"
+                } else {
+                    fail terrio.TerrioError.InvalidArgument { message: "--point requires --radius or --knn" }
+                }
+            } else {
+                fail terrio.TerrioError.InvalidArgument { message: "provide --bounds or --point with --radius/--knn" }
+            }
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("error: $e"); return 1 }
+    }
+    write_out(out)
+}

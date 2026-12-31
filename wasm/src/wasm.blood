@@ -45,6 +45,10 @@ pub fn format_code(fmt: terrio.FormatId) -> i32 {
         .CityGml => 38
         .Dxf => 39
         .Xlsx => 40
+        .Ply => 41
+        .E57 => 42
+        .Ept => 43
+        .Vpc => 44
         .Unknown => 0
     }
 }

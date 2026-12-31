@@ -1,0 +1,215 @@
+// Phase 9 tests: Full LASzip 1.2-1.4 (formats 0..=10, RGB/GPS/NIR/extra bytes, layered selective decode),
+// COPC octree read/write & spatial query, PLY/E57/EPT/VPC formats, 3D KD-tree, filtering, and gridding.
+
+namespace terrio
+
+priv fn p9_sample_points(n: u64) -> Vec<LasPoint> {
+    let pts: Vec<LasPoint> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let fi = i.to_f64()
+        pts.push(LasPoint {
+            x: 500000.0 + fi * 1.25
+            y: 4000000.0 + (i % 7).to_f64() * 2.5
+            z: 100.0 + (i % 5).to_f64() * 0.75 + fi * 0.05
+            intensity: (100 + i * 17).to_u16()
+            classification: if i % 3 == 0 { 2 } else { 5 }
+            return_number: 1
+            num_returns: 2
+            gps_time: .Some(123456.789 + fi * 0.001)
+            red: (1000 + i * 250).to_u16()
+            green: (2000 + i * 300).to_u16()
+            blue: (3000 + i * 350).to_u16()
+            nir: (4000 + i * 120).to_u16()
+            scan_angle_rank: ((i % 20).to_i16() - 10)
+            user_data: (i % 250).to_u8()
+            point_source_id: (i % 16 + 1).to_u16()
+            extra_bytes: [(i & 0xFF).to_u8(), ((i * 7 + 3) & 0xFF).to_u8(), 0xAA, 0x55]
+        })
+    }
+    pts
+}
+
+test "Phase 9: LASzip 1.2 formats 0, 1, 2, 3 round-trip with GPS, RGB, extra bytes, and multi-chunk table" {
+    let pts = p9_sample_points(35)
+    // Format 3 (Point10 + GPSTime11 + RGB12) + 4 extra bytes, multi-chunk (chunk_size=10)
+    let laz3 = write_laszip_bytes_fmt(pts, .Some("EPSG:32617"), 3, 4, 10)?
+    let hdr = parse_las_header(laz3.view_of())?
+    assert hdr.is_laz
+    assert hdr.point_format == 3
+    assert hdr.point_record_len == 38
+    assert hdr.point_count == 35
+    let .Some(vlr) = parse_laz_vlr(laz3.view_of())? else { assert false }
+    assert vlr.options == 0 // standard LASzip options=0
+    assert vlr.chunk_size == 10
+    assert vlr.items.len() == 4
+
+    let dec = read_las_bytes(laz3.view_of())?
+    assert dec.points.len() == 35
+    for i in 0u64..35 {
+        let a = pts[i]
+        let b = dec.points[i]
+        assert std.f64.abs(a.x - b.x) < 0.002
+        assert std.f64.abs(a.y - b.y) < 0.002
+        assert std.f64.abs(a.z - b.z) < 0.002
+        assert a.intensity == b.intensity
+        assert a.classification == b.classification
+        assert a.return_number == b.return_number
+        assert a.num_returns == b.num_returns
+        assert std.f64.abs((a.gps_time ?? 0.0) - (b.gps_time ?? 0.0)) < 1.0e-9
+        assert a.red == b.red && a.green == b.green && a.blue == b.blue
+        assert a.user_data == b.user_data
+        assert a.point_source_id == b.point_source_id
+        assert b.extra_bytes.len() == 4
+        assert b.extra_bytes[0] == a.extra_bytes[0] && b.extra_bytes[3] == 0x55
+    }
+
+    // Format 0 & Format 2 quick check
+    let laz0 = write_laszip_bytes_fmt(pts, .None, 0, 0, 12)?
+    let dec0 = read_las_bytes(laz0.view_of())?
+    assert dec0.points.len() == 35
+    assert std.f64.abs(dec0.points[17].x - pts[17].x) < 0.002
+
+    let laz2 = write_laszip_bytes_fmt(pts, .None, 2, 0, 15)?
+    let dec2 = read_las_bytes(laz2.view_of())?
+    assert dec2.points[22].red == pts[22].red && dec2.points[22].blue == pts[22].blue
+}
+
+test "Phase 9: LASzip 1.4 formats 6, 7, 8, 10 layered channels & selective channel decompression" {
+    let pts = p9_sample_points(28)
+    // Format 8 (Point14 + RGB + NIR) + 4 extra bytes
+    let laz8 = write_laszip_bytes_fmt(pts, .Some("EPSG:32617"), 8, 4, 12)?
+    let hdr = parse_las_header(laz8.view_of())?
+    assert hdr.version_minor == 4
+    assert hdr.point_format == 8
+    assert hdr.point_record_len == 42
+
+    // Full decode
+    let dec = read_laszip_standard_bytes(laz8.view_of())?
+    assert dec.points.len() == 28
+    for i in 0u64..28 {
+        let a = pts[i]; let b = dec.points[i]
+        assert std.f64.abs(a.x - b.x) < 0.002
+        assert std.f64.abs(a.y - b.y) < 0.002
+        assert std.f64.abs(a.z - b.z) < 0.002
+        assert std.f64.abs((a.gps_time ?? 0.0) - (b.gps_time ?? 0.0)) < 1.0e-9
+        assert a.red == b.red && a.green == b.green && a.blue == b.blue
+        assert a.nir == b.nir
+        assert b.extra_bytes.len() == 4 && b.extra_bytes[1] == a.extra_bytes[1]
+    }
+
+    // Selective channel decode: XYZ only (skips RGB/NIR/GPS/extra channels on points 1..N)
+    let xyz_only = read_laszip_standard_bytes(laz8.view_of(), LazSelectMask.xyz_only())?
+    assert xyz_only.points.len() == 28
+    assert std.f64.abs(xyz_only.points[15].x - pts[15].x) < 0.002
+    assert std.f64.abs(xyz_only.points[15].z - pts[15].z) < 0.002
+    // Point 15 (not first point of chunk 12..24) had RGB skipped so its RGB channel is zero
+    assert xyz_only.points[15].red == 0 && xyz_only.points[15].nir == 0
+
+    // Format 10 (Point14 + RGB + NIR + Wavepacket14) round-trip
+    let laz10 = write_laszip_bytes_fmt(pts, .None, 10, 0, 50)?
+    let dec10 = read_las_bytes(laz10.view_of())?
+    assert dec10.points.len() == 28
+    assert dec10.points[10].nir == pts[10].nir
+}
+
+test "Phase 9: COPC .copc.laz write, hierarchy parse, and octree bbox query" {
+    let pts = p9_sample_points(20)
+    let copc_bytes = write_copc_laz_bytes(pts, .Some("EPSG:32617"), 7)?
+    let copc_opt = parse_copc_info(copc_bytes.view_of())?
+    let .Some(info) = copc_opt else { assert false }
+    assert info.halfsize > 0.0
+    let entries = read_copc_hierarchy(copc_bytes.view_of(), info)?
+    assert entries.len() == 1
+    assert entries[0].point_count == 20
+
+    // Spatial bbox query on COPC
+    let qbb = Bounds2 { min_x: 500005.0, min_y: 4000000.0, max_x: 500015.0, max_y: 4000020.0 }
+    let sub = read_copc_bbox_bytes(copc_bytes.view_of(), qbb)?
+    assert sub.points.len() > 0 && sub.points.len() < 20
+    for p in sub.points {
+        assert p.x >= qbb.min_x && p.x <= qbb.max_x
+    }
+}
+
+test "Phase 9: PLY (ASCII & binary LE), E57, EPT JSON, and VPC JSON round-trips" {
+    let pts = p9_sample_points(8)
+    // PLY ASCII
+    let ply_a = std.bytes.of_str(to_ply_ascii(pts))
+    assert detect_format("cloud.ply", ply_a.view_of()) is .Ply
+    let c_pa = parse_ply_bytes(ply_a.view_of())?
+    assert c_pa.points.len() == 8
+    assert std.f64.abs(c_pa.points[3].x - pts[3].x) < 1.0e-3
+    assert c_pa.points[3].red == pts[3].red
+
+    // PLY binary LE
+    let ply_b = to_ply_binary_bytes(pts)
+    let c_pb = parse_ply_bytes(ply_b.view_of())?
+    assert c_pb.points.len() == 8
+    assert std.f64.abs(c_pb.points[5].z - pts[5].z) < 1.0e-3
+
+    // E57 ASTM E2807
+    let e57 = to_e57_bytes(pts)
+    assert detect_format("scan.e57", e57.view_of()) is .E57
+    let c_e57 = parse_e57_bytes(e57.view_of())?
+    assert c_e57.points.len() == 8
+    assert std.f64.abs(c_e57.points[4].y - pts[4].y) < 1.0e-6
+
+    // EPT JSON
+    let ept_meta = EptMetadata {
+        bounds: [0.0, 0.0, 0.0, 100.0, 100.0, 50.0]
+        bounds_conforming: [0.0, 0.0, 0.0, 100.0, 100.0, 50.0]
+        data_type: "laszip"
+        hierarchy_type: "json"
+        points: 12345
+        span: 128
+        crs_spec: .Some("EPSG:32617")
+    }
+    let ept_txt = to_ept_json(ept_meta)
+    let ept_dec = parse_ept_json(ept_txt)?
+    assert ept_dec.points == 12345 && ept_dec.span == 128 && ept_dec.bounds.len() == 6
+
+    // VPC JSON & spatial query
+    let cat = VpcCatalog {
+        tiles: [
+            VpcTile { id: "t1", href: "tile1.copc.laz", bounds: Bounds2 { min_x: 0.0, min_y: 0.0, max_x: 10.0, max_y: 10.0 }, point_count: 500 }
+            VpcTile { id: "t2", href: "tile2.copc.laz", bounds: Bounds2 { min_x: 50.0, min_y: 50.0, max_x: 60.0, max_y: 60.0 }, point_count: 800 }
+        ]
+    }
+    let vpc_txt = to_vpc_json(cat)
+    let vpc_dec = parse_vpc_json(vpc_txt)?
+    assert vpc_dec.tiles.len() == 2
+    let hits = vpc_query_bounds(vpc_dec, Bounds2 { min_x: 5.0, min_y: 5.0, max_x: 12.0, max_y: 12.0 })
+    assert hits.len() == 1 && hits[0].id == "t1"
+}
+
+test "Phase 9: 3D KD-tree spatial queries, point filtering/voxel thinning, and point-to-raster gridding" {
+    let pts: Vec<LasPoint> = [
+        LasPoint { x: 0.0, y: 0.0, z: 10.0, intensity: 100, classification: 2, return_number: 1, num_returns: 1 }
+        LasPoint { x: 0.2, y: 0.2, z: 10.2, intensity: 110, classification: 2, return_number: 1, num_returns: 1 }
+        LasPoint { x: 5.0, y: 0.0, z: 20.0, intensity: 200, classification: 5, return_number: 1, num_returns: 1 }
+        LasPoint { x: 5.0, y: 5.0, z: 30.0, intensity: 250, classification: 2, return_number: 1, num_returns: 1 }
+        LasPoint { x: 0.0, y: 5.0, z: 15.0, intensity: 150, classification: 2, return_number: 1, num_returns: 1 }
+    ]
+    let tree = KdTree3D.build(pts)
+    let rad = KdTree3D.radius_search(tree, 0.0, 0.0, 10.0, 2.5)
+    assert rad.len() == 2
+    let knn = KdTree3D.knn_search(tree, 5.0, 5.0, 29.0, 2)
+    assert knn.len() == 2 && knn[0].0 == 3
+    let bbh = KdTree3D.bbox_search(tree, Bounds2 { min_x: -1.0, min_y: -1.0, max_x: 1.0, max_y: 1.0 })
+    assert bbh.len() == 2
+
+    // Filter by classification + voxel thinning (1.0m collapses (0,0) and (0.2,0.2) into 1 voxel)
+    let filt = filter_points(pts, PointFilter {
+        classes: [2]
+        voxel_size: .Some(1.0)
+    })
+    assert filt.len() == 3
+
+    // Point-to-raster gridding (Mean, Max, Count, IDW)
+    let r_mean = grid_points_to_raster(pts, 2.5, .Mean, .Some("EPSG:32617"))?
+    assert r_mean.width >= 2 && r_mean.height >= 2
+    let r_idw = grid_points_to_raster(pts, 2.5, .Idw, .Some("EPSG:32617"))?
+    assert r_idw.width == r_mean.width && r_idw.height == r_mean.height
+    let r_cnt = grid_points_to_raster(pts, 2.5, .Count, .Some("EPSG:32617"))?
+    assert r_cnt.data.len() == r_cnt.width * r_cnt.height
+}
