@@ -1050,6 +1050,7 @@ pub fn read_laz_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
         let chunk_pts = std.num.min(cs, rem_pts)
         let decoded = laz_decompress_chunk_pt0(b[cur_pos..(cur_pos + cbytes_len)], chunk_pts)?
         for rp in decoded {
+            let sa_i16 = if rp.scan_angle >= 128 { rp.scan_angle.to_i16() - 256 } else { rp.scan_angle.to_i16() }
             pts.push(LasPoint {
                 x: rp.x.to_f64() * hdr.scale_x + hdr.offset_x
                 y: rp.y.to_f64() * hdr.scale_y + hdr.offset_y
@@ -1058,6 +1059,9 @@ pub fn read_laz_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
                 classification: rp.cls & 0x1F
                 return_number: rp.flags & 0x07
                 num_returns: (rp.flags >> 3) & 0x07
+                scan_angle_rank: sa_i16
+                user_data: rp.user_data
+                point_source_id: rp.point_source_id
             })
         }
         cur_pos += cbytes_len

@@ -213,3 +213,46 @@ test "Phase 9: 3D KD-tree spatial queries, point filtering/voxel thinning, and p
     let r_cnt = grid_points_to_raster(pts, 2.5, .Count, .Some("EPSG:32617"))?
     assert r_cnt.data.len() == r_cnt.width * r_cnt.height
 }
+
+test "Audit Batch 4: point cloud parser hardening and LAZ attribute fidelity" {
+    // 1. Binary PLY claiming 100M vertices on tiny buffer must fail cleanly
+    let bad_ply = "ply\nformat binary_little_endian 1.0\nelement vertex 100000000\nproperty float x\nproperty float y\nproperty float z\nend_header\nAAAA"
+    assert (try parse_ply_bytes(std.bytes.of_str(bad_ply).view_of())) is .Err(_)
+
+    // 2. E57 with xml_off + xml_len u64 overflow must fail cleanly
+    let bad_e57: Vec<u8> = Vec.filled(64, 0)
+    bad_e57[0] = 'A'; bad_e57[1] = 'S'; bad_e57[2] = 'T'; bad_e57[3] = 'M'
+    // xml_off = u64::MAX - 5 at bytes 24..32, xml_len = 10 at bytes 32..40
+    bad_e57[24] = 0xFA
+    for k in 25u64..32 { bad_e57[k] = 0xFF }
+    bad_e57[32] = 10
+    assert (try parse_e57_bytes(bad_e57.view_of())) is .Err(_)
+
+    // 3. grid_points_to_raster rejects NaN coordinates and huge grid extent
+    let nan_pts: Vec<LasPoint> = [LasPoint { x: std.f64.NAN, y: 0.0, z: 1.0, intensity: 0, classification: 0, return_number: 1, num_returns: 1 }]
+    assert (try grid_points_to_raster(nan_pts, 1.0, .Mean, .None)) is .Err(_)
+    let huge_pts: Vec<LasPoint> = [
+        LasPoint { x: 0.0, y: 0.0, z: 1.0, intensity: 0, classification: 0, return_number: 1, num_returns: 1 }
+        LasPoint { x: 1.0e8, y: 1.0e8, z: 2.0, intensity: 0, classification: 0, return_number: 1, num_returns: 1 }
+    ]
+    assert (try grid_points_to_raster(huge_pts, 1.0, .Mean, .None)) is .Err(_)
+
+    // 4. LAS format 6 with record_len 20 (< base 30) must fail cleanly
+    let ok_pts: Vec<LasPoint> = [LasPoint {
+        x: 10.0, y: 20.0, z: 30.0
+        intensity: 500, classification: 2, return_number: 1, num_returns: 1
+        scan_angle_rank: -15, user_data: 77, point_source_id: 1234
+    }]
+    let las_b = write_las_bytes(ok_pts, .None)?
+    let bad_las = las_b.clone()
+    bad_las[104] = 6 // point format 6 requires rec_len >= 30, header still has 20
+    assert (try read_las_bytes(bad_las.view_of())) is .Err(_)
+
+    // 5. LAZ pt0 round-trip preserves scan_angle_rank, user_data, point_source_id
+    let laz_b = write_laz_bytes(ok_pts, .None, 10)?
+    let laz_dec = read_laz_bytes(laz_b.view_of())?
+    assert laz_dec.points.len() == 1
+    assert laz_dec.points[0].scan_angle_rank == -15
+    assert laz_dec.points[0].user_data == 77
+    assert laz_dec.points[0].point_source_id == 1234
+}

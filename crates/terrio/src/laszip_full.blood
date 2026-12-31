@@ -599,6 +599,8 @@ priv fn laz14_compress_layered_chunk(raw_pts: [u8], count: u64, point_format: u8
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv const LAZ_MAX_DECODED_BYTES: u64 = 134_217_728
+
 @overflow(wrap)
 priv fn laz14_decompress_layered_chunk(
     chunk: [u8],
@@ -608,11 +610,14 @@ priv fn laz14_decompress_layered_chunk(
     mask: LazSelectMask,
 ) -> Vec<u8> fails { TerrioError } {
     if count == 0 { return [] }
+    if rec_len < 30 || count > LAZ_MAX_POINTS || count > LAZ_MAX_DECODED_BYTES / rec_len {
+        fail TerrioError.Format { message: "LASzip 1.4 chunk record length or point count invalid" }
+    }
     if chunk.len() < rec_len { fail TerrioError.Format { message: "LASzip 1.4 chunk truncated at first point" } }
     let out: Vec<u8> = Vec.filled(count * rec_len, 0)
     for k in 0u64..rec_len { out[k] = chunk[k] }
     if count == 1 { return out }
-    if chunk.len() < rec_len + 24 { fail TerrioError.Format { message: "LASzip 1.4 layered chunk header truncated" } }
+    if chunk.len() - rec_len < 24 { fail TerrioError.Format { message: "LASzip 1.4 layered chunk header truncated" } }
 
     let s_xyz = lc_u32(chunk, rec_len).to_u64()
     let s_attr = lc_u32(chunk, rec_len + 4).to_u64()
@@ -622,12 +627,23 @@ priv fn laz14_decompress_layered_chunk(
     let s_extra = lc_u32(chunk, rec_len + 20).to_u64()
 
     let o_xyz = rec_len + 24
+    let rem = chunk.len() - o_xyz
+    if s_xyz > rem { fail TerrioError.Format { message: "LASzip 1.4 layered chunk payloads truncated" } }
+    rem -= s_xyz
     let o_attr = o_xyz + s_xyz
+    if s_attr > rem { fail TerrioError.Format { message: "LASzip 1.4 layered chunk payloads truncated" } }
+    rem -= s_attr
     let o_gps = o_attr + s_attr
+    if s_gps > rem { fail TerrioError.Format { message: "LASzip 1.4 layered chunk payloads truncated" } }
+    rem -= s_gps
     let o_rgb = o_gps + s_gps
+    if s_rgb > rem { fail TerrioError.Format { message: "LASzip 1.4 layered chunk payloads truncated" } }
+    rem -= s_rgb
     let o_nir = o_rgb + s_rgb
+    if s_nir > rem { fail TerrioError.Format { message: "LASzip 1.4 layered chunk payloads truncated" } }
+    rem -= s_nir
     let o_extra = o_nir + s_nir
-    if o_extra + s_extra > chunk.len() {
+    if s_extra > rem {
         fail TerrioError.Format { message: "LASzip 1.4 layered chunk payloads truncated" }
     }
 
@@ -720,6 +736,9 @@ priv fn laz14_decompress_layered_chunk(
 /// Decode a standard LASzip 1.2 (Point10 v2 + optional GPSTime11 + RGB12 + Byte) chunk.
 priv fn laz12_decompress_chunk(chunk: [u8], count: u64, items: Vec<LazItem>, rec_len: u64) -> Vec<u8> fails { TerrioError } {
     if count == 0 { return [] }
+    if rec_len < 20 || count > LAZ_MAX_POINTS || count > LAZ_MAX_DECODED_BYTES / rec_len {
+        fail TerrioError.Format { message: "LASzip 1.2 chunk record length or point count invalid" }
+    }
     if chunk.len() < rec_len { fail TerrioError.Format { message: "LASzip 1.2 chunk truncated at first point" } }
     let out: Vec<u8> = Vec.with_capacity(count * rec_len)
     for k in 0u64..rec_len { out.push(chunk[k]) }
@@ -733,11 +752,17 @@ priv fn laz12_decompress_chunk(chunk: [u8], count: u64, items: Vec<LazItem>, rec
     let off: u64 = 0
     for it in items {
         let sz = it.item_size.to_u64()
+        if off > chunk.len() || sz > chunk.len() - off {
+            fail TerrioError.Format { message: "LASzip 1.2 item exceeds chunk length" }
+        }
         if it.item_type == 6 {
+            if sz < 20 { fail TerrioError.Format { message: "LASzip Point10 item size $sz < 20" } }
             pt10_v.push(pt10_v2_new(chunk[off..(off + sz)], false))
         } else if it.item_type == 7 {
+            if sz < 8 { fail TerrioError.Format { message: "LASzip GPSTime11 item size $sz < 8" } }
             gps_v.push(gps11_new(chunk[off..(off + sz)], false))
         } else if it.item_type == 8 {
+            if sz < 6 { fail TerrioError.Format { message: "LASzip RGB12 item size $sz < 6" } }
             rgb_v.push(rgb12_new(chunk[off..(off + sz)], false))
         } else {
             eb_v.push(laz_bytes_new(chunk[off..(off + sz)], false))
@@ -977,19 +1002,31 @@ pub fn write_laszip_bytes_fmt(
 pub fn read_laszip_standard_bytes(b: [u8], mask: LazSelectMask = LazSelectMask.all()) -> LasCloud fails { TerrioError } {
     let hdr = parse_las_header(b)?
     if !hdr.is_laz { return read_las_bytes(b)? }
+    if hdr.point_count > LAZ_MAX_POINTS {
+        fail TerrioError.Format { message: "LAZ point count ${hdr.point_count} exceeds safety limit ($LAZ_MAX_POINTS)" }
+    }
     let .Some(vlr) = parse_laz_vlr(b)? else {
         fail TerrioError.Format { message: "LAZ missing LASzip VLR (22204)" }
     }
     let p_off = hdr.offset_to_points.to_u64()
-    if p_off + 8 > b.len() { fail TerrioError.Format { message: "LAZ missing chunk table offset" } }
+    if p_off < hdr.header_size.to_u64() || p_off > b.len() || b.len() - p_off < 8 {
+        fail TerrioError.Format { message: "LAZ offset_to_points out of bounds" }
+    }
     let ct_off_i = lc_i64(b, p_off)
-    if ct_off_i < 0 || ct_off_i.to_u64() + 8 > b.len() {
+    if ct_off_i < 0 || ct_off_i.to_u64() > b.len() || b.len() - ct_off_i.to_u64() < 8 {
         fail TerrioError.Format { message: "LAZ chunk table offset out of bounds" }
     }
     let is_var = vlr.chunk_size == 0xFFFF_FFFF || vlr.chunk_size == 0
     let (var_counts, chunk_sizes) = decode_laszip_chunk_table(b, ct_off_i.to_u64(), is_var)?
     let rec_len = hdr.point_record_len.to_u64()
     let is_las14 = hdr.point_format >= 6 || vlr.compressor == 3
+    let min_rec = if is_las14 { std.num.max(30u64, las_base_record_len(hdr.point_format)) } else { las_base_record_len(hdr.point_format) }
+    if rec_len < min_rec {
+        fail TerrioError.Format { message: "LAZ point record length $rec_len too small (need >= $min_rec)" }
+    }
+    if hdr.point_count > LAZ_MAX_DECODED_BYTES / rec_len {
+        fail TerrioError.Format { message: "LAZ decoded point buffer exceeds safety limit" }
+    }
 
     // Reconstruct raw uncompressed LAS bytes and decode via `read_las_bytes`
     let raw_all = std.bytes.Bytes.with_capacity(p_off + hdr.point_count * rec_len)
@@ -1001,7 +1038,8 @@ pub fn read_laszip_standard_bytes(b: [u8], mask: LazSelectMask = LazSelectMask.a
     for ci in 0u64..chunk_sizes.len() {
         let csz = chunk_sizes[ci]
         if csz > b.len() - cur { fail TerrioError.Format { message: "LASzip chunk $ci truncated" } }
-        let cnt = if is_var && ci < var_counts.len() { var_counts[ci] } else { std.num.min(fixed_cs, rem) }
+        let raw_cnt = if is_var && ci < var_counts.len() { var_counts[ci] } else { std.num.min(fixed_cs, rem) }
+        let cnt = std.num.min(raw_cnt, rem)
         let dec_raw = if is_las14 {
             laz14_decompress_layered_chunk(b[cur..(cur + csz)], cnt, hdr.point_format, rec_len, mask)?
         } else {
@@ -1009,7 +1047,7 @@ pub fn read_laszip_standard_bytes(b: [u8], mask: LazSelectMask = LazSelectMask.a
         }
         raw_all.push_bytes(dec_raw.view_of())
         cur += csz
-        rem = if rem > cnt { rem - cnt } else { 0 }
+        rem -= cnt
     }
     let las_buf = std.bytes.Bytes.into_vec(move raw_all)
     las_buf[104] = hdr.point_format // clear LAZ compression flag for read_las_bytes
@@ -1020,7 +1058,8 @@ pub fn read_laszip_standard_bytes(b: [u8], mask: LazSelectMask = LazSelectMask.a
 /// LASzip VLR (22204), layered octree chunks, and COPC hierarchy EVLR (1000).
 pub fn write_copc_laz_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>, point_format: u8 = 7) -> Vec<u8> fails { TerrioError } {
     let pf = if point_format < 6 { 7u8 } else { point_format }
-    let base_laz = write_laszip_bytes_fmt(pts, crs_spec, pf, 0, 50000)?
+    let root_cs = std.num.max(1u32, pts.len().to_u32())
+    let base_laz = write_laszip_bytes_fmt(pts, crs_spec, pf, 0, root_cs)?
     let hdr = parse_las_header(base_laz.view_of())?
     let cx = 0.5 * (hdr.min_x + hdr.max_x)
     let cy = 0.5 * (hdr.min_y + hdr.max_y)
@@ -1104,7 +1143,15 @@ pub fn read_copc_bbox_bytes(
     let entries = read_copc_hierarchy(b, copc)?
     let rec_len = hdr.point_record_len.to_u64()
     let p_off = hdr.offset_to_points.to_u64()
+    if p_off < hdr.header_size.to_u64() || p_off > b.len() {
+        fail TerrioError.Format { message: "COPC offset_to_points out of bounds" }
+    }
+    let min_rec = std.num.max(30u64, las_base_record_len(hdr.point_format))
+    if rec_len < min_rec {
+        fail TerrioError.Format { message: "COPC point record length $rec_len too small (need >= $min_rec)" }
+    }
     let kept: Vec<LasPoint> = []
+    let decoded_total: u64 = 0
     let min_x = copc.center_x - copc.halfsize
     let min_y = copc.center_y - copc.halfsize
     let cube = 2.0 * copc.halfsize
@@ -1119,6 +1166,10 @@ pub fn read_copc_bbox_bytes(
         let off = e.offset
         let sz = e.byte_size.to_u64()
         let cnt = e.point_count.to_u64()
+        if cnt > LAZ_MAX_POINTS - decoded_total {
+            fail TerrioError.Format { message: "COPC cumulative point count exceeds safety limit ($LAZ_MAX_POINTS)" }
+        }
+        decoded_total += cnt
         if off > b.len() || sz > b.len() - off { continue }
         let dec_raw = laz14_decompress_layered_chunk(b[off..(off + sz)], cnt, hdr.point_format, rec_len, mask)?
         // Wrap decoded chunk in a minimal temporary LAS 1.4 buffer to reuse `read_las_bytes`

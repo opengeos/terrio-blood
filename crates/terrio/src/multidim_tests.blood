@@ -186,3 +186,88 @@ test "Phase 10: Hyperspectral ENVI cube read/write, wavelength subset, profile, 
         assert std.f64.abs(ndvi.data[0] - (0.32 / 0.48)) < 1.0e-4
     }
 }
+
+test "Audit Batch 4: multidim, Zarr, HDF5/HDF4, GRIB2, and hyperspectral hardening" {
+    // 1. Zarr v2 path-traversal dimension_separator must be rejected
+    let bad_z2 = "{\"zarr_format\":2,\"shape\":[4,4],\"chunks\":[2,2],\"dtype\":\"<f4\",\"compressor\":null,\"dimension_separator\":\"/../../etc/\"}"
+    assert (try parse_zarr_v2_meta(bad_z2)) is .Err(_)
+
+    // 2. Blosc i32::MIN block length must fail cleanly instead of trapping on negation
+    let bad_blosc: Vec<u8> = Vec.filled(28, 0)
+    bad_blosc[0] = 2; bad_blosc[1] = 1; bad_blosc[2] = 0; bad_blosc[3] = 4 // ver, verlz, flags, typesize=4
+    bad_blosc[4] = 8 // nbytes = 8
+    bad_blosc[8] = 8 // blocksize = 8
+    bad_blosc[12] = 28 // cbytes = 28
+    bad_blosc[16] = 20 // bstart[0] = 20
+    bad_blosc[20] = 0x00; bad_blosc[21] = 0x00; bad_blosc[22] = 0x00; bad_blosc[23] = 0x80 // blen_i = i32::MIN
+    assert (try zarr_blosc_decompress(bad_blosc.view_of(), 1024)) is .Err(_)
+
+    // 3. Zarr v3 shard n_inner overflow must fail cleanly
+    let tiny_shard: Vec<u8> = [0, 0, 0, 0]
+    assert (try decode_zarr_shard(tiny_shard.view_of(), 0x1000_0000_0000_0000)) is .Err(_)
+
+    // 4. MdArray.slice huge step must not overflow, and md_total_elems rejects [0, huge]
+    let small_arr = MdArray {
+        name: "a"
+        dims: [MdDim { name: "x", size: 4 }]
+        dtype: .F32
+        data: [1.0, 2.0, 3.0, 4.0]
+        nodata: .None
+        attrs: []
+    }
+    let sl = MdArray.slice(small_arr, [(0, 4, 0xFFFF_FFFF_FFFF_FFFF)])?
+    assert sl.data.len() == 1 && sl.data[0] == 1.0
+    assert (try md_total_elems([0, 0xFFFF_FFFF_FFFF_FFFF])) is .Err(_)
+
+    // 5. write_zarr_nd rejects zero chunk dimension
+    provide { std.sys.MemFs } {
+        assert (try write_zarr_nd("/audit_b4_z0", small_arr, [0], "none")) is .Err(_)
+    }
+
+    // 6. HDF5 root_addr overflow must fail cleanly
+    let bad_h5: Vec<u8> = Vec.filled(48, 0)
+    bad_h5[0] = 0x89; bad_h5[1] = 'H'; bad_h5[2] = 'D'; bad_h5[3] = 'F'
+    bad_h5[8] = 2
+    for k in 36u64..44 { bad_h5[k] = 0xFF } // root_addr = u64::MAX
+    assert (try read_hdf5_bytes(bad_h5.view_of())) is .Err(_)
+
+    // 7. HDF4 cyclic DDH next pointer (4 -> 4) must terminate cleanly
+    let cyc_h4: Vec<u8> = [0x0E, 0x03, 0x13, 0x01, 0, 0, 0, 0, 0, 4]
+    let h4_g = read_hdf4_bytes(cyc_h4.view_of())?
+    assert h4_g.arrays.len() == 0
+
+    // 8. GRIB2 negative lat/lon uses WMO 32-bit sign-magnitude (bit 31 set, magnitude in bits 0..30)
+    let g_arr = MdArray {
+        name: "t"
+        dims: [MdDim { name: "lat", size: 2 }, MdDim { name: "lon", size: 2 }]
+        dtype: .F32
+        data: [10.0, 20.0, 30.0, 40.0]
+        nodata: .None
+        attrs: []
+    }
+    let g_bb = Bounds2.new(-10.0, -20.0, 5.0, -5.0)?
+    let grib = write_grib2_bytes(g_arr, g_bb, 16)?
+    // Section 0 (16) + Section 1 (21) = 37; Section 3 starts at 37; La1 is at 37 + 46 = 83
+    // La1 = -5.0 deg = -5_000_000 -> WMO sign-magnitude = 0x80000000 | 5_000_000 = 0x804C4B40
+    assert grib[83] == 0x80 && grib[84] == 0x4C && grib[85] == 0x4B && grib[86] == 0x40
+    let (g_dec, g_bb_dec) = read_grib2_bytes(grib.view_of())?
+    assert g_dec.arrays.len() == 1
+    assert std.f64.abs(g_bb_dec.min_x - (-10.0)) < 1.0e-5
+    assert std.f64.abs(g_bb_dec.max_y - (-5.0)) < 1.0e-5
+
+    // 9. Hyperspectral index propagates source nodata and clamps extra wavelengths
+    let gt = GeoTransform.north_up(0.0, 2.0, 1.0, 1.0)?
+    let hs_r = make_driver_raster(2, 1, 2, .F32, gt, .None, .Some(-999.0), [-999.0, 0.1, -999.0, 0.5])
+    let hs_cube = HyperspectralCube {
+        raster: hs_r
+        wavelengths_nm: [660.0, 860.0, 999.0, 1200.0] // extra wavelengths beyond band_count=2
+        fwhm_nm: []
+        bad_bands: [false, false]
+        wavelength_units: "Nanometers"
+        sensor: "test"
+    }
+    assert hs_nearest_band(hs_cube, 1200.0)? == 1
+    let ndvi_nd = hs_spectral_index(hs_cube, "ndvi")?
+    assert ndvi_nd.data[0] == -9999.0
+    assert std.f64.abs(ndvi_nd.data[1] - (0.4 / 0.6)) < 1.0e-4
+}

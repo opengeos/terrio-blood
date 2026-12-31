@@ -388,10 +388,16 @@ pub fn read_netcdf_var_f64(b: [u8], nc: NetCdfFile, var_name: str) -> Vec<f64> f
             }
             per_rec *= v.shape[di]
         }
+        if nc.num_recs == 0 || per_rec == 0 {
+            return out
+        }
+        if nc.num_recs > 1 && nc.rec_size == 0 {
+            fail TerrioError.Format { message: "NetCDF record variable `$var_name` has zero record stride for ${nc.num_recs} records" }
+        }
         if per_rec > avail / esz {
             fail TerrioError.Format { message: "NetCDF record variable `$var_name` truncated" }
         }
-        if nc.num_recs > 0 && nc.rec_size > 0 && (nc.num_recs - 1) > (avail - per_rec * esz) / nc.rec_size {
+        if nc.num_recs > 1 && (nc.num_recs - 1) > (avail - per_rec * esz) / nc.rec_size {
             fail TerrioError.Format { message: "NetCDF record stride exceeds file length" }
         }
         for r in 0u64..nc.num_recs {

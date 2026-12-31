@@ -240,19 +240,19 @@ pub fn read_las_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
     if hdr.is_laz {
         return read_laz_bytes(b)?
     }
+    let pf = hdr.point_format
+    let base_len = las_base_record_len(pf)
     let rec_len = hdr.point_record_len.to_u64()
-    if rec_len < 20 {
-        fail TerrioError.Format { message: "LAS point record length too small: $rec_len" }
+    if rec_len < base_len {
+        fail TerrioError.Format { message: "LAS point record length $rec_len smaller than format $pf base length $base_len" }
     }
     if hdr.point_count > 10_000_000 {
         fail TerrioError.Format { message: "LAS point count exceeds in-memory cap" }
     }
     let start = hdr.offset_to_points.to_u64()
-    if start > b.len() || hdr.point_count * rec_len > b.len() - start {
+    if start > b.len() || hdr.point_count > (b.len() - start) / rec_len {
         fail TerrioError.Format { message: "LAS point records truncated" }
     }
-    let pf = hdr.point_format
-    let base_len = las_base_record_len(pf)
     let pts: Vec<LasPoint> = Vec.with_capacity(hdr.point_count)
     for i in 0u64..hdr.point_count {
         let p = start + i * rec_len

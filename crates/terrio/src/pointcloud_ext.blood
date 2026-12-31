@@ -9,6 +9,19 @@ namespace terrio
 // 1. PLY (Stanford Polygon File Format: ASCII and Binary Little-Endian)
 // ============================================================================
 
+priv const PC_MAX_POINTS: u64 = 10_000_000
+priv const PC_MAX_GRID_PIXELS: u64 = 16_777_216
+
+priv fn ply_prop_byte_size(pt: str) -> u64 fails { TerrioError } {
+    match pt {
+        "uchar" | "uint8" | "char" | "int8" => 1
+        "ushort" | "uint16" | "short" | "int16" => 2
+        "float" | "float32" | "uint" | "uint32" | "int" | "int32" => 4
+        "double" | "float64" => 8
+        _ => fail TerrioError.Unsupported { feature: "PLY binary property type `$pt`" }
+    }
+}
+
 /// Parse an ASCII or binary little-endian `.ply` point cloud into a `LasCloud`.
 pub fn parse_ply_bytes(raw: [u8]) -> LasCloud fails { TerrioError } {
     // Locate `end_header\n` (or `\r\n`)
@@ -64,7 +77,20 @@ pub fn parse_ply_bytes(raw: [u8]) -> LasCloud fails { TerrioError } {
         }
     }
 
-    let pts: Vec<LasPoint> = Vec.with_capacity(n_verts)
+    if n_verts > PC_MAX_POINTS {
+        fail TerrioError.Format { message: "PLY vertex count $n_verts exceeds safety limit ($PC_MAX_POINTS)" }
+    }
+    if is_binary_le {
+        let vertex_stride: u64 = 0
+        for pt in prop_types {
+            vertex_stride += ply_prop_byte_size(pt)?
+        }
+        if n_verts > 0 && (vertex_stride == 0 || n_verts > (raw.len() - data_start) / vertex_stride) {
+            fail TerrioError.Format { message: "binary PLY buffer truncated for $n_verts vertices" }
+        }
+    }
+
+    let pts: Vec<LasPoint> = Vec.with_capacity(std.num.min(n_verts, 65_536))
     if is_binary_le {
         let pos = data_start
         for _ in 0u64..n_verts {
@@ -205,15 +231,17 @@ pub fn parse_e57_bytes(raw: [u8]) -> LasCloud fails { TerrioError } {
     }
     let xml_off = rd_u64_le(raw, 24)
     let xml_len = rd_u64_le(raw, 32)
-    if xml_off + xml_len > raw.len() {
+    if xml_off > raw.len() || xml_len > raw.len() - xml_off {
         fail TerrioError.Format { message: "E57 XML section out of bounds" }
     }
     let pts: Vec<LasPoint> = []
-    if 48 + 16 <= xml_off && raw[48] == 1 {
+    if xml_off >= 64 && raw[48] == 1 {
         let count = rd_u64_le(raw, 56)
+        if count > PC_MAX_POINTS || count > (xml_off - 64) / 32 {
+            fail TerrioError.Format { message: "E57 point count $count exceeds section bounds" }
+        }
         let p = 64u64
         for _ in 0u64..count {
-            if p + 32 > xml_off { break }
             let x = rd_f64_le(raw, p)
             let y = rd_f64_le(raw, p + 8)
             let z = rd_f64_le(raw, p + 16)
@@ -599,11 +627,22 @@ pub fn grid_points_to_raster(
     let min_x = std.f64.INFINITY; let max_x = std.f64.NEG_INFINITY
     let min_y = std.f64.INFINITY; let max_y = std.f64.NEG_INFINITY
     for p in pts {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) {
+            fail TerrioError.InvalidArgument { message: "point cloud contains non-finite coordinates" }
+        }
         if p.x < min_x { min_x = p.x }; if p.x > max_x { max_x = p.x }
         if p.y < min_y { min_y = p.y }; if p.y > max_y { max_y = p.y }
     }
-    let w = std.f64.max(1.0, std.f64.ceil((max_x - min_x) / resolution)).to_u64()
-    let h = std.f64.max(1.0, std.f64.ceil((max_y - min_y) / resolution)).to_u64()
+    let wf = std.f64.max(1.0, std.f64.ceil((max_x - min_x) / resolution))
+    let hf = std.f64.max(1.0, std.f64.ceil((max_y - min_y) / resolution))
+    if !std.f64.is_finite(wf) || !std.f64.is_finite(hf) || wf > PC_MAX_GRID_PIXELS.to_f64() || hf > PC_MAX_GRID_PIXELS.to_f64() {
+        fail TerrioError.InvalidArgument { message: "point grid dimensions exceed safety limit" }
+    }
+    let w = wf.to_u64()
+    let h = hf.to_u64()
+    if w > PC_MAX_GRID_PIXELS / h {
+        fail TerrioError.InvalidArgument { message: "point grid pixel count (${w}x${h}) exceeds safety limit ($PC_MAX_GRID_PIXELS)" }
+    }
     let n = w * h
     let nd = -9999.0
     let gt = GeoTransform.north_up(min_x, min_y + h.to_f64() * resolution, resolution, resolution)?
