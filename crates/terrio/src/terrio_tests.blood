@@ -128,4 +128,9 @@ test "CRS point, bounds, raster bounds, and VectorLayer reprojection via terrio_
     let .Some(b) = VectorLayer.bounds(l93) else { assert false; return }
     assert_near(b.min_x, 652469.0227091359, 1e-3)
     assert_near(b.min_y, 6862035.259420079, 1e-3)
+
+    // Geographic latitude domain check: 80 deg succeeds, 100 deg fails.
+    let lat80 = reproject_point("EPSG:4326", "EPSG:3857", Point2 { x: 0.0, y: 80.0 })?
+    assert std.f64.is_finite(lat80.y) && lat80.y > 0.0
+    assert (try reproject_point("EPSG:4326", "EPSG:3857", Point2 { x: 0.0, y: 100.0 })).is_err()
 }

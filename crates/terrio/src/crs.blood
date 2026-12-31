@@ -20,9 +20,25 @@ pub fn make_transform(src_spec: str, dst_spec: str) -> terrio_crs.Transform fail
     }
 }
 
+/// Validate input coordinates for `tf`: checks finiteness and, for geographic source CRSs,
+/// rejects latitudes outside `[-90, 90]` degrees (respecting angular unit `to_deg` and axis order).
+pub fn validate_crs_coord(tf: terrio_crs.Transform, x: f64, y: f64) fails { TerrioError } {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        fail TerrioError.Crs { message: "coordinates must be finite" }
+    }
+    if tf.src.is_geographic {
+        let lat_raw = if !tf.always_xy && tf.src.north_east_axes { x } else { y }
+        let lat_deg = lat_raw * tf.src.to_deg
+        if std.f64.abs(lat_deg) > 90.0 {
+            fail TerrioError.Crs { message: "geographic latitude out of domain [-90, 90] degrees" }
+        }
+    }
+}
+
 /// Reproject a single 2D point from `src_spec` to `dst_spec`.
 pub fn reproject_point(src_spec: str, dst_spec: str, p: Point2) -> Point2 fails { TerrioError } {
     let tf = make_transform(src_spec, dst_spec)?
+    validate_crs_coord(tf, p.x, p.y)?
     let out = terrio_crs.Transform.transform_2d(tf, p.x, p.y) catch {
         e => fail map_crs_err(e)
     }
@@ -40,6 +56,7 @@ pub fn reproject_bounds(src_spec: str, dst_spec: str, b: Bounds2) -> Bounds2 fai
 }
 
 priv fn reproject_pt(tf: terrio_crs.Transform, p: Point2) -> Point2 fails { TerrioError } {
+    validate_crs_coord(tf, p.x, p.y)?
     let out = terrio_crs.Transform.transform_2d(tf, p.x, p.y) catch {
         e => fail map_crs_err(e)
     }
@@ -54,7 +71,8 @@ priv fn reproject_pts(tf: terrio_crs.Transform, pts: Vec<Point2>) -> Vec<Point2>
     out
 }
 
-/// Reproject a 2D `Geometry` using an existing `terrio_crs.Transform`.
+/// Reproject a 2D `Geometry` vertex-by-vertex using an existing `terrio_crs.Transform`.
+/// Edges are not densified; use `reproject_bounds` for edge-densified bounding boxes.
 pub fn reproject_geometry(tf: terrio_crs.Transform, g: Geometry) -> Geometry fails { TerrioError } {
     match g {
         .Point(p) => .Point(reproject_pt(tf, p)?)
