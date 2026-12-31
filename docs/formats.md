@@ -6,7 +6,7 @@
 
 | Category | Format | Read | Write | Notes |
 | --- | --- | :---: | :---: | --- |
-| **Raster** | GeoTIFF (Classic 42 & BigTIFF 43) | Yes | Yes | Little/big endian, stripped and tiled, chunky and planar, Uncompressed/DEFLATE/LZW/ZSTD/PackBits, predictors 1/2/3, GeoKeys, nodata |
+| **Raster** | GeoTIFF (Classic 42 & BigTIFF 43) | Yes | Yes | Little/big endian, stripped and tiled, chunky and planar, Uncompressed/DEFLATE/LZW/ZSTD/PackBits/JPEG/WebP, predictors 1/2/3, ColorMap, RAT/histograms, GeoKeys, nodata, streaming (`--streaming`) |
 | **Raster** | Cloud-Optimized GeoTIFF (COG) | Yes | Yes | Layout validator (`terrio cog validate`), overview pyramids, internal masks, and tiled COG writer |
 | **Raster** | MBTiles (`.mbtiles`) | Yes | No | SQLite tile archive metadata, tile count, zoom range, and bounds via `bsqlite` |
 | **Vector** | GeoJSON & GeoJSONSeq (`.geojson`, `.geojsonl`) | Yes | Yes | Parsed via `std.json.Cursor` |
