@@ -18,6 +18,18 @@ Commands:
   mosaic <IN...> -o <OUT>     Mosaic multiple GeoTIFFs (`--to <CRS>`, `--resampling`, `--cog`)
   reproject <SRC> <DST>       Reproject vector layer (`--to <CRS>`)
   filter <SRC> <DST>          Filter vector features (`--where KEY=VALUE`)
+  dem <MODE> <SRC> <DST>      DEM derivatives (hillshade, slope, aspect, tri, tpi, roughness, color-relief, contours)
+  calc ...                    Band math expressions (`--expr`, `-A`, `-B`, `-o`)
+  rasterize / polygonize / footprint / pixel-info / compare / fill-nodata / sieve / proximity / viewshed / pansharpen / enhance / raster-tile / raster-retile / tile-index
+  overlay / dissolve / spatial-join / singlepart / vertices / lineref
+  gpkg-validate / gpkg-tables / gpkg-repack / gpkg-edit
+  wfs / ogc-api               Live WFS 2.0 and OGC API Features vector clients
+  pc-info / pc-convert / pc-filter / pc-grid / pc-query
+  mdinfo / mdread / mdconvert / mdmosaic / mdcreate / mdwrite / mdappend
+  hsinfo / hsextract / hsexport
+  vsi <ls|stat|cat|cp|rm>     Virtual filesystem & chained archives (`/vsizip/`, `/vsitar/`, `/vsigzip/`, `/vsicurl/`)
+  identify / check / dataset-files / dataset-copy / dataset-rename / dataset-delete
+  ui [--port 8765]            Interactive web inspector and JSON API (`--dataset`, `--print-html`, `--route`)
   cog validate <PATH>         Validate Cloud-Optimized GeoTIFF layout
   stac info <FILE|URL>        Inspect a STAC Item or FeatureCollection JSON
   stac search <API_URL>       Query a STAC API endpoint (`--collections`, `--bbox`, `--datetime`, `--limit`)

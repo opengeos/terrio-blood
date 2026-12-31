@@ -51,3 +51,46 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 - [x] Pure-Blood Model Context Protocol (MCP 2024-11-05) stdio JSON-RPC 2.0 server (`terrio mcp` in `crates/terrio_cli/src/mcp_cmd.blood`) exposing `terrio_formats`, `terrio_crs_info`, `terrio_crs_transform`, `terrio_wkt_metrics`, `terrio_info`, and `terrio_convert`
 - [x] Built-in benchmark suite (`terrio bench`) plus end-to-end conformance and side-by-side benchmark harness (`scripts/benchmark_compare.sh`, `docs/benchmarks.md`) cross-verified against Rust `terrio`
 - [x] Complete Zensical documentation site (`blood.terrio.dev`: CLI, formats, WebAssembly, live playground, benchmarks, architecture, roadmap)
+
+## Phase 6: Raster Processing & Analysis (Done)
+
+- [x] DEM derivatives (`crates/terrio/src/dem.blood`): hillshade (standard, multidirectional, combined), slope, aspect, TRI, TPI, roughness, color-relief, and marching-squares contours
+- [x] Band math expression engine (`crates/terrio/src/calc.blood`) and `terrio calc`
+- [x] Rasterization, polygonization, valid-data footprint (with holes and convex hull), pixel sampling, raster comparison, IDW nodata fill, connected-component sieve, exact 2D Euclidean proximity, line-of-sight viewshed, Brovey pansharpening, radiometric enhancement, XYZ/TMS tiling, retiling, and tile index (`crates/terrio/src/raster_analysis.blood`)
+- [x] CLI subcommands: `dem`, `calc`, `rasterize`, `polygonize`, `footprint`, `pixel-info`, `compare`, `fill-nodata`, `sieve`, `proximity`, `viewshed`, `pansharpen`, `enhance`, `raster-tile`, `raster-retile`, `tile-index`
+
+## Phase 7: Additional Raster Drivers, Codecs & Streaming (Done)
+
+- [x] 14 pure-Blood raster drivers (`crates/terrio/src/raster_drivers.blood`, `crates/terrio/src/jpeg_enc.blood`): PNG, JPEG, WebP, JPEG2000 (JP2 + GeoJP2), AAIGrid, SRTM HGT, DTED, ENVI, EHdr, HFA (`.img`), SAGA, PCRaster CSF 2.0, XYZ, and VRT XML with world-file support
+- [x] GeoTIFF JPEG and WebP compression/decompression, ColorMap palettes (tag 320), RAT, and histogram metadata preservation
+- [x] Tile-by-tile streaming GeoTIFF engine (`crates/terrio/src/raster_stream.blood`): online Welford stats, streaming clip, convert, and warp (`--streaming`)
+
+## Phase 8: Vector Parity, Geometry Overlay & GeoPackage Maintenance (Done)
+
+- [x] 11 additional pure-Blood vector drivers (`crates/terrio/src/vector_drivers.blood`): GPX, TopoJSON, EsriJSON, EsriPBF, OSM XML, OSM PBF, MapInfo MIF/MID, CityJSON, CityGML, DXF/CAD, and XLSX
+- [x] 3D Z/M/ZM coordinates, circular arc stroking, ISO WKT/WKB curved geometry codecs, and streaming `VectorCursor` with FlatGeobuf R-tree predicate pushdown (`crates/terrio/src/geom_3d_curve.blood`)
+- [x] Exact planar boolean polygon overlay (`clip`, `intersection`, `union`, `difference`, `dissolve`), spatial join, singlepart, vertices, and linear referencing (`crates/terrio/src/vector_overlay.blood`)
+- [x] GeoPackage maintenance (`gpkg-validate`, `gpkg-tables`, `gpkg-repack`, in-place `gpkg-edit`) and live WFS 2.0 / OGC API Features clients (`wfs`, `ogc-api`)
+
+## Phase 9: Full LASzip, COPC & Point Cloud Ecosystem (Done)
+
+- [x] LAS 1.2-1.4 formats `0..=10` (GPS time, RGB, NIR, extra bytes) and spec-compliant LASzip 1.2 (`Point10` v2, `GPSTime11`, `RGB12`, `Byte`) and LASzip 1.4 layered selective channel decompression (`crates/terrio/src/laszip_full.blood`)
+- [x] COPC `.copc.laz` writer and octree spatial bounding-box queries
+- [x] PLY (ASCII and binary LE), E57 (ASTM E2807), EPT JSON, VPC JSON, balanced 3D KD-tree, point filtering/voxel thinning, and DEM gridding (`crates/terrio/src/pointcloud_ext.blood`)
+- [x] Point cloud CLI: `pc-info`, `pc-convert`, `pc-filter`, `pc-grid`, `pc-query`
+
+## Phase 10: Multidimensional N-D, NetCDF-4/HDF5 & Hyperspectral (Done)
+
+- [x] General N-D (`>2D`) named-dimension array model with hyperslab slicing, axis transposition, and N-D mosaicking (`crates/terrio/src/multidim.blood`)
+- [x] Zarr v3 `sharding_indexed` codec (CRC32C index footer) plus Blosc1, LZ4, BZ2, and IEEE-754 `bitround` codecs
+- [x] Pure-Blood NetCDF-4/HDF5 (Superblock v2/v3, OHDR v2, Shuffle+Deflate), HDF4 (DD/DDH SDS), and WMO GRIB2 (Sections 0-8) readers and writers (`crates/terrio/src/hdf5_grib.blood`)
+- [x] Hyperspectral ENVI cube support (`crates/terrio/src/hyperspectral.blood`): wavelength/FWHM/bad-band parsing, subsetting, spectral profiles, RGB composites, and narrowband indices (`ndvi`, `ndwi`, `nbr`, `ndre`)
+- [x] Multidimensional and hyperspectral CLI: `mdinfo`, `mdread`, `mdconvert`, `mdmosaic`, `mdcreate`, `mdwrite`, `mdappend`, `hsinfo`, `hsextract`, `hsexport`
+
+## Phase 11: Cloud VFS Auth, Virtual Archives, Expanded MCP, UI & Bindings (Done)
+
+- [x] Pure-Blood SHA-256 / HMAC-SHA256 cloud authentication (AWS SigV4, GCS OAuth2 Bearer, Azure SAS and SharedKey) and S3/GCS/Azure remote listing (`vfs_list`)
+- [x] Chained virtual archive paths (`/vsizip/`, `/vsitar/`, `/vsigzip/`, `/vsicurl/`) and `terrio vsi ls|stat|cat|cp|rm`
+- [x] Dataset management and validation CLI: `identify`, `check`, `dataset-files`, `dataset-copy`, `dataset-rename`, `dataset-delete`
+- [x] Expanded MCP server (`terrio_raster_stats`, `terrio_pixel_info`, `terrio_dem`, `terrio_overlay`, `terrio_dissolve`, `terrio_pc_info`, `terrio_mdinfo`, `terrio_check`)
+- [x] Interactive web inspector (`terrio ui`) and language bindings (`bindings/c/terrio.h`, `bindings/python/`, `bindings/npm/`)

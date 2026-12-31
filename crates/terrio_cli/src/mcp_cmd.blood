@@ -81,8 +81,16 @@ priv fn mcp_tools_list_json() -> str {
     s.push("{\"name\":\"terrio_crs_info\",\"description\":\"Inspect a Coordinate Reference System (EPSG, ESRI, IAU, PROJ, WKT1/WKT2, or PROJJSON).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"spec\":{\"type\":\"string\",\"description\":\"CRS specification string (e.g. EPSG:32610)\"}},\"required\":[\"spec\"]}},")
     s.push("{\"name\":\"terrio_crs_transform\",\"description\":\"Transform a 2D or 3D coordinate between two CRS specifications in GIS (x/lon, y/lat) order.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"string\"},\"dst\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"}},\"required\":[\"src\",\"dst\",\"x\",\"y\"]}},")
     s.push("{\"name\":\"terrio_wkt_metrics\",\"description\":\"Compute planar area, length, centroid, bounding box, and structural validity of an OGC WKT geometry.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"wkt\":{\"type\":\"string\"}},\"required\":[\"wkt\"]}},")
-    s.push("{\"name\":\"terrio_info\",\"description\":\"Inspect a local geospatial file or remote URL (GeoTIFF/COG, GeoJSON, GeoParquet, FlatGeobuf, GeoPackage, Shapefile, KML, GML, CSV, MBTiles, LAS/LAZ/COPC, Zarr, NetCDF).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
-    s.push("{\"name\":\"terrio_convert\",\"description\":\"Convert between supported raster (GeoTIFF/COG) or vector (GeoJSON, Shapefile, CSV, GeoParquet, FlatGeobuf, KML, GML, GeoPackage) formats. Refuses to overwrite existing files unless overwrite=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"string\"},\"dst\":{\"type\":\"string\"},\"cog\":{\"type\":\"boolean\"},\"overwrite\":{\"type\":\"boolean\"}},\"required\":[\"src\",\"dst\"]}}")
+    s.push("{\"name\":\"terrio_info\",\"description\":\"Inspect a local geospatial file or remote URL (GeoTIFF/COG, GeoJSON, GeoParquet, FlatGeobuf, GeoPackage, Shapefile, KML, GML, CSV, MBTiles, LAS/LAZ/COPC, PLY, E57, Zarr, NetCDF, HDF5, HDF4, GRIB2).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"terrio_convert\",\"description\":\"Convert between supported raster or vector formats. Refuses to overwrite existing files unless overwrite=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"string\"},\"dst\":{\"type\":\"string\"},\"cog\":{\"type\":\"boolean\"},\"overwrite\":{\"type\":\"boolean\"}},\"required\":[\"src\",\"dst\"]}},")
+    s.push("{\"name\":\"terrio_raster_stats\",\"description\":\"Compute per-band min, max, mean, standard deviation, valid, and nodata counts for a raster.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"terrio_pixel_info\",\"description\":\"Sample per-band raster pixel values at column/row or world x/y coordinates.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"col\":{\"type\":\"integer\"},\"row\":{\"type\":\"integer\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"terrio_dem\",\"description\":\"Compute DEM terrain derivatives (hillshade, slope, aspect, tri, tpi, roughness). Refuses to overwrite unless overwrite=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\"},\"src\":{\"type\":\"string\"},\"dst\":{\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"}},\"required\":[\"mode\",\"src\",\"dst\"]}},")
+    s.push("{\"name\":\"terrio_overlay\",\"description\":\"Perform exact polygon vector overlay (clip, intersection, union, difference). Refuses to overwrite unless overwrite=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"},\"dst\":{\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"}},\"required\":[\"op\",\"a\",\"b\",\"dst\"]}},")
+    s.push("{\"name\":\"terrio_dissolve\",\"description\":\"Dissolve polygon features optionally grouped by an attribute field. Refuses to overwrite unless overwrite=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"string\"},\"dst\":{\"type\":\"string\"},\"field\":{\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"}},\"required\":[\"src\",\"dst\"]}},")
+    s.push("{\"name\":\"terrio_pc_info\",\"description\":\"Inspect LAS, LAZ, COPC, PLY, E57, EPT, or VPC point cloud metadata.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"terrio_mdinfo\",\"description\":\"Inspect NetCDF-3/4, HDF5, HDF4, GRIB2, or Zarr multidimensional arrays.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"terrio_check\",\"description\":\"Validate geospatial dataset format, geometry validity, and container integrity.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}")
     s.push("]}")
     s
 }
@@ -448,6 +456,159 @@ priv fn mcp_call_tool(name: str, args_cur: Option<std.json.Cursor>) -> str needs
             e => return mcp_tool_result("convert error: $e", true)
         }
         return mcp_tool_result(msg, false)
+    }
+    if name == "terrio_raster_stats" {
+        let .Some(p) = ((try ac.opt_str("path")).ok() ?? .None) else {
+            return mcp_tool_result("missing `path` string", true)
+        }
+        let out = try {
+            let buf = terrio.read_raster_file(p)?
+            let s = ""
+            for b in 0u64..buf.band_count {
+                let st = terrio.compute_band_stats(buf, b)?
+                s.push("Band ${b + 1}: min=${fmt_f64_trim(st.min, 6)} max=${fmt_f64_trim(st.max, 6)} mean=${fmt_f64_trim(st.mean, 6)} std=${fmt_f64_trim(st.std_dev, 6)} valid=${st.valid_count} nodata=${st.nodata_count}\n")
+            }
+            s
+        } catch { e => return mcp_tool_result("stats error: $e", true) }
+        return mcp_tool_result(out, false)
+    }
+    if name == "terrio_pixel_info" {
+        let .Some(p) = ((try ac.opt_str("path")).ok() ?? .None) else {
+            return mcp_tool_result("missing `path` string", true)
+        }
+        let x_o = (try ac.opt_f64("x")).ok() ?? .None
+        let y_o = (try ac.opt_f64("y")).ok() ?? .None
+        let c_o = (try ac.opt_u64("col")).ok() ?? .None
+        let r_o = (try ac.opt_u64("row")).ok() ?? .None
+        let out = try {
+            let buf = terrio.read_raster_file(p)?
+            let sample = if x_o is .Some(xv) && y_o is .Some(yv) {
+                terrio.sample_pixel_at_xy(buf, xv, yv)?
+            } else if c_o is .Some(cv) && r_o is .Some(rv) {
+                terrio.sample_pixel_at_col_row(buf, cv, rv)?
+            } else {
+                fail terrio.TerrioError.InvalidArgument { message: "provide (x, y) or (col, row)" }
+            }
+            let s = "col=${sample.col} row=${sample.row} x=${fmt_f64_trim(sample.x, 6)} y=${fmt_f64_trim(sample.y, 6)} values=["
+            for i in 0u64..sample.values.len() {
+                if i > 0 { s.push(", ") }
+                if sample.values[i] is .Some(v) {
+                    s.push(fmt_f64_trim(v, 6))
+                } else {
+                    s.push("nodata")
+                }
+            }
+            s.push("]")
+            s
+        } catch { e => return mcp_tool_result("pixel_info error: $e", true) }
+        return mcp_tool_result(out, false)
+    }
+    if name == "terrio_dem" {
+        let .Some(mode) = ((try ac.opt_str("mode")).ok() ?? .None) else { return mcp_tool_result("missing `mode`", true) }
+        let .Some(src) = ((try ac.opt_str("src")).ok() ?? .None) else { return mcp_tool_result("missing `src`", true) }
+        let .Some(dst) = ((try ac.opt_str("dst")).ok() ?? .None) else { return mcp_tool_result("missing `dst`", true) }
+        let overwrite = ((try ac.opt_bool("overwrite")).ok() ?? .None) ?? false
+        if mcp_normalize_path(src) == mcp_normalize_path(dst) {
+            return mcp_tool_result("refusing to overwrite source path `$src` in place", true)
+        }
+        let dst_exists = std.sys.Fs.exists(dst) catch { std.sys.IoError { .. } => true }
+        if dst_exists && !overwrite {
+            return mcp_tool_result("refusing to overwrite existing destination `$dst` (pass `overwrite: true` to allow)", true)
+        }
+        let msg = try {
+            let dem = terrio.read_raster_file(src)?
+            let dopts = terrio.DemOptions.default()
+            let out_r = match std.text.ascii_lower_str(mode) {
+                "hillshade" => terrio.dem_hillshade(dem, dopts)?
+                "slope" => terrio.dem_slope(dem, dopts)?
+                "aspect" => terrio.dem_aspect(dem, dopts)?
+                "tri" => terrio.dem_tri(dem, true)?
+                "tpi" => terrio.dem_tpi(dem, true)?
+                "roughness" => terrio.dem_roughness(dem, true)?
+                _ => fail terrio.TerrioError.InvalidArgument { message: "unsupported DEM mode `$mode`" }
+            }
+            terrio.write_raster_file(dst, out_r)?
+            "Computed DEM `$mode` (${out_r.width}x${out_r.height}) -> $dst"
+        } catch { e => return mcp_tool_result("dem error: $e", true) }
+        return mcp_tool_result(msg, false)
+    }
+    if name == "terrio_overlay" {
+        let .Some(op) = ((try ac.opt_str("op")).ok() ?? .None) else { return mcp_tool_result("missing `op`", true) }
+        let .Some(pa) = ((try ac.opt_str("a")).ok() ?? .None) else { return mcp_tool_result("missing `a`", true) }
+        let .Some(pb) = ((try ac.opt_str("b")).ok() ?? .None) else { return mcp_tool_result("missing `b`", true) }
+        let .Some(dst) = ((try ac.opt_str("dst")).ok() ?? .None) else { return mcp_tool_result("missing `dst`", true) }
+        let overwrite = ((try ac.opt_bool("overwrite")).ok() ?? .None) ?? false
+        if mcp_normalize_path(pa) == mcp_normalize_path(dst) || mcp_normalize_path(pb) == mcp_normalize_path(dst) {
+            return mcp_tool_result("refusing to overwrite input in place", true)
+        }
+        let dst_exists = std.sys.Fs.exists(dst) catch { std.sys.IoError { .. } => true }
+        if dst_exists && !overwrite {
+            return mcp_tool_result("refusing to overwrite existing destination `$dst` (pass `overwrite: true` to allow)", true)
+        }
+        let msg = try {
+            let la = read_any_vector_file(pa)?
+            let lb = read_any_vector_file(pb)?
+            let res = match std.text.ascii_lower_str(op) {
+                "clip" => terrio.layer_clip_polygons(la, lb)
+                "intersection" => terrio.layer_intersection(la, lb)
+                "union" => terrio.layer_union(la, lb)
+                "difference" => terrio.layer_difference(la, lb)
+                _ => fail terrio.TerrioError.InvalidArgument { message: "unknown overlay op `$op`" }
+            }
+            write_any_vector_file(dst, res)?
+            "Overlay `$op` produced ${res.features.len()} feature(s) -> $dst"
+        } catch { e => return mcp_tool_result("overlay error: $e", true) }
+        return mcp_tool_result(msg, false)
+    }
+    if name == "terrio_dissolve" {
+        let .Some(src) = ((try ac.opt_str("src")).ok() ?? .None) else { return mcp_tool_result("missing `src`", true) }
+        let .Some(dst) = ((try ac.opt_str("dst")).ok() ?? .None) else { return mcp_tool_result("missing `dst`", true) }
+        let field = (try ac.opt_str("field")).ok() ?? .None
+        let overwrite = ((try ac.opt_bool("overwrite")).ok() ?? .None) ?? false
+        if mcp_normalize_path(src) == mcp_normalize_path(dst) {
+            return mcp_tool_result("refusing to overwrite source in place", true)
+        }
+        let dst_exists = std.sys.Fs.exists(dst) catch { std.sys.IoError { .. } => true }
+        if dst_exists && !overwrite {
+            return mcp_tool_result("refusing to overwrite existing destination `$dst` (pass `overwrite: true` to allow)", true)
+        }
+        let msg = try {
+            let layer = read_any_vector_file(src)?
+            let res = terrio.layer_dissolve(layer, field)
+            write_any_vector_file(dst, res)?
+            "Dissolved into ${res.features.len()} feature(s) -> $dst"
+        } catch { e => return mcp_tool_result("dissolve error: $e", true) }
+        return mcp_tool_result(msg, false)
+    }
+    if name == "terrio_pc_info" {
+        let .Some(p) = ((try ac.opt_str("path")).ok() ?? .None) else { return mcp_tool_result("missing `path`", true) }
+        let out = try {
+            let raw = std.sys.Fs.read(p) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: p.clone(), message: "read failed: $kind" }
+            }
+            let fmt = terrio.detect_format(p, raw.view_of())
+            if fmt is .Las | .Laz {
+                let hdr = terrio.parse_las_header(raw.view_of())?
+                let copc = (try terrio.parse_copc_info(raw.view_of())).ok() ?? .None
+                format_las_info(p, raw.len(), hdr, copc)
+            } else {
+                format_pc_ext_info(p, fmt, raw.len(), raw.view_of())?
+            }
+        } catch { e => return mcp_tool_result("pc_info error: $e", true) }
+        return mcp_tool_result(out, false)
+    }
+    if name == "terrio_mdinfo" {
+        let .Some(p) = ((try ac.opt_str("path")).ok() ?? .None) else { return mcp_tool_result("missing `path`", true) }
+        let out = try {
+            let g = md_read_group(p)?
+            format_md_group_info(p, terrio.FormatId.name(terrio.detect_format_path(p)), g)
+        } catch { e => return mcp_tool_result("mdinfo error: $e", true) }
+        return mcp_tool_result(out, false)
+    }
+    if name == "terrio_check" {
+        let .Some(p) = ((try ac.opt_str("path")).ok() ?? .None) else { return mcp_tool_result("missing `path`", true) }
+        let out = validate_dataset_deep(p) catch { e => return mcp_tool_result("check failed: $e", true) }
+        return mcp_tool_result(out, false)
     }
     mcp_tool_result("unknown tool `$name`", true)
 }

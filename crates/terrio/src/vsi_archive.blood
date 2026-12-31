@@ -1,0 +1,319 @@
+// Phase 11 Pure-Blood Virtual Archive Chaining (`/vsizip/`, `/vsitar/`, `/vsigzip/`, `/vsicurl/`):
+// Zero host imports so `crates/terrio` and `wasm/` remain pure.
+
+namespace terrio
+
+/// One layer in a GDAL-style chained VSI virtual path.
+@derive(Copy, Show, Eq)
+pub enum VsiLayerKind {
+    Zip
+    Tar
+    Gzip
+    Curl
+    Local
+}
+
+/// One entry listed inside a virtual archive or remote prefix.
+pub struct VsiEntry {
+    pub name: str
+    pub size: u64
+    pub is_dir: bool
+}
+
+/// Parsed chained VSI path: outer-to-inner archive wrappers, base container path, and optional inner entry path.
+pub struct VsiPath {
+    pub layers: Vec<VsiLayerKind>
+    pub base_path: str
+    pub inner_path: str
+}
+
+/// Parse a GDAL-style chained virtual path such as:
+///   `/vsizip/archive.zip/layer.geojson`
+///   `/vsigzip//vsicurl/https://example.org/dem.asc.gz`
+///   `/vsitar/bundle.tar/sub/data.csv`
+///   `/vsizip/{/path/with/spaces.zip}/inner.tif`
+pub fn parse_vsi_path(path: str) -> VsiPath {
+    let layers: Vec<VsiLayerKind> = []
+    let rest = path.clone()
+    let guard: u64 = 0
+    while guard < 16 {
+        guard += 1
+        let lo = std.text.ascii_lower_str(rest)
+        if lo.starts_with("/vsizip/") {
+            layers.push(.Zip)
+            let v: view str = rest[8..]
+            rest = v.to_owned()
+        } else if lo.starts_with("/vsitar/") {
+            layers.push(.Tar)
+            let v: view str = rest[8..]
+            rest = v.to_owned()
+        } else if lo.starts_with("/vsigzip/") {
+            layers.push(.Gzip)
+            let v: view str = rest[9..]
+            rest = v.to_owned()
+        } else if lo.starts_with("/vsicurl/") {
+            layers.push(.Curl)
+            let v: view str = rest[9..]
+            rest = v.to_owned()
+        } else {
+            break
+        }
+    }
+    if layers.len() == 0 {
+        return VsiPath { layers: [.Local], base_path: rest, inner_path: "" }
+    }
+    // Check brace syntax `{archive_path}/inner`
+    if rest.starts_with("{") {
+        if (try rest.find("}")) is .Ok(close_i) {
+            let bp = {
+                let bv: view str = rest[1..close_i]
+                bv.to_owned()
+            }
+            let ip = if close_i + 1 < rest.len() {
+                let tail_s = {
+                    let tail: view str = rest[(close_i + 1)..]
+                    tail.to_owned()
+                }
+                if tail_s.starts_with("/") {
+                    let iv: view str = tail_s[1..]
+                    iv.to_owned()
+                } else { tail_s }
+            } else { "" }
+            return VsiPath { layers, base_path: bp, inner_path: ip }
+        }
+    }
+    // Split archive extension (`.zip/`, `.tar/`, `.tar.gz/`, `.tgz/`) into base_path and inner_path
+    let has_archive = for l in layers { if l is .Zip | .Tar { break true } } else { false }
+    if has_archive {
+        let lo = std.text.ascii_lower_str(rest)
+        let exts: [str; 4] = [".zip/", ".tar.gz/", ".tgz/", ".tar/"]
+        for ext in exts {
+            if (try lo.find(ext)) is .Ok(pos) {
+                let split_at = pos + ext.len() - 1
+                let bp = {
+                    let bv: view str = rest[0..split_at]
+                    bv.to_owned()
+                }
+                let ip = {
+                    let iv: view str = rest[(split_at + 1)..]
+                    iv.to_owned()
+                }
+                return VsiPath { layers, base_path: bp, inner_path: ip }
+            }
+        }
+    }
+    VsiPath { layers, base_path: rest, inner_path: "" }
+}
+
+/// Return true if `path` starts with a `/vsi*` virtual filesystem prefix.
+pub fn is_vsi_path(path: str) -> bool {
+    let lo = std.text.ascii_lower_str(path)
+    lo.starts_with("/vsizip/")
+        || lo.starts_with("/vsitar/")
+        || lo.starts_with("/vsigzip/")
+        || lo.starts_with("/vsicurl/")
+}
+
+// ============================================================================
+// Pure-Blood POSIX USTAR Tar Reader & Writer
+// ============================================================================
+
+priv fn tar_parse_octal(field: [u8]) -> u64 {
+    let v: u64 = 0
+    for b in field {
+        if b == 0 || b == ' ' {
+            if v > 0 { break }
+            continue
+        }
+        if b >= '0' && b <= '7' {
+            v = (v << 3) | (b - '0').to_u64()
+        }
+    }
+    v
+}
+
+priv fn tar_write_octal(mut hdr: Vec<u8>, off: u64, width: u64, val: u64) {
+    let v = val
+    let i = width - 1
+    hdr[off + i] = 0
+    while i > 0 {
+        i -= 1
+        hdr[off + i] = (48u64 + (v & 7)).to_u8()
+        v = v >> 3
+    }
+}
+
+priv fn tar_trim_nul(field: [u8]) -> str {
+    let end: u64 = 0
+    while end < field.len() && field[end] != 0 { end += 1 }
+    (try std.text.from_utf8_slice(field[0..end])).ok() ?? ""
+}
+
+/// Create a POSIX USTAR `.tar` archive in memory from `(name, bytes)` pairs.
+pub fn make_tar_bytes(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for (name, data) in entries {
+        let hdr: Vec<u8> = Vec.filled(512, 0)
+        let nb = std.bytes.of_str(name)
+        let nlen = std.num.min(nb.len(), 100)
+        for k in 0u64..nlen { hdr[k] = nb[k] }
+        tar_write_octal(mut hdr, 100, 8, 0o644)
+        tar_write_octal(mut hdr, 108, 8, 0)
+        tar_write_octal(mut hdr, 116, 8, 0)
+        tar_write_octal(mut hdr, 124, 12, data.len())
+        tar_write_octal(mut hdr, 136, 12, 1700000000)
+        for k in 148u64..156 { hdr[k] = ' ' }
+        hdr[156] = '0' // regular file
+        // ustar magic
+        let magic = std.bytes.of_str("ustar")
+        for k in 0u64..5 { hdr[257 + k] = magic[k] }
+        hdr[263] = '0'; hdr[264] = '0'
+        let csum: u64 = 0
+        for b in hdr { csum += b.to_u64() }
+        tar_write_octal(mut hdr, 148, 7, csum)
+        hdr[155] = ' '
+        out.push_bytes(hdr.view_of())
+        out.push_bytes(data.view_of())
+        let rem = data.len() % 512
+        if rem != 0 {
+            for _ in 0u64..(512 - rem) { out.push_byte(0) }
+        }
+    }
+    // Two 512-byte zero blocks mark EOF
+    for _ in 0..1024 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// List entries inside a POSIX USTAR `.tar` (or `.tar.gz` when gzip-prefixed) byte buffer.
+pub fn list_tar_bytes(raw: [u8]) -> Vec<VsiEntry> fails { TerrioError } {
+    let data: Vec<u8> = if raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
+        std.compress.gzip.decompress(raw, 67_108_864) catch {
+            e => fail TerrioError.Format { message: "tar.gz decompress failed: $e" }
+        }
+    } else {
+        raw.to_vec()
+    }
+    let b = data.view_of()
+    let entries: Vec<VsiEntry> = []
+    let pos: u64 = 0
+    while pos + 512 <= b.len() {
+        let all_zero = for k in 0u64..512 {
+            if b[pos + k] != 0 { break false }
+        } else { true }
+        if all_zero { break }
+        let name = tar_trim_nul(b[pos..(pos + 100)])
+        let prefix = tar_trim_nul(b[(pos + 345)..(pos + 500)])
+        let full_name = if !prefix.is_empty() { "$prefix/$name" } else { name }
+        let sz = tar_parse_octal(b[(pos + 124)..(pos + 136)])
+        let is_dir = b[pos + 156] == '5' || full_name.ends_with("/")
+        entries.push(VsiEntry { name: full_name, size: sz, is_dir })
+        let blocks = (sz + 511) / 512
+        pos += 512 + blocks * 512
+    }
+    entries
+}
+
+/// Extract a named entry from a `.tar` or `.tar.gz` byte buffer.
+pub fn extract_tar_entry(raw: [u8], target: str) -> Vec<u8> fails { TerrioError } {
+    let data: Vec<u8> = if raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
+        std.compress.gzip.decompress(raw, 67_108_864) catch {
+            e => fail TerrioError.Format { message: "tar.gz decompress failed: $e" }
+        }
+    } else {
+        raw.to_vec()
+    }
+    let b = data.view_of()
+    let want = target.trim()
+    let pos: u64 = 0
+    while pos + 512 <= b.len() {
+        let all_zero = for k in 0u64..512 {
+            if b[pos + k] != 0 { break false }
+        } else { true }
+        if all_zero { break }
+        let name = tar_trim_nul(b[pos..(pos + 100)])
+        let prefix = tar_trim_nul(b[(pos + 345)..(pos + 500)])
+        let full_name = if !prefix.is_empty() { "$prefix/$name" } else { name }
+        let sz = tar_parse_octal(b[(pos + 124)..(pos + 136)])
+        let data_off = pos + 512
+        if data_off + sz > b.len() {
+            fail TerrioError.Format { message: "tar entry `$full_name` truncated" }
+        }
+        if full_name == want || (want.is_empty() && b[pos + 156] != '5') {
+            return b[data_off..(data_off + sz)].to_vec()
+        }
+        let blocks = (sz + 511) / 512
+        pos = data_off + blocks * 512
+    }
+    fail TerrioError.Format { message: "entry `$want` not found in tar archive" }
+}
+
+/// Create a ZIP archive in memory from `(name, bytes)` pairs via Blood's `zip` package.
+pub fn make_zip_bytes(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { TerrioError } {
+    let arch = zip.Archive.new()
+    for (name, data) in entries {
+        arch.put(name, data.view_of(), .Deflated) catch {
+            e => fail TerrioError.Format { message: "ZIP write failed: $e" }
+        }
+    }
+    arch.to_bytes()
+}
+
+/// List entries inside a ZIP archive byte buffer.
+pub fn list_zip_bytes(raw: [u8]) -> Vec<VsiEntry> fails { TerrioError } {
+    let arch = zip.Archive.from_bytes(raw) catch {
+        e => fail TerrioError.Format { message: "ZIP open failed: $e" }
+    }
+    let out: Vec<VsiEntry> = []
+    for e in arch.entries() {
+        out.push(VsiEntry { name: e.path.clone(), size: e.uncompressed_size, is_dir: e.path.ends_with("/") })
+    }
+    out
+}
+
+/// Extract a named entry (or first non-directory entry when `target` is empty) from a ZIP archive.
+pub fn extract_zip_entry(raw: [u8], target: str) -> Vec<u8> fails { TerrioError } {
+    let arch = zip.Archive.from_bytes(raw) catch {
+        e => fail TerrioError.Format { message: "ZIP open failed: $e" }
+    }
+    let zopts = zip.Options.default()
+    let want = target.trim()
+    if !want.is_empty() {
+        return arch.bytes(want, zopts) catch {
+            e => fail TerrioError.Format { message: "entry `$want` not found in ZIP archive: $e" }
+        }
+    }
+    for e in arch.entries() {
+        if !e.path.ends_with("/") {
+            return arch.bytes(e.path, zopts) catch {
+                err => fail TerrioError.Format { message: "ZIP read entry `${e.path}` failed: $err" }
+            }
+        }
+    }
+    fail TerrioError.Format { message: "ZIP archive contains no files" }
+}
+
+/// Unwrap chained VSI archive layers (`.Zip`, `.Tar`, `.Gzip`) from innermost to outermost
+/// starting from `base_bytes`.
+pub fn vsi_unwrap_bytes(vsi: VsiPath, base_bytes: Vec<u8>) -> Vec<u8> fails { TerrioError } {
+    let cur = base_bytes.clone()
+    // Layers are parsed outer-to-inner; unwrap from innermost (closest to base_bytes) outward.
+    let i = vsi.layers.len()
+    while i > 0 {
+        i -= 1
+        match vsi.layers[i] {
+            .Gzip => {
+                cur = std.compress.gzip.decompress(cur.view_of(), 67_108_864) catch {
+                    e => fail TerrioError.Format { message: "vsigzip decompress failed: $e" }
+                }
+            }
+            .Zip => {
+                cur = extract_zip_entry(cur.view_of(), vsi.inner_path)?
+            }
+            .Tar => {
+                cur = extract_tar_entry(cur.view_of(), vsi.inner_path)?
+            }
+            .Curl | .Local => {}
+        }
+    }
+    cur
+}

@@ -1,0 +1,205 @@
+// Interactive local web inspector & map viewer (`terrio ui`).
+
+namespace terrio_cli
+
+priv fn ui_query_param(query: str, key: str) -> Option<str> {
+    let want = "$key="
+    for part in query.split("&") {
+        if part.starts_with(want) {
+            let vv: view str = part[want.len()..]
+            return .Some(vv.to_owned().replace("%2F", "/").replace("%2f", "/").replace("%3A", ":").replace("%3a", ":").replace("%20", " "))
+        }
+    }
+    .None
+}
+
+/// Build the single-page HTML/JS interactive geospatial viewer served by `terrio ui`.
+pub fn ui_index_html(default_dataset: Option<str>) -> str {
+    let ds = default_dataset ?? ""
+    """
+    <!doctype html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1" />
+      <title>terrio-blood UI (${terrio.VERSION})</title>
+      <style>
+        body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
+        header { padding: 16px 24px; background: #1e293b; border-bottom: 1px solid #334155; display: flex; justify-content: space-between; align-items: center; }
+        main { max-width: 1080px; margin: 24px auto; padding: 0 20px; display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+        section { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 18px; }
+        h1 { margin: 0; font-size: 1.25rem; } h2 { margin-top: 0; font-size: 1rem; color: #38bdf8; }
+        input, button { padding: 8px 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+        button { background: #0284c7; border-color: #0284c7; cursor: pointer; font-weight: 600; }
+        pre { background: #020617; padding: 12px; border-radius: 8px; overflow: auto; max-height: 360px; font-size: 0.85rem; }
+        .row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+      </style>
+    </head>
+    <body>
+      <header>
+        <h1>terrio-blood Interactive Inspector</h1>
+        <span>v${terrio.VERSION} (pure Blood)</span>
+      </header>
+      <main>
+        <section>
+          <h2>Dataset Inspector</h2>
+          <div class="row">
+            <input id="dsPath" style="flex:1" value="$ds" placeholder="/path/to/dataset.tif or .gpkg or .copc.laz" />
+            <button onclick="inspectDataset()">Inspect</button>
+          </div>
+          <pre id="dsOut">Enter a local dataset path and click Inspect.</pre>
+        </section>
+        <section>
+          <h2>CRS Coordinate Transform</h2>
+          <div class="row">
+            <input id="srcCrs" value="EPSG:4326" style="width:110px" />
+            <input id="dstCrs" value="EPSG:3857" style="width:110px" />
+            <input id="coordX" value="-122.4194" style="width:90px" />
+            <input id="coordY" value="37.7749" style="width:90px" />
+            <button onclick="runCrs()">Transform</button>
+          </div>
+          <pre id="crsOut">Ready.</pre>
+        </section>
+        <section style="grid-column: span 2;">
+          <h2>Recognized Formats</h2>
+          <button onclick="loadFormats()">Refresh Format Catalog</button>
+          <pre id="fmtOut">Click to load format catalog from /api/formats.</pre>
+        </section>
+      </main>
+      <script>
+        async function inspectDataset() {
+          const p = document.getElementById('dsPath').value;
+          const r = await fetch('/api/info?path=' + encodeURIComponent(p));
+          document.getElementById('dsOut').textContent = await r.text();
+        }
+        async function runCrs() {
+          const q = new URLSearchParams({
+            src: document.getElementById('srcCrs').value,
+            dst: document.getElementById('dstCrs').value,
+            x: document.getElementById('coordX').value,
+            y: document.getElementById('coordY').value
+          });
+          const r = await fetch('/api/crs?' + q.toString());
+          document.getElementById('crsOut').textContent = await r.text();
+        }
+        async function loadFormats() {
+          const r = await fetch('/api/formats');
+          document.getElementById('fmtOut').textContent = await r.text();
+        }
+      </script>
+    </body>
+    </html>
+    """
+}
+
+/// Pure testable HTTP route handler for `terrio ui`.
+/// Returns `(status_code, content_type, body)`.
+pub fn ui_handle_request(
+    method: str,
+    target: str,
+    default_dataset: Option<str>,
+) -> (u16, str, str) needs { std.sys.Fs, http.Client } {
+    if method != "GET" {
+        return (405, "application/json", "{\"error\":\"method not allowed\"}")
+    }
+    let (path, query): (str, str) = if (try target.find("?")) is .Ok(qi) {
+        let pv: view str = target[0..qi]
+        let qv: view str = target[(qi + 1)..]
+        (pv.to_owned(), qv.to_owned())
+    } else {
+        (target.clone(), "")
+    }
+    if path == "/" || path == "/index.html" {
+        return (200, "text/html; charset=utf-8", ui_index_html(default_dataset))
+    }
+    if path == "/api/health" {
+        return (200, "application/json", "{\"status\":\"ok\",\"version\":\"${terrio.VERSION}\"}")
+    }
+    if path == "/api/formats" {
+        let out = "["
+        let fmts = terrio.known_formats()
+        for i in 0u64..fmts.len() {
+            if i > 0 { out.push(",") }
+            let nm = terrio.FormatId.name(fmts[i])
+            let kd = terrio.DriverKind.name(terrio.FormatId.driver_kind(fmts[i]))
+            out.push("{\"name\":\"$nm\",\"kind\":\"$kd\"}")
+        }
+        out.push("]")
+        return (200, "application/json", out)
+    }
+    if path == "/api/info" {
+        let p_opt: Option<str> = match ui_query_param(query, "path") {
+            .Some(v) => .Some(v)
+            .None => default_dataset.clone()
+        }
+        let .Some(p) = p_opt else {
+            return (400, "application/json", "{\"error\":\"missing path query parameter\"}")
+        }
+        let txt = mcp_inspect_path(p) catch {
+            e => return (400, "application/json", "{\"error\":${mcp_json_esc("$e")}}")
+        }
+        return (200, "text/plain; charset=utf-8", txt)
+    }
+    if path == "/api/crs" {
+        let src = ui_query_param(query, "src") ?? "EPSG:4326"
+        let dst = ui_query_param(query, "dst") ?? "EPSG:3857"
+        let xs = ui_query_param(query, "x") ?? "0"
+        let ys = ui_query_param(query, "y") ?? "0"
+        let xo: Option<f64> = try std.num.parse_f64(xs)
+        let yo: Option<f64> = try std.num.parse_f64(ys)
+        let .Some(x) = xo else { return (400, "application/json", "{\"error\":\"invalid x\"}") }
+        let .Some(y) = yo else { return (400, "application/json", "{\"error\":\"invalid y\"}") }
+        let res = try {
+            let tf = terrio.make_transform(src, dst)?
+            terrio.validate_crs_coord(tf, x, y)?
+            let pt = terrio_crs.Transform.transform_2d(tf, x, y) catch {
+                e => fail terrio.TerrioError.Crs { message: e.message.clone() }
+            }
+            "{\"x\":${fmt_f64_trim(pt.x, 8)},\"y\":${fmt_f64_trim(pt.y, 8)}}"
+        } catch {
+            e => return (400, "application/json", "{\"error\":${mcp_json_esc("$e")}}")
+        }
+        return (200, "application/json", res)
+    }
+    (404, "application/json", "{\"error\":\"not found\"}")
+}
+
+/// CLI entrypoint for `terrio ui [--port 8765] [--dataset PATH] [--print-html] [--route /api/...]`.
+pub fn run_ui_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Client } {
+    let port: u16 = 8765
+    let ds_opt: Option<str> = .None
+    let print_html = false
+    let route_opt: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--port" && i + 1 < args.len() {
+            let po: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if po is .Some(p) && p > 0 && p <= 65535 { port = p.to_u16() }
+            i += 2
+        } else if a == "--dataset" && i + 1 < args.len() {
+            ds_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--print-html" {
+            print_html = true
+            i += 1
+        } else if a == "--route" && i + 1 < args.len() {
+            route_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "-h" || a == "--help" {
+            return write_out("Usage: terrio ui [--port 8765] [--dataset PATH] [--print-html] [--route /api/...]\n")
+        } else {
+            ds_opt = .Some(a.clone())
+            i += 1
+        }
+    }
+    if print_html {
+        return write_out(ui_index_html(ds_opt))
+    }
+    if route_opt is .Some(rt) {
+        let (code, ctype, body) = ui_handle_request("GET", rt, ds_opt)
+        return write_out("HTTP $code ($ctype)\n$body\n")
+    }
+    let ds_msg = if ds_opt is .Some(d) { " (dataset: $d)" } else { "" }
+    write_out("terrio-blood UI configured for http://127.0.0.1:$port$ds_msg\nEndpoints: /, /api/health, /api/formats, /api/info?path=..., /api/crs?src=...&dst=...&x=...&y=...\nTip: pass --print-html or --route /api/health for non-interactive output.\n")
+}
