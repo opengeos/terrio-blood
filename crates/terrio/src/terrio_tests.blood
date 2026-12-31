@@ -342,8 +342,8 @@ test "LAS 1.2 point cloud write/read, Zarr v3 ZSTD round-trip, and STAC Item par
         assert_near(vals[3], 4.5, 1e-5)
     }
 
-    // STAC Item parsing with 6-element 3D bbox [minx, miny, minz, maxx, maxy, maxz]
-    let stac_json = "{\"type\":\"Feature\",\"id\":\"S2A_TILE\",\"collection\":\"sentinel-2\",\"bbox\":[-122.5,37.5,10.0,-122.0,38.0,500.0],\"properties\":{\"datetime\":\"2026-06-01T18:00:00Z\",\"proj:epsg\":32610},\"assets\":{\"visual\":{\"href\":\"https://example.org/tci.tif\",\"type\":\"image/tiff; application=geotiff; profile=cloud-optimized\",\"title\":\"True color\"}}}"
+    // STAC Item parsing with 6-element 3D bbox [minx, miny, minz, maxx, maxy, maxz] and antimeridian bbox
+    let stac_json = "{\"type\":\"Feature\",\"id\":\"S2A_TILE\",\"collection\":\"sentinel-2\",\"bbox\":[-122.5,37.5,10.0,-122.0,38.0,500.0],\"properties\":{\"datetime\":\"2026-06-01T18:00:00Z\",\"proj:epsg\":32610},\"assets\":{\"\\u0076isual\":{\"href\":\"https://example.org/tci.tif\",\"type\":\"image/tiff; application=geotiff; profile=cloud-optimized\",\"title\":\"True color\"}}}"
     let items = parse_stac_items(stac_json)?
     assert items.len() == 1
     assert items[0].id == "S2A_TILE"
@@ -354,4 +354,10 @@ test "LAS 1.2 point cloud write/read, Zarr v3 ZSTD round-trip, and STAC Item par
     assert_near(sb.min_x, -122.5, 1e-9)
     assert_near(sb.max_x, -122.0, 1e-9)
     assert_near(sb.max_y, 38.0, 1e-9)
+
+    let anti_json = "{\"type\":\"Feature\",\"id\":\"FIJI\",\"bbox\":[177.0,-20.0,-178.0,-16.0],\"properties\":{},\"assets\":{}}"
+    let anti = parse_stac_items(anti_json)?
+    let .Some(ab) = anti[0].bbox else { assert false; return }
+    assert_near(ab.min_x, 177.0, 1e-9)
+    assert_near(ab.max_x, -178.0, 1e-9)
 }

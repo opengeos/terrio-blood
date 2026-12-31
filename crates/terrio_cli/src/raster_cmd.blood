@@ -36,18 +36,23 @@ pub fn format_geotiff_info(path: str, byte_size: u64, buf: terrio.RasterBuffer, 
 }
 
 pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    if std.text.ascii_lower_str(path).ends_with(".zarr") {
-        let meta = terrio.read_zarr_meta(path) catch {
+    let trimmed = path.clone()
+    while trimmed.len() > 1 && (trimmed.ends_with("/") || trimmed.ends_with("\\")) {
+        let v: view str = trimmed[0..(trimmed.len() - 1)]
+        trimmed = v.to_owned()
+    }
+    if std.text.ascii_lower_str(trimmed).ends_with(".zarr") {
+        let meta = terrio.read_zarr_meta(trimmed) catch {
             e => {
-                std.sys.Stdio.eprintln("error reading Zarr $path: $e")
+                std.sys.Stdio.eprintln(sanitize_terminal_str("error reading Zarr $trimmed: $e"))
                 return 1
             }
         }
-        return write_out(format_zarr_info(path, meta))
+        return write_out(format_zarr_info(trimmed, meta))
     }
     let raw = std.sys.Fs.read(path) catch {
         std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("error reading $path: $kind")
+            std.sys.Stdio.eprintln(sanitize_terminal_str("error reading $path: $kind"))
             return 1
         }
     }
@@ -55,7 +60,7 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if fmt is .Las | .Laz {
         let hdr = terrio.parse_las_header(raw.view_of()) catch {
             e => {
-                std.sys.Stdio.eprintln("error parsing LAS/LAZ $path: $e")
+                std.sys.Stdio.eprintln(sanitize_terminal_str("error parsing LAS/LAZ $path: $e"))
                 return 1
             }
         }

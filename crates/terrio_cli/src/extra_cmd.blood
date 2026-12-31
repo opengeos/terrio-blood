@@ -35,7 +35,7 @@ pub fn format_zarr_info(path: str, meta: terrio.ZarrMeta) -> str {
     "Path:   $p_clean\nFormat: Zarr v${meta.zarr_format}\nKind:   Multidim\nShape:  $sh\nChunks: $ch\nDType:  $dt\nCodec:  $codec\n"
 }
 
-priv fn sanitize_terminal_str(s: str) -> str {
+pub fn sanitize_terminal_str(s: str) -> str {
     let out = ""
     let run_start: u64 = 0
     let n = s.len()
@@ -76,11 +76,11 @@ pub fn run_stac_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
     let txt = std.sys.Fs.read_text(args[1]) catch {
         std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("error reading ${args[1]}: $kind")
+            std.sys.Stdio.eprintln(sanitize_terminal_str("error reading ${args[1]}: $kind"))
             return 1
         }
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("error: ${args[1]} is not valid UTF-8")
+            std.sys.Stdio.eprintln(sanitize_terminal_str("error: ${args[1]} is not valid UTF-8"))
             return 1
         }
     }

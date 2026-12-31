@@ -43,13 +43,18 @@ priv fn parse_stac_item_cursor(c: std.json.Cursor) -> StacItem fails { TerrioErr
             let v = ec.as_f64() catch { e => fail TerrioError.Format { message: "STAC bbox entry must be numeric: $e" } }
             nums.push(v)
         }
-        if nums.len() == 6 {
-            bbox = .Some(Bounds2.new(nums[0], nums[1], nums[3], nums[4])?)
+        // RFC 7946 / STAC allows antimeridian-crossing bboxes (west > east); validate finiteness and south <= north.
+        let (x0, y0, x1, y1) = if nums.len() == 6 {
+            (nums[0], nums[1], nums[3], nums[4])
         } else if nums.len() == 4 {
-            bbox = .Some(Bounds2.new(nums[0], nums[1], nums[2], nums[3])?)
+            (nums[0], nums[1], nums[2], nums[3])
         } else {
             fail TerrioError.Format { message: "STAC bbox must have 4 or 6 coordinates, got ${nums.len()}" }
         }
+        if !std.f64.is_finite(x0) || !std.f64.is_finite(y0) || !std.f64.is_finite(x1) || !std.f64.is_finite(y1) || y0 > y1 {
+            fail TerrioError.Format { message: "invalid STAC bbox coordinates" }
+        }
+        bbox = .Some(Bounds2 { min_x: x0, min_y: y0, max_x: x1, max_y: y1 })
     }
     let assets: Vec<StacAsset> = []
     if (c.get_field("assets") catch { e => fail TerrioError.Format { message: "STAC assets error: $e" } }) is .Some(ac) {
@@ -57,7 +62,7 @@ priv fn parse_stac_item_cursor(c: std.json.Cursor) -> StacItem fails { TerrioErr
         while true {
             let f_opt = cur.next_field() catch { e => fail TerrioError.Format { message: "STAC assets object error: $e" } }
             let .Some(f) = f_opt else { break }
-            let key = (try std.text.from_utf8_slice(f.key_raw)).ok() ?? ""
+            let key = f.key_str() catch { e => fail TerrioError.Format { message: "STAC asset key error: $e" } }
             let href = (try f.value.str_or("href", "")).ok() ?? ""
             let mtype = (try f.value.str_or("type", "")).ok() ?? ""
             let title = (try f.value.str_or("title", "")).ok() ?? ""
