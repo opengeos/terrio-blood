@@ -268,6 +268,31 @@ test "GeoTIFF/COG write and read round-trip (DEFLATE, ZSTD, tiled COG, stats, cl
     assert mosaicked.width == 8 && mosaicked.height == 4
     assert_near(mosaicked.data[0], 10.0, 1e-6)
     assert_near(mosaicked.data[7], 20.0, 1e-6)
+
+    // Verify 1-bit mask + overview mask preservation without nodata, and masked mosaic compositing.
+    let no_nd_masked = RasterBuffer {
+        width: 2, height: 2, band_count: 1, pixel_type: .F32,
+        compression: 1, is_tiled: false, tile_width: 0, tile_length: 0,
+        is_bigtiff: false, overview_count: 0, transform: gt_left,
+        crs_spec: .Some("EPSG:4326"), nodata: .None,
+        mask: .Some([0u8, 0u8, 0u8, 0u8]),
+        data: [1.0, 2.0, 3.0, 4.0],
+    }
+    let m_opts = GeoTiffWriteOptions { overview_levels: 1, tile_size: 16, ..GeoTiffWriteOptions.cog_deflate() }
+    let m_bytes = write_geotiff_bytes(no_nd_masked, m_opts)?
+    let m_ovr = read_geotiff_overview_bytes(m_bytes.view_of(), 0)?
+    let m_ovr_stats = compute_band_stats(m_ovr, 0)?
+    assert m_ovr_stats.valid_count == 0
+    // Compositing a masked raster over a valid raster retains the earlier valid pixel.
+    let base_tile = RasterBuffer {
+        width: 2, height: 2, band_count: 1, pixel_type: .F32,
+        compression: 1, is_tiled: false, tile_width: 0, tile_length: 0,
+        is_bigtiff: false, overview_count: 0, transform: gt_left,
+        crs_spec: .Some("EPSG:4326"), nodata: .None, mask: .None,
+        data: [7.0, 7.0, 7.0, 7.0],
+    }
+    let comp = mosaic_rasters([base_tile, no_nd_masked], .None, .Nearest)?
+    assert_near(comp.data[0], 7.0, 1e-6)
 }
 
 test "WKT, WKB, planar geometry ops, GeoJSON, Shapefile, and CSV round-trips" {
