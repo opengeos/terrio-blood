@@ -211,13 +211,37 @@ test "MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and st
         }
         assert info_r.contains("FlatGeobuf")
 
-        // 7. unknown method returns JSON-RPC -32601
+        // 7. unknown method returns JSON-RPC -32601; missing method without id returns -32600
         let .Some(err_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":\"bad\",\"method\":\"no/such\"}") else {
             assert false; return
         }
         assert err_r.contains("-32601")
 
-        // 8. Full stdio loop via Stdio.Capture
+        let .Some(inv_r) = handle_mcp_request("{}") else {
+            assert false; return
+        }
+        assert inv_r.contains("-32600")
+
+        // 8. SSRF private/loopback/metadata host rejection in terrio_info
+        let .Some(ssrf1) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_info\",\"arguments\":{\"path\":\"http://169.254.169.254/latest/meta-data/\"}}}") else {
+            assert false; return
+        }
+        assert ssrf1.contains("\"isError\":true")
+        assert ssrf1.contains("refusing MCP remote fetch")
+
+        let .Some(ssrf2) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_info\",\"arguments\":{\"path\":\"http://localhost:8080/a.tif\"}}}") else {
+            assert false; return
+        }
+        assert ssrf2.contains("\"isError\":true")
+
+        // 9. Normalized ./path in-place write rejection in terrio_convert
+        let .Some(inplace_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_convert\",\"arguments\":{\"src\":\"./mcp_in.geojson\",\"dst\":\"mcp_in.geojson\",\"overwrite\":true}}}") else {
+            assert false; return
+        }
+        assert inplace_r.contains("\"isError\":true")
+        assert inplace_r.contains("in place")
+
+        // 10. Full stdio loop via Stdio.Capture
         provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_formats\",\"arguments\":{}}}\n")
             let rc = run_mcp_cmd([])

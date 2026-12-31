@@ -87,6 +87,142 @@ priv fn mcp_tools_list_json() -> str {
     s
 }
 
+priv fn mcp_normalize_path(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let prev_slash = false
+    for b in raw.view_of() {
+        let ch: u8 = if b == 92 { 47 } else { b }
+        if ch == 47 {
+            if !prev_slash {
+                out.push(47)
+                prev_slash = true
+            }
+        } else {
+            out.push(ch)
+            prev_slash = false
+        }
+    }
+    let s = (try std.text.from_utf8(out)).ok() ?? path.clone()
+    while s.starts_with("./") && s.len() > 2 {
+        let v: view str = s[2..]
+        s = v.to_owned()
+    }
+    while s.len() > 1 && s.ends_with("/") {
+        let v: view str = s[0..(s.len() - 1)]
+        s = v.to_owned()
+    }
+    s
+}
+
+priv fn mcp_is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s).view_of() {
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn mcp_parse_ipv4(host: str) -> Option<(u64, u64, u64, u64)> {
+    let parts: Vec<u64> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let bs = std.bytes.of_str(host)
+    for b in bs.view_of() {
+        if b == 46 {
+            let tok = (try std.text.from_utf8(cur)).ok() ?? ""
+            cur = Vec.new()
+            if !mcp_is_all_ascii_digits(tok) { return .None }
+            let n = (try std.text.parse_u64(tok)).ok() ?? 999
+            if n > 255 { return .None }
+            parts.push(n)
+        } else {
+            cur.push(b)
+        }
+    }
+    let last = (try std.text.from_utf8(cur)).ok() ?? ""
+    if !mcp_is_all_ascii_digits(last) { return .None }
+    let ln = (try std.text.parse_u64(last)).ok() ?? 999
+    if ln > 255 { return .None }
+    parts.push(ln)
+    if parts.len() != 4 { return .None }
+    .Some((parts[0], parts[1], parts[2], parts[3]))
+}
+
+priv fn mcp_validate_remote_url(uri: str) fails { terrio.TerrioError } {
+    let url = resolve_vfs_url(uri)?
+    let scheme_end = match try url.find("://") {
+        .Ok(p) => p + 3
+        .Err(_) => fail terrio.TerrioError.InvalidArgument { message: "invalid remote URL `$uri`" }
+    }
+    let rest_v: view str = url[scheme_end..]
+    let rest = rest_v.to_owned()
+    // Authority ends at '/', '?', or '#'
+    let auth_end = rest.len()
+    let rb = std.bytes.of_str(rest)
+    for i in 0..rb.len() {
+        let ch = rb[i]
+        if ch == 47 || ch == 63 || ch == 35 {
+            auth_end = i
+            break
+        }
+    }
+    let auth_v: view str = rest[0..auth_end]
+    let auth = auth_v.to_owned()
+    // Strip userinfo@
+    if (try auth.find("@")) is .Ok(at_pos) {
+        let after_v: view str = auth[(at_pos + 1)..]
+        auth = after_v.to_owned()
+    }
+    let lo = std.text.ascii_lower_str(auth)
+    let host = if lo.starts_with("[") {
+        let close_pos = match try lo.find("]") {
+            .Ok(p) => p
+            .Err(_) => fail terrio.TerrioError.InvalidArgument { message: "malformed IPv6 host in `$uri`" }
+        }
+        let inner_v: view str = lo[1..close_pos]
+        let inner = inner_v.to_owned()
+        // Reject loopback, unspecified, link-local, unique-local, IPv4-mapped IPv6
+        if inner == "::1" || inner == "::" || inner == "0:0:0:0:0:0:0:1"
+            || inner.starts_with("fe80:") || inner.starts_with("fc")
+            || inner.starts_with("fd") || inner.starts_with("::ffff:")
+        {
+            fail terrio.TerrioError.InvalidArgument { message: "refusing MCP remote fetch to private or loopback IPv6 host `$inner`" }
+        }
+        inner
+    } else {
+        let h = if (try lo.find(":")) is .Ok(colon_pos) {
+            let hv: view str = lo[0..colon_pos]
+            hv.to_owned()
+        } else {
+            lo
+        }
+        while h.ends_with(".") && h.len() > 1 {
+            let hv: view str = h[0..(h.len() - 1)]
+            h = hv.to_owned()
+        }
+        h
+    }
+    if host.is_empty() {
+        fail terrio.TerrioError.InvalidArgument { message: "empty host in remote URL `$uri`" }
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
+        || host.ends_with(".internal") || host == "metadata.goog"
+        || mcp_is_all_ascii_digits(host) || host.starts_with("0x")
+    {
+        fail terrio.TerrioError.InvalidArgument { message: "refusing MCP remote fetch to local or internal host `$host`" }
+    }
+    if mcp_parse_ipv4(host) is .Some((a, b, _, _)) {
+        let blocked = a == 0 || a == 10 || a == 127
+            || (a == 100 && b >= 64 && b <= 127)
+            || (a == 169 && b == 254)
+            || (a == 172 && b >= 16 && b <= 31)
+            || (a == 192 && b == 168)
+        if blocked {
+            fail terrio.TerrioError.InvalidArgument { message: "refusing MCP remote fetch to private, loopback, or link-local IPv4 host `$host`" }
+        }
+    }
+}
+
 priv fn mcp_inspect_path(path: str) -> str needs { std.sys.Fs, http.Client } fails { terrio.TerrioError } {
     let trimmed = path.clone()
     while trimmed.len() > 1 && (trimmed.ends_with("/") || trimmed.ends_with("\\")) {
@@ -98,6 +234,7 @@ priv fn mcp_inspect_path(path: str) -> str needs { std.sys.Fs, http.Client } fai
         return format_zarr_info(trimmed, meta)
     }
     let (raw, total_opt): (Vec<u8>, Option<u64>) = if is_remote_uri(path) {
+        mcp_validate_remote_url(path)?
         let (head, tot) = vfs_read_head(path, 65_536)?
         let hfmt = terrio.detect_format(path, head.view_of())
         let head_complete = tot is .Some(t) && t <= head.len()
@@ -292,10 +429,10 @@ priv fn mcp_call_tool(name: str, args_cur: Option<std.json.Cursor>) -> str needs
         let overwrite = ((try ac.opt_bool("overwrite")).ok() ?? .None) ?? false
         let .Some(src) = src_opt else { return mcp_tool_result("missing `src` path", true) }
         let .Some(dst) = dst_opt else { return mcp_tool_result("missing `dst` path", true) }
-        if src == dst {
+        if mcp_normalize_path(src) == mcp_normalize_path(dst) {
             return mcp_tool_result("refusing to overwrite source path `$src` in place", true)
         }
-        let dst_exists = std.sys.Fs.exists(dst) catch { std.sys.IoError { .. } => false }
+        let dst_exists = std.sys.Fs.exists(dst) catch { std.sys.IoError { .. } => true }
         if dst_exists && !overwrite {
             return mcp_tool_result("refusing to overwrite existing destination `$dst` (pass `overwrite: true` to allow)", true)
         }
@@ -351,7 +488,6 @@ pub fn handle_mcp_request(line: str) -> Option<str> needs { std.sys.Fs, http.Cli
     }
     let method_opt = (try root.opt_str("method")).ok() ?? .None
     let .Some(method) = method_opt else {
-        if !has_id { return .None }
         return .Some(mcp_err_resp(id_raw, -32600, "Invalid Request: missing method"))
     }
     // Notifications do not receive responses
