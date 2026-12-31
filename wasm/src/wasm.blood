@@ -46,10 +46,10 @@ pub fn transform_epsg(src_epsg: u32, dst_epsg: u32, x: f64, y: f64, z: f64, mut 
     }
     let pt = try {
         let (src, dst) = terrio_crs.Crs.from_epsg_pair(src_epsg, dst_epsg)?
-        if src.is_geographic && std.f64.abs(y * src.to_deg) > 90.0 {
-            return -2
-        }
         let tf = terrio_crs.Transform.new(src, dst)
+        terrio.validate_crs_coord(tf, x, y) catch {
+            terrio.TerrioError.Io { .. } | terrio.TerrioError.Format { .. } | terrio.TerrioError.Unsupported { .. } | terrio.TerrioError.InvalidArgument { .. } | terrio.TerrioError.Crs { .. } => return -2
+        }
         terrio_crs.Transform.transform_3d(tf, x, y, z)?
     } catch {
         terrio_crs.proj.CrsError { .. } => return -2
@@ -87,10 +87,13 @@ pub fn transform_bounds_epsg(
     }
     let b = try {
         let (src, dst) = terrio_crs.Crs.from_epsg_pair(src_epsg, dst_epsg)?
-        if src.is_geographic && (std.f64.abs(min_y * src.to_deg) > 90.0 || std.f64.abs(max_y * src.to_deg) > 90.0) {
-            return -2
-        }
         let tf = terrio_crs.Transform.new(src, dst)
+        terrio.validate_crs_coord(tf, min_x, min_y) catch {
+            terrio.TerrioError.Io { .. } | terrio.TerrioError.Format { .. } | terrio.TerrioError.Unsupported { .. } | terrio.TerrioError.InvalidArgument { .. } | terrio.TerrioError.Crs { .. } => return -2
+        }
+        terrio.validate_crs_coord(tf, max_x, max_y) catch {
+            terrio.TerrioError.Io { .. } | terrio.TerrioError.Format { .. } | terrio.TerrioError.Unsupported { .. } | terrio.TerrioError.InvalidArgument { .. } | terrio.TerrioError.Crs { .. } => return -2
+        }
         terrio_crs.Transform.transform_bounds(tf, terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y })?
     } catch {
         terrio_crs.proj.CrsError { .. } => return -2

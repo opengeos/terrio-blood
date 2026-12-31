@@ -48,6 +48,8 @@ pub fn reproject_point(src_spec: str, dst_spec: str, p: Point2) -> Point2 fails 
 /// Reproject a 2D bounding box with 21 densified interior points per edge (antimeridian and pole safe).
 pub fn reproject_bounds(src_spec: str, dst_spec: str, b: Bounds2) -> Bounds2 fails { TerrioError } {
     let tf = make_transform(src_spec, dst_spec)?
+    validate_crs_coord(tf, b.min_x, b.min_y)?
+    validate_crs_coord(tf, b.max_x, b.max_y)?
     let inp = terrio_crs.proj.Bounds2 { min_x: b.min_x, min_y: b.min_y, max_x: b.max_x, max_y: b.max_y }
     let out = terrio_crs.Transform.transform_bounds(tf, inp) catch {
         e => fail map_crs_err(e)
