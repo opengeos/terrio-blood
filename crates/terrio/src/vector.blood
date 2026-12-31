@@ -196,6 +196,32 @@ priv fn ring_centroid_area(ring: Vec<Point2>) -> (Point2, f64) {
     (Point2 { x: cx / (3.0 * a2), y: cy / (3.0 * a2) }, 0.5 * a2)
 }
 
+priv fn poly_centroid_area(rings: Vec<Vec<Point2>>) -> Option<(Point2, f64)> {
+    if rings.len() == 0 {
+        return .None
+    }
+    let (oc, oa_signed) = ring_centroid_area(rings[0])
+    let oa = std.f64.abs(oa_signed)
+    if oa == 0.0 {
+        return .Some((oc, 0.0))
+    }
+    let net_a = oa
+    let wx = oc.x * oa
+    let wy = oc.y * oa
+    for i in 1u64..rings.len() {
+        let (hc, ha_signed) = ring_centroid_area(rings[i])
+        let ha = std.f64.abs(ha_signed)
+        net_a -= ha
+        wx -= hc.x * ha
+        wy -= hc.y * ha
+    }
+    if net_a <= 0.0 {
+        .Some((oc, 0.0))
+    } else {
+        .Some((Point2 { x: wx / net_a, y: wy / net_a }, net_a))
+    }
+}
+
 /// Compute planar centroid of a geometry, or `.None` if empty.
 pub fn Geometry.centroid(g: Geometry) -> Option<Point2> {
     match g {
@@ -226,9 +252,7 @@ pub fn Geometry.centroid(g: Geometry) -> Option<Point2> {
             if wsum == 0.0 { .Some(pts[0]) } else { .Some(Point2 { x: sx / wsum, y: sy / wsum }) }
         }
         .Polygon(rings) => {
-            if rings.len() == 0 { return .None }
-            let (c, _) = ring_centroid_area(rings[0])
-            .Some(c)
+            if poly_centroid_area(rings) is .Some((c, _)) { .Some(c) } else { .None }
         }
         .MultiLineString(lines) => {
             let sx = 0.0
@@ -249,12 +273,10 @@ pub fn Geometry.centroid(g: Geometry) -> Option<Point2> {
             let sy = 0.0
             let asum = 0.0
             for rings in polys {
-                if rings.len() > 0 {
-                    let (c, a) = ring_centroid_area(rings[0])
-                    let aa = std.f64.abs(a)
-                    sx += c.x * aa
-                    sy += c.y * aa
-                    asum += aa
+                if poly_centroid_area(rings) is .Some((c, a)) {
+                    sx += c.x * a
+                    sy += c.y * a
+                    asum += a
                 }
             }
             if asum == 0.0 { .None } else { .Some(Point2 { x: sx / asum, y: sy / asum }) }
@@ -433,7 +455,8 @@ pub fn VectorLayer.bounds(layer: VectorLayer) -> Option<Bounds2> {
     acc
 }
 
-/// Filter features in `layer` whose geometry bounding box intersects `b`.
+/// Spatial bounding-box filter: keeps whole features whose geometry bounding box intersects `b`
+/// (does not geometrically slice crossing geometries).
 pub fn VectorLayer.clip_bounds(layer: VectorLayer, b: Bounds2) -> VectorLayer {
     let out: Vec<Feature> = []
     for feat in layer.features {

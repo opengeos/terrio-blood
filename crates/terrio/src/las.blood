@@ -91,6 +91,9 @@ pub fn parse_las_header(b: [u8]) -> LasHeader fails { TerrioError } {
     let sys_id = las_ascii(b, 26, 32)
     let gen_sw = las_ascii(b, 58, 32)
     let header_size = las_u16(b, 94)
+    if header_size < 227 {
+        fail TerrioError.Format { message: "LAS header size $header_size is below the 227-byte minimum" }
+    }
     let offset_to_points = las_u32(b, 96)
     let num_vlrs = las_u32(b, 100)
     let raw_fmt = b[104]
@@ -267,6 +270,10 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
         min_x = 0.0; max_x = 0.0; min_y = 0.0; max_y = 0.0; min_z = 0.0; max_z = 0.0
     }
     let scale = 0.001
+    let max_span = 2_147_483.0
+    if (max_x - min_x) > max_span || (max_y - min_y) > max_span || (max_z - min_z) > max_span {
+        fail TerrioError.InvalidArgument { message: "LAS point cloud extent exceeds signed 32-bit range at 0.001 scale" }
+    }
     let ox = min_x
     let oy = min_y
     let oz = min_z

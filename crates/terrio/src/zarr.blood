@@ -135,6 +135,15 @@ pub fn write_zarr_v3_f32(dir: str, rows: u64, cols: u64, vals: Vec<f64>) needs {
 /// Read a single-chunk Zarr v3 `float32` 2D chunk (`c/0/0`) via `std.sys.Fs`.
 pub fn read_zarr_v3_f32(dir: str) -> (ZarrMeta, Vec<f64>) needs { std.sys.Fs } fails { TerrioError } {
     let meta = read_zarr_meta(dir)?
+    if meta.zarr_format != 3 {
+        fail TerrioError.Unsupported { feature: "Zarr v${meta.zarr_format} chunk decoding (only Zarr v3 single-chunk float32 is supported)" }
+    }
+    if meta.data_type != "float32" {
+        fail TerrioError.Unsupported { feature: "Zarr dtype `${meta.data_type}` (expected float32)" }
+    }
+    if meta.shape.len() != 2 || meta.chunks.len() != 2 || meta.shape[0] != meta.chunks[0] || meta.shape[1] != meta.chunks[1] {
+        fail TerrioError.Unsupported { feature: "multi-chunk or non-2D Zarr array in read_zarr_v3_f32" }
+    }
     let chunk_path = std.path.join(dir, "c/0/0")
     let raw = std.sys.Fs.read(chunk_path) catch {
         std.sys.IoError { kind, .. } => fail TerrioError.Io { path: chunk_path, message: "failed to read chunk: $kind" }
@@ -147,8 +156,10 @@ pub fn read_zarr_v3_f32(dir: str) -> (ZarrMeta, Vec<f64>) needs { std.sys.Fs } f
         std.compress.deflate.inflate_zlib(raw.view_of(), std.compress.deflate.Options.default()) catch {
             e => fail TerrioError.Format { message: "Zarr zlib decode failed: $e" }
         }
-    } else {
+    } else if meta.codec == "bytes" || meta.codec == "none" {
         raw
+    } else {
+        fail TerrioError.Unsupported { feature: "Zarr codec `${meta.codec}`" }
     }
     let n = decoded.len() / 4
     let vals: Vec<f64> = Vec.with_capacity(n)

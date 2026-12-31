@@ -36,7 +36,7 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 ## Phase 4: Point Clouds, Multidimensional & STAC (In Progress)
 
 - [x] LAS 1.2-1.4 binary header, VLR CRS (WKT / GeoKeys), and uncompressed point reader/writer (`crates/terrio/src/las.blood`) + `LasCloud.to_vector_layer`
-- [x] Zarr v2 (`.zarray`) and Zarr v3 (`zarr.json`) metadata parser + ZSTD/zlib chunk reader/writer (`crates/terrio/src/zarr.blood`)
+- [x] Zarr v2 (`.zarray`) and Zarr v3 (`zarr.json`) metadata parser + single-chunk Zarr v3 `float32` ZSTD/zlib chunk reader/writer (`crates/terrio/src/zarr.blood`)
 - [x] STAC 1.0/1.1 Item and ItemCollection parser + `terrio stac info` (`crates/terrio/src/stac.blood`)
 - [ ] LAZ/COPC point decompression, NetCDF arrays, and HTTP/S3/GCS virtual filesystem (`http`, `tls`, `cache`)
 

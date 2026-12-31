@@ -42,7 +42,9 @@ priv fn parse_stac_item_cursor(c: std.json.Cursor) -> StacItem fails { TerrioErr
             let .Some(ec) = el else { break }
             if (try ec.as_f64()) is .Ok(v) { nums.push(v) }
         }
-        if nums.len() >= 4 {
+        if nums.len() == 6 {
+            bbox = (try Bounds2.new(nums[0], nums[1], nums[3], nums[4])).ok()
+        } else if nums.len() >= 4 {
             bbox = (try Bounds2.new(nums[0], nums[1], nums[2], nums[3])).ok()
         }
     }
