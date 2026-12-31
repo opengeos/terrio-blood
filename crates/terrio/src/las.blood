@@ -200,11 +200,11 @@ pub fn parse_las_header(b: [u8]) -> LasHeader fails { TerrioError } {
     }
 }
 
-/// Read an uncompressed LAS 1.2-1.4 point cloud from raw bytes.
+/// Read a LAS 1.2-1.4 or chunked Point10 LAZ point cloud from raw bytes.
 pub fn read_las_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
     let hdr = parse_las_header(b)?
     if hdr.is_laz {
-        fail TerrioError.Unsupported { feature: "LAZ point decompression (header inspection is supported via parse_las_header)" }
+        return read_laz_bytes(b)?
     }
     let rec_len = hdr.point_record_len.to_u64()
     if rec_len < 20 {

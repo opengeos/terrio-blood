@@ -2,9 +2,9 @@
 
 namespace terrio_cli
 
-/// Format LAS / LAZ header metadata for `terrio info`.
-pub fn format_las_info(path: str, byte_size: u64, hdr: terrio.LasHeader) -> str {
-    let fmt = if hdr.is_laz { "LAZ" } else { "LAS" }
+/// Format LAS / LAZ / COPC header metadata for `terrio info`.
+pub fn format_las_info(path: str, byte_size: u64, hdr: terrio.LasHeader, copc: Option<terrio.CopcInfo> = .None) -> str {
+    let fmt = if copc is .Some(_) { "COPC LAZ" } else if hdr.is_laz { "LAZ" } else { "LAS" }
     let crs_str = sanitize_terminal_str(hdr.crs_spec ?? "(none)")
     let sw = sanitize_terminal_str(hdr.generating_software)
     let p_clean = sanitize_terminal_str(path)
@@ -14,7 +14,40 @@ pub fn format_las_info(path: str, byte_size: u64, hdr: terrio.LasHeader) -> str 
     let x1 = fmt_f64_trim(hdr.max_x, 4)
     let y1 = fmt_f64_trim(hdr.max_y, 4)
     let z1 = fmt_f64_trim(hdr.max_z, 4)
-    "Path:      $p_clean\nFormat:    $fmt ${hdr.version_major}.${hdr.version_minor}\nKind:      PointCloud\nBytes:     $byte_size\nPoints:    ${hdr.point_count} (format ${hdr.point_format}, ${hdr.point_record_len} B/pt)\nSoftware:  $sw\nCRS:       $crs_str\nBounds 3D: [$x0, $y0, $z0] - [$x1, $y1, $z1]\n"
+    let out = "Path:      $p_clean\nFormat:    $fmt ${hdr.version_major}.${hdr.version_minor}\nKind:      PointCloud\nBytes:     $byte_size\nPoints:    ${hdr.point_count} (format ${hdr.point_format}, ${hdr.point_record_len} B/pt)\nSoftware:  $sw\nCRS:       $crs_str\nBounds 3D: [$x0, $y0, $z0] - [$x1, $y1, $z1]\n"
+    if copc is .Some(ci) {
+        let sp = fmt_f64_trim(ci.spacing, 4)
+        let hs = fmt_f64_trim(ci.halfsize, 4)
+        out.push("COPC:      spacing=$sp halfsize=$hs root_hier=${ci.root_hier_size} B\n")
+    }
+    out
+}
+
+/// Format NetCDF-3 header metadata for `terrio info`.
+pub fn format_netcdf_info(path: str, byte_size: u64, nc: terrio.NetCdfFile) -> str {
+    let p_clean = sanitize_terminal_str(path)
+    let fmt = if nc.format_version == 2 { "NetCDF-3 (64-bit offset)" } else { "NetCDF-3 Classic" }
+    let dims_s = ""
+    for i in 0u64..nc.dimensions.len() {
+        if i > 0 { dims_s.push(", ") }
+        let d = nc.dimensions[i]
+        let dn = sanitize_terminal_str(d.name)
+        dims_s.push("$dn=${d.length}")
+        if d.is_unlimited { dims_s.push(" (unlimited)") }
+    }
+    if dims_s.is_empty() { dims_s = "(none)" }
+    let out = "Path:       $p_clean\nFormat:     $fmt\nKind:       Multidim\nBytes:      $byte_size\nDimensions: $dims_s\nVariables:  ${nc.variables.len()}\n"
+    for v in nc.variables {
+        let vn = sanitize_terminal_str(v.name)
+        let vt = terrio.NetCdfType.name(v.nc_type)
+        let sh = ""
+        for k in 0u64..v.shape.len() {
+            if k > 0 { sh.push(" x ") }
+            std.text.push_u64(mut sh, v.shape[k])
+        }
+        out.push("  - $vn ($vt, [$sh])\n")
+    }
+    out
 }
 
 /// Format Zarr v2/v3 metadata for `terrio info`.
@@ -69,27 +102,7 @@ pub fn sanitize_terminal_str(s: str) -> str {
     out
 }
 
-pub fn run_stac_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    if args.len() != 2 || args[0] != "info" {
-        std.sys.Stdio.eprintln("error: usage `terrio stac info <ITEM.json>`")
-        return 2
-    }
-    let txt = std.sys.Fs.read_text(args[1]) catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln(sanitize_terminal_str("error reading ${args[1]}: $kind"))
-            return 1
-        }
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln(sanitize_terminal_str("error: ${args[1]} is not valid UTF-8"))
-            return 1
-        }
-    }
-    let items = terrio.parse_stac_items(txt) catch {
-        e => {
-            std.sys.Stdio.eprintln("error: ${sanitize_terminal_str("$e")}")
-            return 1
-        }
-    }
+priv fn format_stac_items_summary(items: Vec<terrio.StacItem>) -> str {
     let out = "STAC Items: ${items.len()}\n"
     for it in items {
         let crs = sanitize_terminal_str(it.crs_spec ?? "(none)")
@@ -104,5 +117,118 @@ pub fn run_stac_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             out.push("  - $k: $href ($mt)\n")
         }
     }
-    write_out(out)
+    out
+}
+
+pub fn run_stac_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Client } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("error: usage `terrio stac info <FILE|URL>` or `terrio stac search <API_URL> [--collections C1,C2] [--bbox W,S,E,N] [--datetime RANGE] [--limit N]`")
+        return 2
+    }
+    if args[0] == "info" {
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("error: usage `terrio stac info <ITEM.json|URL>`")
+            return 2
+        }
+        let txt = if is_remote_uri(args[1]) {
+            let raw = vfs_read_all(args[1]) catch {
+                e => {
+                    std.sys.Stdio.eprintln(sanitize_terminal_str("error fetching ${args[1]}: $e"))
+                    return 1
+                }
+            }
+            std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("error: remote STAC document is not valid UTF-8")
+                    return 1
+                }
+            }
+        } else {
+            std.sys.Fs.read_text(args[1]) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln(sanitize_terminal_str("error reading ${args[1]}: $kind"))
+                    return 1
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln(sanitize_terminal_str("error: ${args[1]} is not valid UTF-8"))
+                    return 1
+                }
+            }
+        }
+        let items = terrio.parse_stac_items(txt) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${sanitize_terminal_str("$e")}")
+                return 1
+            }
+        }
+        return write_out(format_stac_items_summary(items))
+    }
+    if args[0] == "search" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("error: usage `terrio stac search <API_URL> [--collections C1,C2] [--bbox W,S,E,N] [--datetime RANGE] [--limit N]`")
+            return 2
+        }
+        let url = args[1]
+        let collections: Vec<str> = []
+        let bbox_opt: Option<terrio.Bounds2> = .None
+        let dt_opt: Option<str> = .None
+        let limit: u64 = 10
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--collections" && i + 1 < args.len() {
+                for c in args[i + 1].split(",") {
+                    let t = c.trim()
+                    if !t.is_empty() { collections.push(t) }
+                }
+                i += 2
+            } else if a == "--bbox" && i + 1 < args.len() {
+                let parts: Vec<f64> = []
+                for p in args[i + 1].split(",") {
+                    let v = std.num.parse_f64(p.trim()) catch {
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("error: invalid --bbox coordinate `$p`")
+                            return 2
+                        }
+                    }
+                    parts.push(v)
+                }
+                if parts.len() != 4 {
+                    std.sys.Stdio.eprintln("error: --bbox expects 4 comma-separated numbers `W,S,E,N`")
+                    return 2
+                }
+                let b = terrio.Bounds2.new(parts[0], parts[1], parts[2], parts[3]) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("error: $e")
+                        return 2
+                    }
+                }
+                bbox_opt = .Some(b)
+                i += 2
+            } else if a == "--datetime" && i + 1 < args.len() {
+                dt_opt = .Some(args[i + 1].clone())
+                i += 2
+            } else if a == "--limit" && i + 1 < args.len() {
+                limit = std.num.parse_u64(args[i + 1]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        std.sys.Stdio.eprintln("error: invalid --limit `${args[i + 1]}`")
+                        return 2
+                    }
+                }
+                i += 2
+            } else {
+                std.sys.Stdio.eprintln(sanitize_terminal_str("error: unknown stac search option `$a`"))
+                return 2
+            }
+        }
+        let items = stac_api_search(url, collections, bbox_opt, dt_opt, limit) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${sanitize_terminal_str("$e")}")
+                return 1
+            }
+        }
+        return write_out(format_stac_items_summary(items))
+    }
+    std.sys.Stdio.eprintln("error: usage `terrio stac info <FILE|URL>` or `terrio stac search <API_URL> ...`")
+    2
 }

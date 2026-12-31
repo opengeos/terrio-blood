@@ -1,0 +1,301 @@
+// Virtual Filesystem (VFS) for remote HTTP/HTTPS, S3, GCS, and Azure Blob URLs
+// backed by Blood's `http.Client` and `cache.Lru` block cache.
+// Lives in `terrio_cli` so `crates/terrio` and `wasm/` remain zero-import.
+
+namespace terrio_cli
+
+/// Return true if `path` uses a remote cloud or HTTP URI scheme.
+pub fn is_remote_uri(path: str) -> bool {
+    let lo = std.text.ascii_lower_str(path)
+    lo.starts_with("http://")
+        || lo.starts_with("https://")
+        || lo.starts_with("s3://")
+        || lo.starts_with("gs://")
+        || lo.starts_with("az://")
+        || lo.starts_with("abfs://")
+}
+
+/// Resolve `http://`, `https://`, `s3://bucket/key`, `gs://bucket/key`, or `az://container/blob`
+/// into an HTTPS/HTTP endpoint URL.
+pub fn resolve_vfs_url(uri: str, azure_account: Option<str> = .None) -> str fails { terrio.TerrioError } {
+    let lo = std.text.ascii_lower_str(uri)
+    if lo.starts_with("http://") || lo.starts_with("https://") {
+        return uri.clone()
+    }
+    if lo.starts_with("s3://") {
+        let rest_v: view str = uri[5..]
+        let rest = rest_v.to_owned()
+        let slash = match try rest.find("/") {
+            .Ok(p) => p
+            .Err(_) => fail terrio.TerrioError.InvalidArgument { message: "invalid s3:// URI (expected s3://bucket/key): `$uri`" }
+        }
+        let bucket = {
+            let b_v: view str = rest[0..slash]
+            b_v.to_owned()
+        }
+        let key = {
+            let k_v: view str = rest[(slash + 1)..]
+            k_v.to_owned()
+        }
+        if bucket.is_empty() || key.is_empty() {
+            fail terrio.TerrioError.InvalidArgument { message: "invalid s3:// URI (empty bucket or key): `$uri`" }
+        }
+        if bucket.contains(".") {
+            return "https://s3.amazonaws.com/$bucket/$key"
+        }
+        return "https://$bucket.s3.amazonaws.com/$key"
+    }
+    if lo.starts_with("gs://") {
+        let rest_v: view str = uri[5..]
+        let rest = rest_v.to_owned()
+        let slash = match try rest.find("/") {
+            .Ok(p) => p
+            .Err(_) => fail terrio.TerrioError.InvalidArgument { message: "invalid gs:// URI (expected gs://bucket/key): `$uri`" }
+        }
+        let bucket = {
+            let b_v: view str = rest[0..slash]
+            b_v.to_owned()
+        }
+        let key = {
+            let k_v: view str = rest[(slash + 1)..]
+            k_v.to_owned()
+        }
+        if bucket.is_empty() || key.is_empty() {
+            fail terrio.TerrioError.InvalidArgument { message: "invalid gs:// URI (empty bucket or key): `$uri`" }
+        }
+        return "https://storage.googleapis.com/$bucket/$key"
+    }
+    if lo.starts_with("az://") || lo.starts_with("abfs://") {
+        let prefix_len: u64 = if lo.starts_with("az://") { 5 } else { 7 }
+        let rest_v: view str = uri[prefix_len..]
+        let rest = rest_v.to_owned()
+        let slash = match try rest.find("/") {
+            .Ok(p) => p
+            .Err(_) => fail terrio.TerrioError.InvalidArgument { message: "invalid Azure URI (expected az://container/blob or abfs://container@account/blob): `$uri`" }
+        }
+        let head = {
+            let head_v: view str = rest[0..slash]
+            head_v.to_owned()
+        }
+        let blob = {
+            let blob_v: view str = rest[(slash + 1)..]
+            blob_v.to_owned()
+        }
+        if head.is_empty() || blob.is_empty() {
+            fail terrio.TerrioError.InvalidArgument { message: "invalid Azure URI: `$uri`" }
+        }
+        if (try head.find("@")) is .Ok(at_pos) {
+            let container = {
+                let c_v: view str = head[0..at_pos]
+                c_v.to_owned()
+            }
+            let account = {
+                let a_v: view str = head[(at_pos + 1)..]
+                a_v.to_owned()
+            }
+            if !account.is_empty() {
+                if account.contains(".") {
+                    return "https://$account/$container/$blob"
+                }
+                return "https://$account.blob.core.windows.net/$container/$blob"
+            }
+        }
+        let .Some(acct) = azure_account else {
+            fail terrio.TerrioError.InvalidArgument { message: "Azure URI `$uri` requires account name (az://container@account/blob or AZURE_STORAGE_ACCOUNT)" }
+        }
+        return "https://$acct.blob.core.windows.net/$head/$blob"
+    }
+    fail terrio.TerrioError.Unsupported { feature: "VFS URI scheme for `$uri`" }
+}
+
+/// Block-cached HTTP Range reader backed by `cache.Lru<u64, Vec<u8>>`.
+pub struct CachedHttpVfs {
+    pub url: str
+    pub block_size: u64
+    pub total_size: Option<u64>
+    pub range_requests: u64
+    pub cache_hits: u64
+    priv blocks: cache.Lru<u64, Vec<u8>>
+}
+
+/// Create a new block-cached HTTP Range reader for `uri` (default 64 KiB blocks, 64-block LRU cache).
+pub fn CachedHttpVfs.new(
+    uri: str,
+    block_size: u64 = 65_536,
+    max_blocks: u64 = 64,
+) -> CachedHttpVfs fails { terrio.TerrioError } {
+    if block_size == 0 || max_blocks == 0 {
+        fail terrio.TerrioError.InvalidArgument { message: "VFS block_size and max_blocks must be positive" }
+    }
+    let resolved = resolve_vfs_url(uri)?
+    let lru = cache.Lru.new<u64, Vec<u8>>(max_blocks) catch {
+        e => fail terrio.TerrioError.Format { message: "VFS cache init failed: $e" }
+    }
+    CachedHttpVfs {
+        url: resolved
+        block_size
+        total_size: .None
+        range_requests: 0
+        cache_hits: 0
+        blocks: lru
+    }
+}
+
+/// Fetch one block (`blk_idx`) via HTTP `Range` request, returning cached bytes on LRU hit.
+pub fn CachedHttpVfs.fetch_block(mut vfs: CachedHttpVfs, blk_idx: u64) -> Vec<u8> needs { http.Client } fails { terrio.TerrioError } {
+    if vfs.blocks.get(blk_idx) is .Some(hit) {
+        vfs.cache_hits += 1
+        return hit
+    }
+    let start = blk_idx * vfs.block_size
+    let end = start + vfs.block_size - 1
+    let range_hdr = "bytes=$start-$end"
+    let req0 = http.ClientRequest.get(vfs.url)
+    let req = req0.with_header("Range", range_hdr) catch {
+        e => fail terrio.TerrioError.Io { path: vfs.url.clone(), message: "VFS Range header error: $e" }
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail terrio.TerrioError.Io { path: vfs.url.clone(), message: "VFS HTTP Range fetch failed: $e" }
+    }
+    if resp.status != 206 && resp.status != 200 {
+        fail terrio.TerrioError.Io { path: vfs.url.clone(), message: "VFS HTTP status ${resp.status}" }
+    }
+    vfs.range_requests += 1
+    if resp.header("Content-Range") is .Some(cr) {
+        if (try cr.find("/")) is .Ok(sp) {
+            let tot_v: view str = cr[(sp + 1)..]
+            let tot_opt: Option<u64> = try std.num.parse_u64(tot_v.to_owned().trim())
+            if tot_opt is .Some(tot) {
+                vfs.total_size = .Some(tot)
+            }
+        }
+    } else if resp.status == 200 {
+        vfs.total_size = .Some(resp.body.len())
+    }
+    let block_data: Vec<u8> = if resp.status == 200 {
+        // Server ignored Range and returned the whole resource; slice the requested block
+        if start >= resp.body.len() {
+            []
+        } else {
+            let slice_end = std.num.min(start + vfs.block_size, resp.body.len())
+            let v: Vec<u8> = Vec.with_capacity(slice_end - start)
+            v.push_bytes(resp.body.view_of()[start..slice_end])
+            v
+        }
+    } else {
+        resp.body
+    }
+    let _ = vfs.blocks.put(blk_idx, block_data.clone())
+    block_data
+}
+
+/// Read `[offset .. offset + len)` across cached HTTP Range blocks.
+pub fn CachedHttpVfs.read_range(mut vfs: CachedHttpVfs, offset: u64, len: u64) -> Vec<u8> needs { http.Client } fails { terrio.TerrioError } {
+    if len == 0 { return [] }
+    if len > 67_108_864 {
+        fail terrio.TerrioError.InvalidArgument { message: "VFS range read exceeds 64 MiB cap" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(len, 65_536))
+    let cur = offset
+    let rem = len
+    while rem > 0 {
+        let blk_idx = cur / vfs.block_size
+        let blk_off = cur % vfs.block_size
+        let blk = CachedHttpVfs.fetch_block(mut vfs, blk_idx)?
+        if blk_off >= blk.len() {
+            break
+        }
+        let avail = blk.len() - blk_off
+        let take = std.num.min(avail, rem)
+        out.push_bytes(blk.view_of()[blk_off..(blk_off + take)])
+        cur += take
+        rem -= take
+        if blk.len() < vfs.block_size {
+            break
+        }
+    }
+    out
+}
+
+/// Probe a remote dataset's leading header bytes (up to `head_bytes`, default 64 KiB) via
+/// `CachedHttpVfs` HTTP Range requests, returning `(head_bytes, known_total_size)`.
+pub fn vfs_read_head(uri: str, head_bytes: u64 = 65_536) -> (Vec<u8>, Option<u64>) needs { http.Client } fails { terrio.TerrioError } {
+    let vfs = CachedHttpVfs.new(uri, head_bytes, 16)?
+    let head = CachedHttpVfs.read_range(mut vfs, 0, head_bytes)?
+    (head, vfs.total_size)
+}
+
+/// Fetch a full remote resource (up to `max_bytes`, default 32 MiB) via `http.Client`.
+pub fn vfs_read_all(uri: str, max_bytes: u64 = 33_554_432) -> Vec<u8> needs { http.Client } fails { terrio.TerrioError } {
+    let resolved = resolve_vfs_url(uri)?
+    let req = http.ClientRequest {
+        method: .Get
+        url: resolved.clone()
+        max_response_bytes: max_bytes
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail terrio.TerrioError.Io { path: resolved.clone(), message: "HTTP GET failed: $e" }
+    }
+    if !resp.is_ok() {
+        fail terrio.TerrioError.Io { path: resolved, message: "HTTP status ${resp.status}" }
+    }
+    resp.body
+}
+
+/// Execute a live STAC API `/search` POST request via `http.Client` and parse returned STAC Items.
+pub fn stac_api_search(
+    api_url: str,
+    collections: Vec<str>,
+    bbox: Option<terrio.Bounds2>,
+    datetime: Option<str>,
+    limit: u64,
+) -> Vec<terrio.StacItem> needs { http.Client } fails { terrio.TerrioError } {
+    let body = "{"
+    let has_field = false
+    if collections.len() > 0 {
+        body.push("\"collections\":[")
+        for i in 0u64..collections.len() {
+            if i > 0 { body.push(",") }
+            let esc = collections[i].replace("\\", "\\\\").replace("\"", "\\\"")
+            body.push("\"$esc\"")
+        }
+        body.push("]")
+        has_field = true
+    }
+    if bbox is .Some(b) {
+        if has_field { body.push(",") }
+        let s0 = fmt_f64_trim(b.min_x, 8)
+        let s1 = fmt_f64_trim(b.min_y, 8)
+        let s2 = fmt_f64_trim(b.max_x, 8)
+        let s3 = fmt_f64_trim(b.max_y, 8)
+        body.push("\"bbox\":[$s0,$s1,$s2,$s3]")
+        has_field = true
+    }
+    if datetime is .Some(dt) && !dt.is_empty() {
+        if has_field { body.push(",") }
+        let esc = dt.replace("\\", "\\\\").replace("\"", "\\\"")
+        body.push("\"datetime\":\"$esc\"")
+        has_field = true
+    }
+    if limit > 0 {
+        if has_field { body.push(",") }
+        body.push("\"limit\":$limit")
+    }
+    body.push("}")
+
+    let req = http.ClientRequest {
+        method: .Post
+        url: api_url.clone()
+        body: http.ClientBody.Json { data: body }
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail terrio.TerrioError.Io { path: api_url.clone(), message: "STAC API search failed: $e" }
+    }
+    if !resp.is_ok() {
+        fail terrio.TerrioError.Io { path: api_url.clone(), message: "STAC API returned HTTP ${resp.status}" }
+    }
+    let text = std.text.from_utf8(resp.body) catch {
+        std.Malformed { .. } => fail terrio.TerrioError.Format { message: "STAC API response is not valid UTF-8" }
+    }
+    terrio.parse_stac_items(text)?
+}

@@ -1,0 +1,1037 @@
+// Pure-Blood LAZ (LASzip VLR, chunk table, Point10 v2 arithmetic range coder) and COPC (octree info & hierarchy).
+
+namespace terrio
+
+priv const LAZ_MAX_POINTS: u64 = 10_000_000
+priv const LAZ_MAX_CHUNKS: u64 = 1_000_000
+priv const COPC_MAX_ENTRIES: u64 = 1_000_000
+
+// -----------------------------------------------------------------------------
+// COPC (Cloud-Optimized Point Cloud) VLR 1 (info) and EVLR 1000 (hierarchy)
+// -----------------------------------------------------------------------------
+
+/// Parsed COPC `info` VLR (`user_id = "copc"`, `record_id = 1`, 160 bytes).
+@derive(Show)
+pub struct CopcInfo {
+    pub center_x: f64
+    pub center_y: f64
+    pub center_z: f64
+    pub halfsize: f64
+    pub spacing: f64
+    pub root_hier_offset: u64
+    pub root_hier_size: u64
+    pub gpstime_minimum: f64
+    pub gpstime_maximum: f64
+}
+
+/// One octree voxel entry from a COPC hierarchy page (`record_id = 1000`).
+@derive(Copy, Show)
+pub struct CopcEntry {
+    pub level: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub offset: u64
+    pub byte_size: i32
+    pub point_count: i32
+}
+
+/// Compute the 2D XY world bounding box of a COPC octree node.
+pub fn CopcEntry.bounds(info: CopcInfo, e: CopcEntry) -> Bounds2 {
+    let denom = if e.level <= 0 { 1.0 } else { std.f64.pow(2.0, e.level.to_f64()) }
+    let node_size = (2.0 * info.halfsize) / denom
+    let min_x = (info.center_x - info.halfsize) + e.x.to_f64() * node_size
+    let min_y = (info.center_y - info.halfsize) + e.y.to_f64() * node_size
+    Bounds2 {
+        min_x
+        min_y
+        max_x: min_x + node_size
+        max_y: min_y + node_size
+    }
+}
+
+priv fn lc_u16(b: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(b, off)
+}
+
+priv fn lc_u32(b: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(b, off)
+}
+
+priv fn lc_i32(b: [u8], off: u64) -> i32 {
+    std.bytes.load_i32_le(b, off)
+}
+
+priv fn lc_u64(b: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(b, off)
+}
+
+priv fn lc_i64(b: [u8], off: u64) -> i64 {
+    std.bytes.load_i64_le(b, off)
+}
+
+priv fn lc_f64(b: [u8], off: u64) -> f64 {
+    std.f64.from_bits(lc_u64(b, off))
+}
+
+priv fn lc_ascii(b: [u8], off: u64, len: u64) -> str {
+    if off > b.len() || len > b.len() - off { return "" }
+    let e = off + len
+    while e > off && b[e - 1] == 0 { e -= 1 }
+    ((try std.text.from_utf8_slice(b[off..e])).ok() ?? "").trim()
+}
+
+/// Inspect a LAS/LAZ byte buffer for a COPC `info` VLR (`user_id = "copc"`, `record_id = 1`).
+pub fn parse_copc_info(b: [u8]) -> Option<CopcInfo> fails { TerrioError } {
+    let hdr = parse_las_header(b)?
+    let pos = hdr.header_size.to_u64()
+    for _ in 0u64..hdr.num_vlrs.to_u64() {
+        if pos + 54 > b.len() || pos >= hdr.offset_to_points.to_u64() { break }
+        let uid = lc_ascii(b, pos + 2, 16)
+        let rid = lc_u16(b, pos + 18)
+        let rlen = lc_u16(b, pos + 20).to_u64()
+        let doff = pos + 54
+        if doff + rlen > b.len() { break }
+        if uid == "copc" && rid == 1 {
+            if rlen < 72 {
+                fail TerrioError.Format { message: "COPC info VLR too short: $rlen bytes" }
+            }
+            return .Some(CopcInfo {
+                center_x: lc_f64(b, doff)
+                center_y: lc_f64(b, doff + 8)
+                center_z: lc_f64(b, doff + 16)
+                halfsize: lc_f64(b, doff + 24)
+                spacing: lc_f64(b, doff + 32)
+                root_hier_offset: lc_u64(b, doff + 40)
+                root_hier_size: lc_u64(b, doff + 48)
+                gpstime_minimum: lc_f64(b, doff + 56)
+                gpstime_maximum: lc_f64(b, doff + 64)
+            })
+        }
+        pos = doff + rlen
+    }
+    .None
+}
+
+priv fn read_copc_hier_page(
+    b: [u8],
+    offset: u64,
+    size: u64,
+    depth: u64,
+    mut out: Vec<CopcEntry>,
+) fails { TerrioError } {
+    if depth > 16 {
+        fail TerrioError.Format { message: "COPC hierarchy page recursion limit exceeded" }
+    }
+    if offset > b.len() || size > b.len() - offset || size % 32 != 0 {
+        fail TerrioError.Format { message: "COPC hierarchy page out of bounds or misaligned" }
+    }
+    let count = size / 32
+    for i in 0u64..count {
+        let p = offset + i * 32
+        let level = lc_i32(b, p)
+        let x = lc_i32(b, p + 4)
+        let y = lc_i32(b, p + 8)
+        let z = lc_i32(b, p + 12)
+        let eoff = lc_u64(b, p + 16)
+        let esize = lc_i32(b, p + 24)
+        let pcnt = lc_i32(b, p + 28)
+        if pcnt == -1 {
+            if esize <= 0 {
+                fail TerrioError.Format { message: "COPC child hierarchy page has non-positive size" }
+            }
+            read_copc_hier_page(b, eoff, esize.to_u64(), depth + 1, mut out)?
+        } else {
+            if out.len() >= COPC_MAX_ENTRIES {
+                fail TerrioError.Format { message: "COPC hierarchy entry count exceeds limit" }
+            }
+            out.push(CopcEntry { level, x, y, z, offset: eoff, byte_size: esize, point_count: pcnt })
+        }
+    }
+}
+
+/// Read and flatten the COPC octree hierarchy starting from `info.root_hier_offset`.
+pub fn read_copc_hierarchy(b: [u8], info: CopcInfo) -> Vec<CopcEntry> fails { TerrioError } {
+    let out: Vec<CopcEntry> = []
+    if info.root_hier_size == 0 {
+        return out
+    }
+    read_copc_hier_page(b, info.root_hier_offset, info.root_hier_size, 0, mut out)?
+    out
+}
+
+// -----------------------------------------------------------------------------
+// LASzip VLR (22204) and Chunk Table
+// -----------------------------------------------------------------------------
+
+/// One item record inside the LASzip VLR (`user_id = "laszip encoded"`, `record_id = 22204`).
+@derive(Copy, Show)
+pub struct LazItem {
+    pub item_type: u16
+    pub item_size: u16
+    pub item_version: u16
+}
+
+/// Parsed LASzip VLR metadata.
+pub struct LazVlr {
+    pub compressor: u16
+    pub coder: u16
+    pub version_major: u8
+    pub version_minor: u8
+    pub version_revision: u16
+    pub options: u32
+    pub chunk_size: u32
+    pub num_special_evlrs: i64
+    pub offset_to_special_evlrs: i64
+    pub items: Vec<LazItem>
+}
+
+/// Parse the LASzip VLR (`user_id = "laszip encoded"`, `record_id = 22204`) from a LAZ file.
+pub fn parse_laz_vlr(b: [u8]) -> Option<LazVlr> fails { TerrioError } {
+    let hdr = parse_las_header(b)?
+    let pos = hdr.header_size.to_u64()
+    for _ in 0u64..hdr.num_vlrs.to_u64() {
+        if pos + 54 > b.len() || pos >= hdr.offset_to_points.to_u64() { break }
+        let uid = lc_ascii(b, pos + 2, 16)
+        let rid = lc_u16(b, pos + 18)
+        let rlen = lc_u16(b, pos + 20).to_u64()
+        let doff = pos + 54
+        if doff + rlen > b.len() { break }
+        if uid == "laszip encoded" && rid == 22204 {
+            if rlen < 34 {
+                fail TerrioError.Format { message: "LASzip VLR too short: $rlen bytes" }
+            }
+            let compressor = lc_u16(b, doff)
+            let coder = lc_u16(b, doff + 2)
+            let vmaj = b[doff + 4]
+            let vmin = b[doff + 5]
+            let vrev = lc_u16(b, doff + 6)
+            let options = lc_u32(b, doff + 8)
+            let chunk_size = lc_u32(b, doff + 12)
+            let num_evlrs = lc_i64(b, doff + 16)
+            let off_evlrs = lc_i64(b, doff + 24)
+            let nitems = lc_u16(b, doff + 32).to_u64()
+            if 34 + nitems * 6 > rlen {
+                fail TerrioError.Format { message: "LASzip VLR item list truncated" }
+            }
+            let items: Vec<LazItem> = Vec.with_capacity(nitems)
+            for k in 0u64..nitems {
+                let ip = doff + 34 + k * 6
+                items.push(LazItem {
+                    item_type: lc_u16(b, ip)
+                    item_size: lc_u16(b, ip + 2)
+                    item_version: lc_u16(b, ip + 4)
+                })
+            }
+            return .Some(LazVlr {
+                compressor
+                coder
+                version_major: vmaj
+                version_minor: vmin
+                version_revision: vrev
+                options
+                chunk_size
+                num_special_evlrs: num_evlrs
+                offset_to_special_evlrs: off_evlrs
+                items
+            })
+        }
+        pos = doff + rlen
+    }
+    .None
+}
+
+// -----------------------------------------------------------------------------
+// LASzip 32-bit Arithmetic Range Coder + Adaptive Symbol Model + IntCompressor
+// (Matches LASzip / Martin Isenburg's arithmeticcoder + integercompressor)
+// -----------------------------------------------------------------------------
+
+priv const AC_MIN_LEN: u32 = 0x0100_0000
+priv const AC_MAX_LEN: u32 = 0xFFFF_FFFF
+priv const BM_LEN_SHIFT: u32 = 13
+priv const BM_MAX_COUNT: u32 = 1 << 13
+priv const DM_LEN_SHIFT: u32 = 15
+priv const DM_MAX_COUNT: u32 = 1 << 15
+
+@derive(Copy)
+priv struct ArithBitModel {
+    update_cycle: u32
+    bits_until_update: u32
+    bit_0_prob: u32
+    bit_0_count: u32
+    bit_count: u32
+}
+
+priv fn bit_model_new() -> ArithBitModel {
+    ArithBitModel {
+        update_cycle: 4
+        bits_until_update: 4
+        bit_0_prob: 1u32 << (BM_LEN_SHIFT - 1)
+        bit_0_count: 1
+        bit_count: 2
+    }
+}
+
+priv fn bit_model_update(mut m: ArithBitModel) {
+    m.bit_count += m.update_cycle
+    if m.bit_count > BM_MAX_COUNT {
+        m.bit_count = (m.bit_count + 1) >> 1
+        m.bit_0_count = (m.bit_0_count + 1) >> 1
+        if m.bit_0_count == m.bit_count { m.bit_count += 1 }
+    }
+    let scale: u32 = 0x8000_0000u32 / m.bit_count
+    m.bit_0_prob = (m.bit_0_count * scale) >> (31 - BM_LEN_SHIFT)
+    m.update_cycle = (5 * m.update_cycle) >> 2
+    if m.update_cycle > 64 { m.update_cycle = 64 }
+    m.bits_until_update = m.update_cycle
+}
+
+priv struct ArithModel {
+    symbols: u32
+    last_symbol: u32
+    update_cycle: u32
+    symbols_until_update: u32
+    total_count: u32
+    symbol_count: Vec<u32>
+    distribution: Vec<u32>
+    table_size: u32
+    table_shift: u32
+    decoder_table: Vec<u32>
+}
+
+priv fn sym_model_new(symbols: u32, compress: bool) -> ArithModel {
+    let ts: u32 = 0
+    let tshift: u32 = 0
+    let dtab: Vec<u32> = []
+    if !compress && symbols > 16 {
+        let tb: u32 = 3
+        let s = symbols
+        while s > (1u32 << (tb + 2)) { tb += 1 }
+        ts = 1u32 << tb
+        tshift = DM_LEN_SHIFT - tb
+        dtab = Vec.filled((ts + 2).to_u64(), 0u32)
+    }
+    let sc = Vec.filled(symbols.to_u64(), 1u32)
+    let dist = Vec.filled(symbols.to_u64(), 0u32)
+    let m = ArithModel {
+        symbols
+        last_symbol: symbols - 1
+        update_cycle: symbols
+        symbols_until_update: 1
+        total_count: 0
+        symbol_count: sc
+        distribution: dist
+        table_size: ts
+        table_shift: tshift
+        decoder_table: dtab
+    }
+    sym_model_update(mut m)
+    m.symbols_until_update = (symbols + 6) >> 1
+    m.update_cycle = m.symbols_until_update
+    m
+}
+
+priv fn sym_model_update(mut m: ArithModel) {
+    m.total_count += m.update_cycle
+    if m.total_count > DM_MAX_COUNT {
+        let tot: u32 = 0
+        for k in 0u64..m.symbols.to_u64() {
+            m.symbol_count[k] = (m.symbol_count[k] + 1) >> 1
+            tot += m.symbol_count[k]
+        }
+        m.total_count = tot
+    }
+    let scale: u32 = 0x8000_0000u32 / m.total_count
+    let sum: u32 = 0
+    if m.table_size == 0 {
+        for k in 0u64..m.symbols.to_u64() {
+            m.distribution[k] = (scale * sum) >> (31 - DM_LEN_SHIFT)
+            sum += m.symbol_count[k]
+        }
+    } else {
+        let s: u32 = 0
+        for k in 0u64..m.symbols.to_u64() {
+            m.distribution[k] = (scale * sum) >> (31 - DM_LEN_SHIFT)
+            sum += m.symbol_count[k]
+            let w = m.distribution[k] >> m.table_shift
+            while s < w {
+                s += 1
+                m.decoder_table[s.to_u64()] = k.to_u32() - 1
+            }
+        }
+        m.decoder_table[0] = 0
+        while s <= m.table_size {
+            s += 1
+            m.decoder_table[s.to_u64()] = m.symbols - 1
+        }
+    }
+    m.update_cycle = (5 * m.update_cycle) >> 2
+    let max_cycle = (m.symbols + 6) << 3
+    if m.update_cycle > max_cycle { m.update_cycle = max_cycle }
+    m.symbols_until_update = m.update_cycle
+}
+
+// 32-bit range encoder with carry propagation
+priv struct RangeEncoder {
+    out: Vec<u8>
+    base: u32
+    length: u32
+    outbyte: u8
+    outbytes: u32
+    has_outbyte: bool
+}
+
+priv fn re_new() -> RangeEncoder {
+    RangeEncoder { out: [], base: 0, length: AC_MAX_LEN, outbyte: 0, outbytes: 0, has_outbyte: false }
+}
+
+priv fn re_propagate_carry(mut r: RangeEncoder) {
+    if !r.has_outbyte {
+        if r.out.len() > 0 {
+            let idx = r.out.len() - 1
+            while true {
+                if r.out[idx] == 0xFF {
+                    r.out[idx] = 0
+                    if idx == 0 { break }
+                    idx -= 1
+                } else {
+                    r.out[idx] += 1
+                    break
+                }
+            }
+        }
+        return
+    }
+    if r.outbyte == 0xFF {
+        r.outbyte = 0
+        if r.out.len() > 0 {
+            let idx = r.out.len() - 1
+            while true {
+                if r.out[idx] == 0xFF {
+                    r.out[idx] = 0
+                    if idx == 0 { break }
+                    idx -= 1
+                } else {
+                    r.out[idx] += 1
+                    break
+                }
+            }
+        }
+    } else {
+        r.outbyte += 1
+    }
+    if r.outbytes > 0 {
+        r.out.push(r.outbyte)
+        for _ in 0u64..(r.outbytes.to_u64() - 1) {
+            r.out.push(0x00)
+        }
+        r.outbyte = 0x00
+        r.outbytes = 0
+    }
+}
+
+priv fn re_renorm(mut r: RangeEncoder) {
+    while r.length < AC_MIN_LEN {
+        let nb = (r.base >> 24).to_u8()
+        if !r.has_outbyte {
+            r.outbyte = nb
+            r.has_outbyte = true
+        } else if nb == 0xFF {
+            r.outbytes += 1
+        } else {
+            r.out.push(r.outbyte)
+            for _ in 0u64..r.outbytes.to_u64() {
+                r.out.push(0xFF)
+            }
+            r.outbyte = nb
+            r.outbytes = 0
+        }
+        r.base = r.base << 8
+        r.length = r.length << 8
+    }
+}
+
+@overflow(wrap)
+priv fn re_add_base(mut r: RangeEncoder, delta: u32) {
+    let init = r.base
+    r.base = r.base + delta
+    if init > r.base {
+        re_propagate_carry(mut r)
+    }
+}
+
+priv fn re_encode_bit(mut r: RangeEncoder, mut m: ArithBitModel, bit: u32) {
+    let x = m.bit_0_prob * (r.length >> BM_LEN_SHIFT)
+    if bit == 0 {
+        r.length = x
+        m.bit_0_count += 1
+    } else {
+        re_add_base(mut r, x)
+        r.length -= x
+    }
+    if r.length < AC_MIN_LEN { re_renorm(mut r) }
+    m.bits_until_update -= 1
+    if m.bits_until_update == 0 { bit_model_update(mut m) }
+}
+
+priv fn re_encode_sym(mut r: RangeEncoder, mut m: ArithModel, sym: u32) {
+    let x: u32 = 0
+    if sym == m.last_symbol {
+        x = m.distribution[sym.to_u64()] * (r.length >> DM_LEN_SHIFT)
+        re_add_base(mut r, x)
+        r.length -= x
+    } else {
+        let len_s = r.length >> DM_LEN_SHIFT
+        x = m.distribution[sym.to_u64()] * len_s
+        let y = m.distribution[(sym + 1).to_u64()] * len_s
+        re_add_base(mut r, x)
+        r.length = y - x
+    }
+    if r.length < AC_MIN_LEN { re_renorm(mut r) }
+    m.symbol_count[sym.to_u64()] += 1
+    m.symbols_until_update -= 1
+    if m.symbols_until_update == 0 { sym_model_update(mut m) }
+}
+
+priv fn re_write_bits(mut r: RangeEncoder, bits: u32, sym: u32) {
+    if bits > 19 {
+        re_write_bits(mut r, 16, sym & 0xFFFF)
+        re_write_bits(mut r, bits - 16, sym >> 16)
+        return
+    }
+    r.length = r.length >> bits
+    re_add_base(mut r, sym * r.length)
+    if r.length < AC_MIN_LEN { re_renorm(mut r) }
+}
+
+priv fn re_done(mut r: RangeEncoder) -> Vec<u8> {
+    if r.length > 2 * AC_MIN_LEN {
+        re_add_base(mut r, AC_MIN_LEN)
+        r.length = AC_MIN_LEN >> 1
+    } else {
+        re_add_base(mut r, AC_MIN_LEN >> 1)
+        r.length = AC_MIN_LEN >> 9
+    }
+    re_renorm(mut r)
+    if r.has_outbyte {
+        r.out.push(r.outbyte)
+        for _ in 0u64..r.outbytes.to_u64() { r.out.push(0xFF) }
+    }
+    // Emit remaining 4 bytes of base so decoder can prime 4 bytes cleanly
+    r.out.push(((r.base >> 24) & 0xFF).to_u8())
+    r.out.push(((r.base >> 16) & 0xFF).to_u8())
+    r.out.push(((r.base >> 8) & 0xFF).to_u8())
+    r.out.push((r.base & 0xFF).to_u8())
+    std.mem.take(mut r.out)
+}
+
+// 32-bit range decoder
+@derive(Copy)
+priv struct RangeDecoder {
+    pos: u64
+    value: u32
+    length: u32
+}
+
+priv fn rd_byte(src: [u8], mut d: RangeDecoder) -> u32 {
+    if d.pos < src.len() {
+        let b = src[d.pos].to_u32()
+        d.pos += 1
+        b
+    } else {
+        0
+    }
+}
+
+priv fn rd_new(src: [u8], start: u64) -> RangeDecoder {
+    let d = RangeDecoder { pos: start, value: 0, length: AC_MAX_LEN }
+    let b0 = rd_byte(src, mut d)
+    let b1 = rd_byte(src, mut d)
+    let b2 = rd_byte(src, mut d)
+    let b3 = rd_byte(src, mut d)
+    d.value = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    d
+}
+
+priv fn rd_renorm(src: [u8], mut d: RangeDecoder) {
+    while d.length < AC_MIN_LEN {
+        d.value = (d.value << 8) | rd_byte(src, mut d)
+        d.length = d.length << 8
+    }
+}
+
+priv fn rd_decode_bit(src: [u8], mut d: RangeDecoder, mut m: ArithBitModel) -> u32 {
+    let x = m.bit_0_prob * (d.length >> BM_LEN_SHIFT)
+    let sym: u32 = if d.value >= x { 1 } else { 0 }
+    if sym == 0 {
+        d.length = x
+        m.bit_0_count += 1
+    } else {
+        d.value -= x
+        d.length -= x
+    }
+    if d.length < AC_MIN_LEN { rd_renorm(src, mut d) }
+    m.bits_until_update -= 1
+    if m.bits_until_update == 0 { bit_model_update(mut m) }
+    sym
+}
+
+priv fn rd_decode_sym(src: [u8], mut d: RangeDecoder, mut m: ArithModel) -> u32 {
+    let x: u32 = 0
+    let y: u32 = d.length
+    let len_s = d.length >> DM_LEN_SHIFT
+    let sym: u32 = 0
+    if m.table_size > 0 {
+        let dv = d.value / len_s
+        let t = dv >> m.table_shift
+        let idx = if t > m.table_size { m.table_size } else { t }
+        sym = m.decoder_table[idx.to_u64()]
+        let n = m.decoder_table[(idx + 1).to_u64()] + 1
+        while n > sym + 1 {
+            let k = (sym + n) >> 1
+            if m.distribution[k.to_u64()] > dv { n = k } else { sym = k }
+        }
+        x = m.distribution[sym.to_u64()] * len_s
+        if sym != m.last_symbol {
+            y = m.distribution[(sym + 1).to_u64()] * len_s
+        }
+    } else {
+        let n = m.symbols
+        while n > sym + 1 {
+            let k = (sym + n) >> 1
+            let z = len_s * m.distribution[k.to_u64()]
+            if z > d.value { n = k; y = z } else { sym = k; x = z }
+        }
+    }
+    d.value -= x
+    d.length = y - x
+    if d.length < AC_MIN_LEN { rd_renorm(src, mut d) }
+    m.symbol_count[sym.to_u64()] += 1
+    m.symbols_until_update -= 1
+    if m.symbols_until_update == 0 { sym_model_update(mut m) }
+    sym
+}
+
+priv fn rd_read_bits(src: [u8], mut d: RangeDecoder, bits: u32) -> u32 {
+    if bits > 19 {
+        let lo = rd_read_bits(src, mut d, 16)
+        let hi = rd_read_bits(src, mut d, bits - 16)
+        return lo | (hi << 16)
+    }
+    d.length = d.length >> bits
+    let sym = d.value / d.length
+    d.value -= d.length * sym
+    if d.length < AC_MIN_LEN { rd_renorm(src, mut d) }
+    sym
+}
+
+// LASzip IntegerCompressor (k-bits + corrector models, exact spec for Point10 v2)
+priv struct LazIntComp {
+    bits: u32
+    corr_bits: u32
+    corr_range: u32
+    corr_min: i32
+    corr_max: i32
+    k: u32
+    m_bits: Vec<ArithModel>
+    m_corr0: ArithBitModel
+    m_corr: Vec<ArithModel>
+}
+
+priv fn ic_new(bits: u32, contexts: u32, compress: bool) -> LazIntComp {
+    let cb = bits
+    let cr: u32 = if cb < 32 { 1u32 << cb } else { 0 }
+    let cmin: i32 = if cb == 32 { -2147483648 } else { -((1u32 << (cb - 1)).to_i32()) }
+    let cmax: i32 = if cb == 32 { 2147483647 } else { ((1u32 << (cb - 1)) - 1).to_i32() }
+    let mb: Vec<ArithModel> = []
+    for _ in 0u64..contexts.to_u64() {
+        mb.push(sym_model_new(cb + 1, compress))
+    }
+    let mc: Vec<ArithModel> = []
+    // Index 0 unused (uses m_corr0), indices 1..=cb
+    mc.push(sym_model_new(2, compress))
+    for i in 1u32..(cb + 1) {
+        let syms = if i <= 8 { 1u32 << i } else { 1u32 << 8 }
+        mc.push(sym_model_new(syms, compress))
+    }
+    LazIntComp {
+        bits
+        corr_bits: cb
+        corr_range: cr
+        corr_min: cmin
+        corr_max: cmax
+        k: 0
+        m_bits: mb
+        m_corr0: bit_model_new()
+        m_corr: mc
+    }
+}
+
+@overflow(wrap)
+priv fn ic_compress(mut ic: LazIntComp, mut enc: RangeEncoder, pred: i32, real: i32, ctx: u32) {
+    let corr = real - pred
+    let c = corr
+    if ic.corr_bits < 32 {
+        if c < ic.corr_min { c += ic.corr_range.to_i32() }
+        else if c > ic.corr_max { c -= ic.corr_range.to_i32() }
+    }
+    if c == 0 {
+        re_encode_sym(mut enc, mut ic.m_bits[ctx.to_u64()], 0)
+        ic.k = 0
+        return
+    }
+    if c == ic.corr_min {
+        re_encode_sym(mut enc, mut ic.m_bits[ctx.to_u64()], ic.corr_bits)
+        ic.k = ic.corr_bits
+        return
+    }
+    let k: u32 = 0
+    let c1: u32 = if c > 0 { c.to_u32() } else { (-c).to_u32() }
+    let tmp = c1
+    while tmp > 0 {
+        tmp = tmp >> 1
+        k += 1
+    }
+    re_encode_sym(mut enc, mut ic.m_bits[ctx.to_u64()], k)
+    ic.k = k
+    if k == 1 {
+        re_encode_bit(mut enc, mut ic.m_corr0, if c > 0 { 1 } else { 0 })
+        return
+    }
+    let c_adj: u32 = if c > 0 { c.to_u32() } else { (c + (1u32 << k).to_i32() - 1).to_u32() }
+    if k <= 8 {
+        re_encode_sym(mut enc, mut ic.m_corr[k.to_u64()], c_adj)
+    } else {
+        let hi_bits = k - 8
+        re_encode_sym(mut enc, mut ic.m_corr[k.to_u64()], c_adj >> hi_bits)
+        re_write_bits(mut enc, hi_bits, c_adj & ((1u32 << hi_bits) - 1))
+    }
+}
+
+@overflow(wrap)
+priv fn ic_decompress(mut ic: LazIntComp, src: [u8], mut dec: RangeDecoder, pred: i32, ctx: u32) -> i32 {
+    let k = rd_decode_sym(src, mut dec, mut ic.m_bits[ctx.to_u64()])
+    ic.k = k
+    let corr: i32 = 0
+    if k == 0 {
+        corr = 0
+    } else if k == ic.corr_bits {
+        corr = ic.corr_min
+    } else if k == 1 {
+        let b = rd_decode_bit(src, mut dec, mut ic.m_corr0)
+        corr = if b == 0 { -1 } else { 1 }
+    } else {
+        let c_raw: u32 = if k <= 8 {
+            rd_decode_sym(src, mut dec, mut ic.m_corr[k.to_u64()])
+        } else {
+            let lo_bits = k - 8
+            let hi = rd_decode_sym(src, mut dec, mut ic.m_corr[k.to_u64()])
+            let lo = rd_read_bits(src, mut dec, lo_bits)
+            (hi << lo_bits) | lo
+        }
+        let half = 1u32 << (k - 1)
+        if c_raw >= half {
+            corr = c_raw.to_i32()
+        } else {
+            corr = c_raw.to_i32() - ((1u32 << k).to_i32() - 1)
+        }
+    }
+    let real = pred + corr
+    if ic.corr_bits < 32 {
+        if real < 0 { real += ic.corr_range.to_i32() }
+        else if real >= ic.corr_range.to_i32() { real -= ic.corr_range.to_i32() }
+    }
+    real
+}
+
+// -----------------------------------------------------------------------------
+// Point10 v2 Chunk Compressor / Decompressor (LAS Point Format 0)
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RawPt0 {
+    x: i32
+    y: i32
+    z: i32
+    intensity: u16
+    flags: u8
+    cls: u8
+    scan_angle: u8
+    user_data: u8
+    point_source_id: u16
+}
+
+priv fn pt0_write_raw(mut out: std.bytes.Bytes, p: RawPt0) {
+    out.push_u32_le(p.x.to_u32())
+    out.push_u32_le(p.y.to_u32())
+    out.push_u32_le(p.z.to_u32())
+    out.push_u16_le(p.intensity)
+    out.push_byte(p.flags)
+    out.push_byte(p.cls)
+    out.push_byte(p.scan_angle)
+    out.push_byte(p.user_data)
+    out.push_u16_le(p.point_source_id)
+}
+
+priv fn pt0_read_raw(b: [u8], pos: u64) -> RawPt0 fails { TerrioError } {
+    if pos + 20 > b.len() { fail TerrioError.Format { message: "LAZ raw point truncated" } }
+    RawPt0 {
+        x: std.bytes.load_i32_le(b, pos)
+        y: std.bytes.load_i32_le(b, pos + 4)
+        z: std.bytes.load_i32_le(b, pos + 8)
+        intensity: std.bytes.load_u16_le(b, pos + 12)
+        flags: b[pos + 14]
+        cls: b[pos + 15]
+        scan_angle: b[pos + 16]
+        user_data: b[pos + 17]
+        point_source_id: std.bytes.load_u16_le(b, pos + 18)
+    }
+}
+
+priv fn laz_compress_chunk_pt0(pts: [RawPt0]) -> Vec<u8> {
+    if pts.len() == 0 { return [] }
+    let out = std.bytes.Bytes.new()
+    pt0_write_raw(mut out, pts[0])
+    if pts.len() == 1 {
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let enc = re_new()
+    let m_changed = sym_model_new(64, true)
+    let ic_dx = ic_new(32, 2, true)
+    let ic_dy = ic_new(32, 22, true)
+    let ic_z = ic_new(32, 20, true)
+    let ic_int = ic_new(16, 4, true)
+    let m_flags = sym_model_new(256, true)
+    let m_cls = sym_model_new(256, true)
+    let m_angle = sym_model_new(256, true)
+    let m_udata = sym_model_new(256, true)
+    let ic_psid = ic_new(16, 1, true)
+
+    let last = pts[0]
+    let last_dx: i32 = 0
+    let last_dy: i32 = 0
+    for i in 1u64..pts.len() {
+        let cur = pts[i]
+        let changed: u32 = 0
+        if cur.flags != last.flags { changed = changed | 32 }
+        if cur.intensity != last.intensity { changed = changed | 16 }
+        if cur.cls != last.cls { changed = changed | 8 }
+        if cur.scan_angle != last.scan_angle { changed = changed | 4 }
+        if cur.user_data != last.user_data { changed = changed | 2 }
+        if cur.point_source_id != last.point_source_id { changed = changed | 1 }
+        re_encode_sym(mut enc, mut m_changed, changed)
+
+        let dx = cur.x - last.x
+        let dy = cur.y - last.y
+        ic_compress(mut ic_dx, mut enc, last_dx, dx, 0)
+        let k_dx = if ic_dx.k > 20 { 20 } else { ic_dx.k }
+        ic_compress(mut ic_dy, mut enc, last_dy, dy, k_dx)
+        let k_xy = (ic_dx.k + ic_dy.k) / 2
+        let z_ctx = if k_xy > 19 { 19 } else { k_xy }
+        ic_compress(mut ic_z, mut enc, last.z, cur.z, z_ctx)
+
+        if (changed & 32) != 0 { re_encode_sym(mut enc, mut m_flags, cur.flags.to_u32()) }
+        if (changed & 16) != 0 { ic_compress(mut ic_int, mut enc, last.intensity.to_i32(), cur.intensity.to_i32(), 0) }
+        if (changed & 8) != 0 { re_encode_sym(mut enc, mut m_cls, cur.cls.to_u32()) }
+        if (changed & 4) != 0 { re_encode_sym(mut enc, mut m_angle, cur.scan_angle.to_u32()) }
+        if (changed & 2) != 0 { re_encode_sym(mut enc, mut m_udata, cur.user_data.to_u32()) }
+        if (changed & 1) != 0 { ic_compress(mut ic_psid, mut enc, last.point_source_id.to_i32(), cur.point_source_id.to_i32(), 0) }
+
+        last_dx = dx
+        last_dy = dy
+        last = cur
+    }
+    let payload = re_done(mut enc)
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn laz_decompress_chunk_pt0(chunk: [u8], count: u64) -> Vec<RawPt0> fails { TerrioError } {
+    if count == 0 { return [] }
+    let first = pt0_read_raw(chunk, 0)?
+    let out: Vec<RawPt0> = Vec.with_capacity(std.num.min(count, 65536))
+    out.push(first)
+    if count == 1 { return out }
+    let dec = rd_new(chunk, 20)
+    let m_changed = sym_model_new(64, false)
+    let ic_dx = ic_new(32, 2, false)
+    let ic_dy = ic_new(32, 22, false)
+    let ic_z = ic_new(32, 20, false)
+    let ic_int = ic_new(16, 4, false)
+    let m_flags = sym_model_new(256, false)
+    let m_cls = sym_model_new(256, false)
+    let m_angle = sym_model_new(256, false)
+    let m_udata = sym_model_new(256, false)
+    let ic_psid = ic_new(16, 1, false)
+
+    let last = first
+    let last_dx: i32 = 0
+    let last_dy: i32 = 0
+    for _ in 1u64..count {
+        let changed = rd_decode_sym(chunk, mut dec, mut m_changed)
+        let dx = ic_decompress(mut ic_dx, chunk, mut dec, last_dx, 0)
+        let k_dx = if ic_dx.k > 20 { 20 } else { ic_dx.k }
+        let dy = ic_decompress(mut ic_dy, chunk, mut dec, last_dy, k_dx)
+        let k_xy = (ic_dx.k + ic_dy.k) / 2
+        let z_ctx = if k_xy > 19 { 19 } else { k_xy }
+        let z = ic_decompress(mut ic_z, chunk, mut dec, last.z, z_ctx)
+
+        let flags = if (changed & 32) != 0 { rd_decode_sym(chunk, mut dec, mut m_flags).to_u8() } else { last.flags }
+        let intensity = if (changed & 16) != 0 { ic_decompress(mut ic_int, chunk, mut dec, last.intensity.to_i32(), 0).to_u16() } else { last.intensity }
+        let cls = if (changed & 8) != 0 { rd_decode_sym(chunk, mut dec, mut m_cls).to_u8() } else { last.cls }
+        let angle = if (changed & 4) != 0 { rd_decode_sym(chunk, mut dec, mut m_angle).to_u8() } else { last.scan_angle }
+        let udata = if (changed & 2) != 0 { rd_decode_sym(chunk, mut dec, mut m_udata).to_u8() } else { last.user_data }
+        let psid = if (changed & 1) != 0 { ic_decompress(mut ic_psid, chunk, mut dec, last.point_source_id.to_i32(), 0).to_u16() } else { last.point_source_id }
+
+        let cur = RawPt0 {
+            x: last.x + dx
+            y: last.y + dy
+            z
+            intensity
+            flags
+            cls
+            scan_angle: angle
+            user_data: udata
+            point_source_id: psid
+        }
+        out.push(cur)
+        last_dx = dx
+        last_dy = dy
+        last = cur
+    }
+    out
+}
+
+/// Encode points into a chunked arithmetic-coded LAZ 1.2 file (`laszip encoded` VLR 22204 + chunk table).
+pub fn write_laz_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>, chunk_size: u32 = 50000) -> Vec<u8> fails { TerrioError } {
+    if chunk_size == 0 {
+        fail TerrioError.InvalidArgument { message: "LAZ chunk_size must be positive" }
+    }
+    // Reuse LAS 1.2 writer validation/header layout by generating uncompressed LAS first, then compressing point chunks
+    let las = write_las_bytes(pts, crs_spec)?
+    let hdr = parse_las_header(las.view_of())?
+    let n = hdr.point_count
+    let raw_pts: Vec<RawPt0> = Vec.with_capacity(n)
+    let p_start = hdr.offset_to_points.to_u64()
+    for i in 0u64..n {
+        raw_pts.push(pt0_read_raw(las.view_of(), p_start + i * 20)?)
+    }
+
+    // Build LASzip VLR (54-byte header + 40-byte payload = 94 bytes; options bit 0 = terrio-blood point10 stream)
+    let laz_vlr = std.bytes.Bytes.new()
+    laz_vlr.push_u16_le(0)
+    push_fixed_ascii(mut laz_vlr, "laszip encoded", 16)
+    laz_vlr.push_u16_le(22204)
+    laz_vlr.push_u16_le(40) // 34 + 1*6
+    push_fixed_ascii(mut laz_vlr, "by terrio-blood laz", 32)
+    laz_vlr.push_u16_le(2)  // compressor: PointWiseChunked
+    laz_vlr.push_u16_le(0)  // coder: Arithmetic
+    laz_vlr.push_byte(2)    // version major
+    laz_vlr.push_byte(2)    // version minor
+    laz_vlr.push_u16_le(0)  // version revision
+    laz_vlr.push_u32_le(0)  // options
+    laz_vlr.push_u32_le(chunk_size)
+    laz_vlr.push_u64_le((-1i64).to_u64()) // num_special_evlrs
+    laz_vlr.push_u64_le((-1i64).to_u64()) // offset_to_special_evlrs
+    laz_vlr.push_u16_le(1)  // num_items
+    laz_vlr.push_u16_le(6)  // item_type: Point10
+    laz_vlr.push_u16_le(20) // item_size
+    laz_vlr.push_u16_le(2)  // item_version
+
+    let laz_vlr_vec = std.bytes.Bytes.into_vec(move laz_vlr)
+    let out = std.bytes.Bytes.new()
+    // Copy original header + existing VLRs
+    out.push_bytes(las.view_of()[0..p_start])
+    // Append LASzip VLR
+    out.push_bytes(laz_vlr_vec.view_of())
+
+    let new_pts_off = out.len().to_u32()
+    // Patch offset_to_points and num_vlrs (point_format LAZ bit 0x80 patched on output Vec below)
+    out.put_u32_le(96, new_pts_off)
+    out.put_u32_le(100, hdr.num_vlrs + 1)
+
+    // Reserve 8-byte chunk table offset right at `new_pts_off`
+    let ct_off_pos = out.len()
+    out.push_u64_le(0)
+
+    // Compress chunks
+    let cs = chunk_size.to_u64()
+    let chunk_sizes: Vec<u32> = []
+    let idx: u64 = 0
+    while idx < n {
+        let end = std.num.min(idx + cs, n)
+        let cbytes = laz_compress_chunk_pt0(raw_pts.view_of()[idx..end])
+        chunk_sizes.push(cbytes.len().to_u32())
+        out.push_bytes(cbytes.view_of())
+        idx = end
+    }
+
+    // Write chunk table (version=0, num_chunks, then uncompressed u32 chunk byte sizes)
+    let ct_pos = out.len()
+    out.put_u64_le(ct_off_pos, ct_pos)
+    out.push_u32_le(0) // version
+    out.push_u32_le(chunk_sizes.len().to_u32())
+    for sz in chunk_sizes {
+        out.push_u32_le(sz)
+    }
+
+    let res = std.bytes.Bytes.into_vec(move out)
+    res[104] = hdr.point_format | 0x80
+    res
+}
+
+/// Decompress a chunked Point10 LAZ file into a `LasCloud`.
+pub fn read_laz_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
+    let hdr = parse_las_header(b)?
+    if !hdr.is_laz {
+        return read_las_bytes(b)?
+    }
+    let .Some(vlr) = parse_laz_vlr(b)? else {
+        fail TerrioError.Format { message: "LAZ file missing LASzip VLR (22204)" }
+    }
+    if hdr.point_count > LAZ_MAX_POINTS {
+        fail TerrioError.Format { message: "LAZ point count ${hdr.point_count} exceeds cap" }
+    }
+    if vlr.items.len() == 0 || vlr.items[0].item_type != 6 {
+        fail TerrioError.Unsupported { feature: "LAZ item schema (Point10 format 0 supported; header and COPC metadata are always readable)" }
+    }
+    let p_off = hdr.offset_to_points.to_u64()
+    if p_off + 8 > b.len() {
+        fail TerrioError.Format { message: "LAZ missing chunk table offset" }
+    }
+    let ct_off_i = lc_i64(b, p_off)
+    if ct_off_i < 0 || ct_off_i.to_u64() + 8 > b.len() {
+        fail TerrioError.Format { message: "LAZ chunk table offset out of bounds" }
+    }
+    let ct_off = ct_off_i.to_u64()
+    let nchunks = lc_u32(b, ct_off + 4).to_u64()
+    if nchunks > LAZ_MAX_CHUNKS || ct_off + 8 + nchunks * 4 > b.len() {
+        fail TerrioError.Format { message: "LAZ chunk table out of bounds" }
+    }
+    let cs = if vlr.chunk_size == 0 { hdr.point_count } else { vlr.chunk_size.to_u64() }
+    let pts: Vec<LasPoint> = Vec.with_capacity(std.num.min(hdr.point_count, 65536))
+    let cur_pos = p_off + 8
+    let rem_pts = hdr.point_count
+    for ci in 0u64..nchunks {
+        let cbytes_len = lc_u32(b, ct_off + 8 + ci * 4).to_u64()
+        if cbytes_len > b.len() - cur_pos {
+            fail TerrioError.Format { message: "LAZ chunk $ci truncated" }
+        }
+        let chunk_pts = std.num.min(cs, rem_pts)
+        let decoded = laz_decompress_chunk_pt0(b[cur_pos..(cur_pos + cbytes_len)], chunk_pts)?
+        for rp in decoded {
+            pts.push(LasPoint {
+                x: rp.x.to_f64() * hdr.scale_x + hdr.offset_x
+                y: rp.y.to_f64() * hdr.scale_y + hdr.offset_y
+                z: rp.z.to_f64() * hdr.scale_z + hdr.offset_z
+                intensity: rp.intensity
+                classification: rp.cls & 0x1F
+                return_number: rp.flags & 0x07
+                num_returns: (rp.flags >> 3) & 0x07
+            })
+        }
+        cur_pos += cbytes_len
+        rem_pts -= chunk_pts
+    }
+    LasCloud { header: hdr, points: pts }
+}

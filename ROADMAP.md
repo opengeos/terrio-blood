@@ -36,12 +36,14 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 - [x] Planar geometry operations: bounding box, area, length, centroid, Ramer-Douglas-Peucker simplify, structural validity, true geometric clipping (Liang-Barsky + Sutherland-Hodgman), planar buffer (point, line, positive/negative polygon), attribute filter, and CRS reprojection
 - [x] Vector CLI operations: `terrio info`, `terrio convert`, `terrio reproject`, `terrio clip`, `terrio buffer`, `terrio filter`
 
-## Phase 4: Point Clouds, Multidimensional & STAC (In Progress)
+## Phase 4: Point Clouds, Multidimensional & STAC (Done)
 
 - [x] LAS 1.2-1.4 binary header, VLR CRS (WKT / GeoKeys), and uncompressed point reader/writer (`crates/terrio/src/las.blood`) + `LasCloud.to_vector_layer`
-- [x] Zarr v2 (`.zarray`) and Zarr v3 (`zarr.json`) metadata parser + single-chunk Zarr v3 `float32` ZSTD/zlib chunk reader/writer (`crates/terrio/src/zarr.blood`)
-- [x] STAC 1.0/1.1 Item and ItemCollection parser + `terrio stac info` (`crates/terrio/src/stac.blood`)
-- [ ] LAZ/COPC point decompression, NetCDF arrays, and HTTP/S3/GCS virtual filesystem (`http`, `tls`, `cache`)
+- [x] LAZ Point10 arithmetic range-coded compression/decompression, LASzip VLR (22204) + chunk table, and COPC octree info (VLR 1) & hierarchy (EVLR 1000) (`crates/terrio/src/laz_copc.blood`)
+- [x] Multi-chunk 2D Zarr v2 (`.zarray`) and Zarr v3 (`zarr.json`) reader and writer across `zstd`, `zlib`, `gzip`, and `bytes`/`none` codecs and `float32`/`float64`/`int16`/`uint16`/`uint8` dtypes (`crates/terrio/src/zarr.blood`)
+- [x] NetCDF-3 Classic (`CDF\x01`) and 64-bit Offset (`CDF\x02`) header, dimension, attribute, and numeric variable reader/writer (`crates/terrio/src/netcdf.blood`)
+- [x] Block-cached HTTP/HTTPS, S3, GCS, and Azure Blob Virtual Filesystem (`crates/terrio_cli/src/vfs.blood` using `http`, `tls`, and `cache.Lru`) + remote `terrio info <URL>`
+- [x] STAC 1.0/1.1 Item and ItemCollection parser (`crates/terrio/src/stac.blood`) + `terrio stac info` and live `terrio stac search`
 
 ## Phase 5: Interfaces & Ecosystem (In Progress)
 

@@ -1,6 +1,8 @@
-// Pure-Blood Zarr v2 (.zarray) and Zarr v3 (zarr.json) array metadata and chunk reader/writer.
+// Pure-Blood Zarr v2 (.zarray) and Zarr v3 (zarr.json) multi-chunk 2D array reader and writer.
 
 namespace terrio
+
+priv const ZARR_MAX_SAMPLES: u64 = 16_777_216
 
 /// Parsed Zarr v2 or v3 array metadata.
 pub struct ZarrMeta {
@@ -12,6 +14,9 @@ pub struct ZarrMeta {
     pub fill_value: f64
     pub unsupported_codec: Option<str>
     pub chunk_key_0_0: Option<str>
+    pub chunk_prefix: str
+    pub chunk_separator: str
+    pub big_endian: bool
 }
 
 priv fn parse_zarr_fill_value(c: std.json.Cursor) -> f64 {
@@ -49,13 +54,19 @@ pub fn parse_zarr_v2_meta(text: str) -> ZarrMeta fails { TerrioError } {
     let chunks_c = (c.get_field("chunks") catch { e => fail TerrioError.Format { message: "Zarr v2 error: $e" } })
     let .Some(cc) = chunks_c else { fail TerrioError.Format { message: "Zarr v2 missing chunks" } }
     let dtype = c.str_or("dtype", "<f4") catch { e => fail TerrioError.Format { message: "Zarr v2 error: $e" } }
+    let sep = (try c.str_or("dimension_separator", ".")).ok() ?? "."
     let codec = "none"
+    let unsupported_codec: Option<str> = .None
     if (c.get_field("compressor") catch { e => fail TerrioError.Format { message: "Zarr v2 compressor error: $e" } }) is .Some(comp_c) {
         if (try comp_c.kind()) is .Ok(.Object) {
             codec = (try comp_c.str_or("id", "none")).ok() ?? "none"
+            if codec != "none" && codec != "zstd" && codec != "zlib" && codec != "gzip" {
+                unsupported_codec = .Some(codec.clone())
+            }
         }
     }
     let fill = parse_zarr_fill_value(c)
+    let big_endian = dtype.starts_with(">")
     ZarrMeta {
         zarr_format: 2
         shape: parse_u64_json_array(sc)?
@@ -63,8 +74,11 @@ pub fn parse_zarr_v2_meta(text: str) -> ZarrMeta fails { TerrioError } {
         data_type: dtype
         codec
         fill_value: fill
-        unsupported_codec: .None
-        chunk_key_0_0: .Some("0.0")
+        unsupported_codec
+        chunk_key_0_0: .Some("0${sep}0")
+        chunk_prefix: ""
+        chunk_separator: sep
+        big_endian
     }
 }
 
@@ -84,6 +98,7 @@ pub fn parse_zarr_v3_meta(text: str) -> ZarrMeta fails { TerrioError } {
     }
     let dtype = c.str_or("data_type", "float32") catch { e => fail TerrioError.Format { message: "Zarr v3 error: $e" } }
     let codec = "bytes"
+    let big_endian = false
     let unsupported_codec: Option<str> = .None
     if (c.get_field("codecs") catch { e => fail TerrioError.Format { message: "Zarr v3 codecs error: $e" } }) is .Some(codecs_c) {
         let cur = codecs_c
@@ -94,20 +109,21 @@ pub fn parse_zarr_v3_meta(text: str) -> ZarrMeta fails { TerrioError } {
             if nm == "bytes" {
                 if (ec.get_field("configuration") catch { e => fail TerrioError.Format { message: "Zarr v3 bytes config error: $e" } }) is .Some(bcfg) {
                     let end_str = (try bcfg.str_or("endian", "little")).ok() ?? "little"
-                    if end_str != "little" {
+                    if end_str == "big" {
+                        big_endian = true
+                    } else if end_str != "little" {
                         unsupported_codec = .Some("bytes(endian=$end_str)")
                     }
                 }
-            } else if nm == "zstd" || nm == "zlib" {
+            } else if nm == "zstd" || nm == "zlib" || nm == "gzip" {
                 codec = nm
-            } else if nm == "gzip" {
-                codec = nm
-                unsupported_codec = .Some("gzip")
             } else if !nm.is_empty() {
                 unsupported_codec = .Some(nm)
             }
         }
     }
+    let chunk_prefix = "c"
+    let chunk_sep = "/"
     let chunk_key_0_0: Option<str> = .Some("c/0/0")
     if (c.get_field("chunk_key_encoding") catch { e => fail TerrioError.Format { message: "Zarr v3 chunk_key_encoding error: $e" } }) is .Some(cke) {
         let enc_name = (try cke.str_or("name", "default")).ok() ?? "default"
@@ -116,8 +132,12 @@ pub fn parse_zarr_v3_meta(text: str) -> ZarrMeta fails { TerrioError } {
             sep = (try cfg.str_or("separator", sep)).ok() ?? sep
         }
         if enc_name == "default" && (sep == "/" || sep == ".") {
+            chunk_prefix = "c"
+            chunk_sep = sep.clone()
             chunk_key_0_0 = .Some("c${sep}0${sep}0")
         } else if enc_name == "v2" && (sep == "." || sep == "/") {
+            chunk_prefix = ""
+            chunk_sep = sep.clone()
             chunk_key_0_0 = .Some("0${sep}0")
         } else {
             chunk_key_0_0 = .None
@@ -133,6 +153,9 @@ pub fn parse_zarr_v3_meta(text: str) -> ZarrMeta fails { TerrioError } {
         fill_value: fill
         unsupported_codec
         chunk_key_0_0
+        chunk_prefix
+        chunk_separator: chunk_sep
+        big_endian
     }
 }
 
@@ -157,89 +180,304 @@ pub fn read_zarr_meta(dir: str) -> ZarrMeta needs { std.sys.Fs } fails { TerrioE
     fail TerrioError.Format { message: "directory `$dir` contains neither zarr.json (v3) nor .zarray (v2)" }
 }
 
-/// Write a single-chunk Zarr v3 `float32` 2D array (ZSTD-compressed) to `dir` via `std.sys.Fs`.
-pub fn write_zarr_v3_f32(dir: str, rows: u64, cols: u64, vals: Vec<f64>) needs { std.sys.Fs } fails { TerrioError } {
-    if rows == 0 || cols == 0 {
-        fail TerrioError.InvalidArgument { message: "Zarr regular chunk dimensions must be positive" }
-    }
-    if vals.len() != rows * cols {
-        fail TerrioError.InvalidArgument { message: "Zarr value length mismatch" }
-    }
-    std.sys.Fs.make_dir_all(std.path.join(dir, "c/0")) catch {
-        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: dir.clone(), message: "failed to create Zarr dir: $kind" }
-    }
-    let meta = "{\"zarr_format\":3,\"node_type\":\"array\",\"shape\":[$rows,$cols],\"data_type\":\"float32\",\"chunk_grid\":{\"name\":\"regular\",\"configuration\":{\"chunk_shape\":[$rows,$cols]}},\"chunk_key_encoding\":{\"name\":\"default\"},\"fill_value\":0.0,\"codecs\":[{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}},{\"name\":\"zstd\",\"configuration\":{\"level\":3}}]}\n"
-    std.sys.Fs.write(std.path.join(dir, "zarr.json"), std.bytes.of_str(meta)) catch {
-        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: dir.clone(), message: "failed to write zarr.json: $kind" }
-    }
-    let raw = std.bytes.Bytes.with_capacity(vals.len() * 4)
-    for v in vals {
-        raw.push_u32_le(std.f32.to_bits(v.to_f32()))
-    }
-    let rv = std.bytes.Bytes.into_vec(move raw)
-    let compressed = std.compress.zstd.compress(rv.view_of())
-    std.sys.Fs.write(std.path.join(dir, "c/0/0"), compressed) catch {
-        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: dir.clone(), message: "failed to write Zarr chunk c/0/0: $kind" }
+@derive(Copy, Eq)
+priv enum ZarrDtype {
+    U8
+    I16
+    U16
+    F32
+    F64
+}
+
+priv fn parse_zarr_dtype(raw: str) -> ZarrDtype fails { TerrioError } {
+    let lo = std.text.ascii_lower_str(raw.trim())
+    if lo == "float32" || lo == "<f4" || lo == ">f4" || lo == "f4" { return .F32 }
+    if lo == "float64" || lo == "<f8" || lo == ">f8" || lo == "f8" { return .F64 }
+    if lo == "int16" || lo == "<i2" || lo == ">i2" || lo == "i2" { return .I16 }
+    if lo == "uint16" || lo == "<u2" || lo == ">u2" || lo == "u2" { return .U16 }
+    if lo == "uint8" || lo == "|u1" || lo == "<u1" || lo == ">u1" || lo == "u1" { return .U8 }
+    fail TerrioError.Unsupported { feature: "Zarr dtype `$raw`" }
+}
+
+priv fn zarr_dtype_size(dt: ZarrDtype) -> u64 {
+    match dt {
+        .U8 => 1
+        .I16 | .U16 => 2
+        .F32 => 4
+        .F64 => 8
     }
 }
 
-/// Read a single-chunk Zarr v3 `float32` 2D chunk (`c/0/0`) via `std.sys.Fs`.
-pub fn read_zarr_v3_f32(dir: str) -> (ZarrMeta, Vec<f64>) needs { std.sys.Fs } fails { TerrioError } {
+priv fn zarr_chunk_rel_path(meta: ZarrMeta, cy: u64, cx: u64) -> str {
+    let sep = meta.chunk_separator
+    if meta.chunk_prefix.is_empty() {
+        "$cy$sep$cx"
+    } else {
+        "${meta.chunk_prefix}$sep$cy$sep$cx"
+    }
+}
+
+priv fn zarr_compress_chunk(codec: str, raw: [u8]) -> Vec<u8> fails { TerrioError } {
+    if codec == "zstd" {
+        std.compress.zstd.compress(raw)
+    } else if codec == "zlib" {
+        std.compress.deflate.deflate_zlib(raw)
+    } else if codec == "gzip" {
+        std.compress.gzip.compress(raw)
+    } else if codec == "none" || codec == "bytes" {
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        out.push_bytes(raw)
+        out
+    } else {
+        fail TerrioError.Unsupported { feature: "Zarr compression codec `$codec`" }
+    }
+}
+
+priv fn zarr_decompress_chunk(codec: str, raw: [u8], expected_bytes: u64) -> Vec<u8> fails { TerrioError } {
+    if codec == "zstd" {
+        std.compress.zstd.decompress(raw, expected_bytes + 1024) catch {
+            e => fail TerrioError.Format { message: "Zarr zstd decode failed: $e" }
+        }
+    } else if codec == "zlib" {
+        let zopts = std.compress.deflate.Options { max_out: expected_bytes + 1024, ..std.compress.deflate.Options.default() }
+        std.compress.deflate.inflate_zlib(raw, zopts) catch {
+            e => fail TerrioError.Format { message: "Zarr zlib decode failed: $e" }
+        }
+    } else if codec == "gzip" {
+        std.compress.gzip.decompress(raw, expected_bytes + 1024) catch {
+            e => fail TerrioError.Format { message: "Zarr gzip decode failed: $e" }
+        }
+    } else if codec == "bytes" || codec == "none" {
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        out.push_bytes(raw)
+        out
+    } else {
+        fail TerrioError.Unsupported { feature: "Zarr codec `$codec`" }
+    }
+}
+
+priv fn zarr_encode_val(mut out: std.bytes.Bytes, v: f64, dt: ZarrDtype) {
+    match dt {
+        .U8 => out.push_byte(std.f64.clamp(std.f64.round(v), 0.0, 255.0).to_u8())
+        .I16 => out.push_u16_le(std.f64.clamp(std.f64.round(v), -32768.0, 32767.0).to_i16().to_u16())
+        .U16 => out.push_u16_le(std.f64.clamp(std.f64.round(v), 0.0, 65535.0).to_u16())
+        .F32 => out.push_u32_le(std.f32.to_bits(v.to_f32()))
+        .F64 => out.push_u64_le(std.f64.to_bits(v))
+    }
+}
+
+priv fn zarr_decode_val(b: [u8], off: u64, dt: ZarrDtype, be: bool) -> f64 {
+    match dt {
+        .U8 => b[off].to_f64()
+        .I16 => {
+            let u: u16 = if be { (b[off].to_u16() << 8) | b[off + 1].to_u16() } else { std.bytes.load_u16_le(b, off) }
+            u.to_i16().to_f64()
+        }
+        .U16 => {
+            let u: u16 = if be { (b[off].to_u16() << 8) | b[off + 1].to_u16() } else { std.bytes.load_u16_le(b, off) }
+            u.to_f64()
+        }
+        .F32 => {
+            let u: u32 = if be {
+                (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
+            } else {
+                std.bytes.load_u32_le(b, off)
+            }
+            std.f32.from_bits(u).to_f64()
+        }
+        .F64 => {
+            let u: u64 = if be {
+                let hi = ((b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()).to_u64()
+                let lo = ((b[off + 4].to_u32() << 24) | (b[off + 5].to_u32() << 16) | (b[off + 6].to_u32() << 8) | b[off + 7].to_u32()).to_u64()
+                (hi << 32) | lo
+            } else {
+                std.bytes.load_u64_le(b, off)
+            }
+            std.f64.from_bits(u)
+        }
+    }
+}
+
+/// Write a multi-chunk 2D Zarr v2 or v3 array (`float32`/`float64`/`int16`/`uint16`/`uint8`,
+/// codecs `zstd`/`zlib`/`gzip`/`none`) to `dir` via `std.sys.Fs`.
+pub fn write_zarr_2d(
+    dir: str,
+    version: u8,
+    rows: u64,
+    cols: u64,
+    chunk_rows: u64,
+    chunk_cols: u64,
+    dtype_str: str,
+    codec: str,
+    vals: Vec<f64>,
+) needs { std.sys.Fs } fails { TerrioError } {
+    if version != 2 && version != 3 {
+        fail TerrioError.InvalidArgument { message: "Zarr version must be 2 or 3, got $version" }
+    }
+    if rows == 0 || cols == 0 || chunk_rows == 0 || chunk_cols == 0 {
+        fail TerrioError.InvalidArgument { message: "Zarr shape and chunk dimensions must be positive" }
+    }
+    if rows > ZARR_MAX_SAMPLES / cols || vals.len() != rows * cols {
+        fail TerrioError.InvalidArgument { message: "Zarr value length mismatch" }
+    }
+    let dt = parse_zarr_dtype(dtype_str)?
+    let esz = zarr_dtype_size(dt)
+    let c_lo = std.text.ascii_lower_str(codec.trim())
+
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: dir.clone(), message: "failed to create Zarr dir: $kind" }
+    }
+
+    if version == 3 {
+        let v3_dt = match dt {
+            .U8 => "uint8"
+            .I16 => "int16"
+            .U16 => "uint16"
+            .F32 => "float32"
+            .F64 => "float64"
+        }
+        let codec_entry = if c_lo == "zstd" {
+            ",{\"name\":\"zstd\",\"configuration\":{\"level\":3}}"
+        } else if c_lo == "gzip" {
+            ",{\"name\":\"gzip\",\"configuration\":{\"level\":5}}"
+        } else if c_lo == "zlib" {
+            ",{\"name\":\"zlib\",\"configuration\":{\"level\":5}}"
+        } else if c_lo == "none" || c_lo == "bytes" {
+            ""
+        } else {
+            fail TerrioError.Unsupported { feature: "Zarr v3 codec `$c_lo`" }
+        }
+        let meta = "{\"zarr_format\":3,\"node_type\":\"array\",\"shape\":[$rows,$cols],\"data_type\":\"$v3_dt\",\"chunk_grid\":{\"name\":\"regular\",\"configuration\":{\"chunk_shape\":[$chunk_rows,$chunk_cols]}},\"chunk_key_encoding\":{\"name\":\"default\"},\"fill_value\":0.0,\"codecs\":[{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}}$codec_entry]}\n"
+        std.sys.Fs.write(std.path.join(dir, "zarr.json"), std.bytes.of_str(meta)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: dir.clone(), message: "failed to write zarr.json: $kind" }
+        }
+    } else {
+        let v2_dt = match dt {
+            .U8 => "|u1"
+            .I16 => "<i2"
+            .U16 => "<u2"
+            .F32 => "<f4"
+            .F64 => "<f8"
+        }
+        let comp_json = if c_lo == "zstd" {
+            "{\"id\":\"zstd\",\"level\":3}"
+        } else if c_lo == "zlib" {
+            "{\"id\":\"zlib\",\"level\":5}"
+        } else if c_lo == "gzip" {
+            "{\"id\":\"gzip\",\"level\":5}"
+        } else if c_lo == "none" || c_lo == "bytes" {
+            "null"
+        } else {
+            fail TerrioError.Unsupported { feature: "Zarr v2 compressor `$c_lo`" }
+        }
+        let meta = "{\"zarr_format\":2,\"shape\":[$rows,$cols],\"chunks\":[$chunk_rows,$chunk_cols],\"dtype\":\"$v2_dt\",\"compressor\":$comp_json,\"fill_value\":0.0,\"order\":\"C\",\"filters\":null}\n"
+        std.sys.Fs.write(std.path.join(dir, ".zarray"), std.bytes.of_str(meta)) catch {
+            std.sys.IoError { kind, .. } => fail TerrioError.Io { path: dir.clone(), message: "failed to write .zarray: $kind" }
+        }
+    }
+
+    let ncy = (rows + chunk_rows - 1) / chunk_rows
+    let ncx = (cols + chunk_cols - 1) / chunk_cols
+    for cy in 0u64..ncy {
+        if version == 3 {
+            let row_dir = std.path.join(dir, "c/$cy")
+            std.sys.Fs.make_dir_all(row_dir) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: row_dir, message: "failed to create Zarr chunk dir: $kind" }
+            }
+        }
+        for cx in 0u64..ncx {
+            let raw = std.bytes.Bytes.with_capacity(chunk_rows * chunk_cols * esz)
+            for ly in 0u64..chunk_rows {
+                let gy = cy * chunk_rows + ly
+                for lx in 0u64..chunk_cols {
+                    let gx = cx * chunk_cols + lx
+                    let val = if gy < rows && gx < cols { vals[gy * cols + gx] } else { 0.0 }
+                    zarr_encode_val(mut raw, val, dt)
+                }
+            }
+            let rv = std.bytes.Bytes.into_vec(move raw)
+            let enc = zarr_compress_chunk(c_lo, rv.view_of())?
+            let rel = if version == 3 { "c/$cy/$cx" } else { "$cy.$cx" }
+            let cpath = std.path.join(dir, rel)
+            std.sys.Fs.write(cpath, enc) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: cpath, message: "failed to write Zarr chunk: $kind" }
+            }
+        }
+    }
+}
+
+/// Read an arbitrary multi-chunk 2D Zarr v2 or v3 array into a dense row-major `Vec<f64>`.
+/// Missing sparse chunks are filled with `meta.fill_value`.
+pub fn read_zarr_2d(dir: str) -> (ZarrMeta, Vec<f64>) needs { std.sys.Fs } fails { TerrioError } {
     let meta = read_zarr_meta(dir)?
-    if meta.zarr_format != 3 {
-        fail TerrioError.Unsupported { feature: "Zarr v${meta.zarr_format} chunk decoding (only Zarr v3 single-chunk float32 is supported)" }
+    if meta.shape.len() != 2 || meta.chunks.len() != 2 {
+        fail TerrioError.Unsupported { feature: "non-2D Zarr array in read_zarr_2d" }
     }
-    if meta.data_type != "float32" {
-        fail TerrioError.Unsupported { feature: "Zarr dtype `${meta.data_type}` (expected float32)" }
+    let rows = meta.shape[0]
+    let cols = meta.shape[1]
+    let ch_r = meta.chunks[0]
+    let ch_c = meta.chunks[1]
+    if rows == 0 || cols == 0 || ch_r == 0 || ch_c == 0 {
+        fail TerrioError.Format { message: "Zarr dimensions and chunk sizes must be positive" }
     }
-    if meta.shape.len() != 2 || meta.chunks.len() != 2 || meta.shape[0] != meta.chunks[0] || meta.shape[1] != meta.chunks[1] {
-        fail TerrioError.Unsupported { feature: "multi-chunk or non-2D Zarr array in read_zarr_v3_f32" }
-    }
-    if meta.shape[0] > 65536 || meta.shape[1] > 65536 || meta.shape[0] * meta.shape[1] > 16_777_216 {
-        fail TerrioError.Format { message: "Zarr chunk exceeds in-memory sample limit" }
+    if rows > ZARR_MAX_SAMPLES / cols || ch_r > ZARR_MAX_SAMPLES / ch_c {
+        fail TerrioError.Format { message: "Zarr array exceeds in-memory sample limit" }
     }
     if meta.unsupported_codec is .Some(bad_c) {
         fail TerrioError.Unsupported { feature: "Zarr codec `$bad_c`" }
     }
-    let .Some(rel_key) = meta.chunk_key_0_0 else {
+    if meta.chunk_key_0_0 is .None {
         fail TerrioError.Unsupported { feature: "Zarr chunk_key_encoding" }
     }
-    let expected_vals = meta.shape[0] * meta.shape[1]
-    let expected_bytes = expected_vals * 4
-    let chunk_path = std.path.join(dir, rel_key)
-    let raw = std.sys.Fs.read(chunk_path) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound {
-                let fv = meta.fill_value
-                return (meta, Vec.filled(expected_vals, fv))
+    let dt = parse_zarr_dtype(meta.data_type)?
+    let esz = zarr_dtype_size(dt)
+    let expected_chunk_bytes = ch_r * ch_c * esz
+
+    let out = Vec.filled(rows * cols, meta.fill_value)
+    let ncy = (rows + ch_r - 1) / ch_r
+    let ncx = (cols + ch_c - 1) / ch_c
+    for cy in 0u64..ncy {
+        for cx in 0u64..ncx {
+            let rel = zarr_chunk_rel_path(meta, cy, cx)
+            let cpath = std.path.join(dir, rel)
+            let raw_opt: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(cpath)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .NotFound {
+                        .None
+                    } else {
+                        fail TerrioError.Io { path: cpath, message: "failed to read Zarr chunk: $kind" }
+                    }
+                }
             }
-            fail TerrioError.Io { path: chunk_path, message: "failed to read chunk: $kind" }
+            let .Some(raw) = raw_opt else { continue }
+            let decoded = zarr_decompress_chunk(meta.codec, raw.view_of(), expected_chunk_bytes)?
+            if decoded.len() != expected_chunk_bytes {
+                fail TerrioError.Format { message: "Zarr chunk `$rel` byte length ${decoded.len()} != expected $expected_chunk_bytes" }
+            }
+            let dv = decoded.view_of()
+            let max_ly = std.num.min(ch_r, rows - cy * ch_r)
+            let max_lx = std.num.min(ch_c, cols - cx * ch_c)
+            for ly in 0u64..max_ly {
+                let gy = cy * ch_r + ly
+                for lx in 0u64..max_lx {
+                    let gx = cx * ch_c + lx
+                    let off = (ly * ch_c + lx) * esz
+                    out[gy * cols + gx] = zarr_decode_val(dv, off, dt, meta.big_endian)
+                }
+            }
         }
     }
-    let decoded = if meta.codec == "zstd" {
-        std.compress.zstd.decompress(raw.view_of(), expected_bytes + 1024) catch {
-            e => fail TerrioError.Format { message: "Zarr zstd decode failed: $e" }
-        }
-    } else if meta.codec == "zlib" {
-        let zopts = std.compress.deflate.Options { max_out: expected_bytes + 1024, ..std.compress.deflate.Options.default() }
-        std.compress.deflate.inflate_zlib(raw.view_of(), zopts) catch {
-            e => fail TerrioError.Format { message: "Zarr zlib decode failed: $e" }
-        }
-    } else if meta.codec == "bytes" || meta.codec == "none" {
-        raw
-    } else {
-        fail TerrioError.Unsupported { feature: "Zarr codec `${meta.codec}`" }
-    }
-    if decoded.len() != expected_bytes {
-        fail TerrioError.Format { message: "Zarr chunk byte length ${decoded.len()} does not match expected $expected_bytes" }
-    }
-    let n = expected_vals
-    let vals: Vec<f64> = Vec.with_capacity(n)
-    let dv = decoded.view_of()
-    for i in 0u64..n {
-        let off = i * 4
-        let bits = dv[off].to_u32() | (dv[off + 1].to_u32() << 8) | (dv[off + 2].to_u32() << 16) | (dv[off + 3].to_u32() << 24)
-        vals.push(std.f32.from_bits(bits).to_f64())
-    }
-    (meta, vals)
+    (meta, out)
+}
+
+/// Write a single-chunk Zarr v3 `float32` 2D array (ZSTD-compressed) to `dir` via `std.sys.Fs`.
+pub fn write_zarr_v3_f32(dir: str, rows: u64, cols: u64, vals: Vec<f64>) needs { std.sys.Fs } fails { TerrioError } {
+    write_zarr_2d(dir, 3, rows, cols, rows, cols, "float32", "zstd", vals)?
+}
+
+/// Read a single-chunk Zarr v3 `float32` 2D chunk (`c/0/0`) via `std.sys.Fs`.
+pub fn read_zarr_v3_f32(dir: str) -> (ZarrMeta, Vec<f64>) needs { std.sys.Fs } fails { TerrioError } {
+    read_zarr_2d(dir)?
 }

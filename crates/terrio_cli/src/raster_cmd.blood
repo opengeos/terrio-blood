@@ -35,13 +35,13 @@ pub fn format_geotiff_info(path: str, byte_size: u64, buf: terrio.RasterBuffer, 
     "Path:        $path\nFormat:      $fmt\nKind:        Raster\nBytes:       $byte_size\nSize:        ${buf.width} x ${buf.height}\nBands:       ${buf.band_count} (${buf.pixel_type})\nCompression: $comp\nLayout:      $layout\nOverviews:   ${buf.overview_count}\nCOG:         $cog_str\nCRS:         $crs_str\nNoData:      $nd_str\nBounds:      [$b0, $b1, $b2, $b3]\n"
 }
 
-pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Client } {
     let trimmed = path.clone()
     while trimmed.len() > 1 && (trimmed.ends_with("/") || trimmed.ends_with("\\")) {
         let v: view str = trimmed[0..(trimmed.len() - 1)]
         trimmed = v.to_owned()
     }
-    if std.text.ascii_lower_str(trimmed).ends_with(".zarr") {
+    if !is_remote_uri(trimmed) && std.text.ascii_lower_str(trimmed).ends_with(".zarr") {
         let meta = terrio.read_zarr_meta(trimmed) catch {
             e => {
                 std.sys.Stdio.eprintln(sanitize_terminal_str("error reading Zarr $trimmed: $e"))
@@ -50,12 +50,44 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
         return write_out(format_zarr_info(trimmed, meta))
     }
-    let raw = std.sys.Fs.read(path) catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln(sanitize_terminal_str("error reading $path: $kind"))
-            return 1
+    let (raw, remote_total): (Vec<u8>, Option<u64>) = if is_remote_uri(path) {
+        // First fetch a 64 KiB header window via block-cached HTTP Range (fast path for COG/GeoTIFF/LAS/NetCDF)
+        let (head, tot) = vfs_read_head(path, 65_536) catch {
+            e => {
+                std.sys.Stdio.eprintln(sanitize_terminal_str("error fetching $path: $e"))
+                return 1
+            }
         }
+        let hfmt = terrio.detect_format(path, head.view_of())
+        let needs_full = if tot is .Some(t) && t <= head.len() {
+            false
+        } else {
+            // Vector/SQLite/NetCDF formats may need full payload; COG/LAS headers often fit in 64 KiB
+            !(hfmt is .Las | .Laz)
+        }
+        if needs_full {
+            let full = vfs_read_all(path) catch {
+                e => {
+                    std.sys.Stdio.eprintln(sanitize_terminal_str("error fetching $path: $e"))
+                    return 1
+                }
+            }
+            let flen = full.len()
+            (full, .Some(flen))
+        } else {
+            (head, tot)
+        }
+    } else {
+        let local = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln(sanitize_terminal_str("error reading $path: $kind"))
+                return 1
+            }
+        }
+        let llen = local.len()
+        (local, .Some(llen))
     }
+    let byte_size = remote_total ?? raw.len()
     let fmt = terrio.detect_format(path, raw.view_of())
     if fmt is .Las | .Laz {
         let hdr = terrio.parse_las_header(raw.view_of()) catch {
@@ -64,13 +96,23 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
                 return 1
             }
         }
-        return write_out(format_las_info(path, raw.len(), hdr))
+        let copc = (try terrio.parse_copc_info(raw.view_of())).ok() ?? .None
+        return write_out(format_las_info(path, byte_size, hdr, copc))
+    }
+    if fmt is .NetCdf {
+        let nc = terrio.parse_netcdf_bytes(raw.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln(sanitize_terminal_str("error parsing NetCDF $path: $e"))
+                return 1
+            }
+        }
+        return write_out(format_netcdf_info(path, byte_size, nc))
     }
     if fmt is .GeoTiff | .BigTiff {
         let out = try {
             let buf = terrio.read_geotiff_meta_bytes(raw.view_of())?
             let cog = terrio.validate_cog_bytes(raw.view_of())?
-            format_geotiff_info(path, raw.len(), buf, cog)
+            format_geotiff_info(path, byte_size, buf, cog)
         } catch {
             e => {
                 std.sys.Stdio.eprintln("error parsing GeoTIFF $path: $e")
@@ -82,7 +124,7 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if fmt is .MbTiles {
         let out = try {
             let mb = read_mbtiles_info_bytes(raw.view_of())?
-            format_mbtiles_info(path, raw.len(), mb)
+            format_mbtiles_info(path, byte_size, mb)
         } catch {
             e => {
                 std.sys.Stdio.eprintln(sanitize_terminal_str("error parsing MBTiles $path: $e"))
@@ -93,8 +135,41 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
     if fmt is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .GeoPackage {
         let out = try {
-            let layer = read_any_vector_file(path)?
-            format_vector_info(path, fmt, raw.len(), layer)
+            let layer = if is_remote_uri(path) {
+                match fmt {
+                    .GeoParquet => terrio.parse_geoparquet_bytes(raw.view_of(), path)?
+                    .FlatGeobuf => terrio.parse_flatgeobuf_bytes(raw.view_of(), path)?
+                    .GeoPackage => parse_geopackage_bytes(raw.view_of(), path)?
+                    .GeoJson => {
+                        let txt = std.text.from_utf8(raw) catch {
+                            std.Malformed { .. } => fail terrio.TerrioError.Format { message: "GeoJSON is not valid UTF-8" }
+                        }
+                        terrio.parse_geojson(txt, path)?
+                    }
+                    .Csv => {
+                        let txt = std.text.from_utf8(raw) catch {
+                            std.Malformed { .. } => fail terrio.TerrioError.Format { message: "CSV is not valid UTF-8" }
+                        }
+                        terrio.parse_csv_layer(txt, path)?
+                    }
+                    .Kml => {
+                        let txt = std.text.from_utf8(raw) catch {
+                            std.Malformed { .. } => fail terrio.TerrioError.Format { message: "KML is not valid UTF-8" }
+                        }
+                        terrio.parse_kml_layer(txt, path)?
+                    }
+                    .Gml => {
+                        let txt = std.text.from_utf8(raw) catch {
+                            std.Malformed { .. } => fail terrio.TerrioError.Format { message: "GML is not valid UTF-8" }
+                        }
+                        terrio.parse_gml_layer(txt, path)?
+                    }
+                    _ => fail terrio.TerrioError.Unsupported { feature: "remote vector format ${terrio.FormatId.name(fmt)}" }
+                }
+            } else {
+                read_any_vector_file(path)?
+            }
+            format_vector_info(path, fmt, byte_size, layer)
         } catch {
             e => {
                 std.sys.Stdio.eprintln(sanitize_terminal_str("error parsing vector $path: $e"))
@@ -107,7 +182,7 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         path: path.clone()
         format: fmt
         kind: terrio.FormatId.driver_kind(fmt)
-        byte_size: raw.len()
+        byte_size
     }
     write_out(format_dataset_info(info))
 }

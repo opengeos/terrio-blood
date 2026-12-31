@@ -9,7 +9,7 @@ terrio <COMMAND> [ARGS...]
 
 Commands:
   crs ...                     Transform coordinates/bounds, inspect, identify, or export CRS
-  info <PATH>                 Inspect raster, vector, MBTiles, LAS, or Zarr metadata, CRS, bounds, and COG status
+  info <PATH|URL>             Inspect local or remote (http/s3/gs/az) raster, vector, MBTiles, LAS/LAZ/COPC, Zarr, or NetCDF
   stats <PATH>                Compute per-band raster statistics
   convert <SRC> <DST>         Convert raster (GeoTIFF/COG, `--overviews N`) or vector (GeoJSON/Shapefile/CSV/GeoParquet/FlatGeobuf/KML/GML/GeoPackage)
   clip <SRC> <DST>            Geometrically clip raster or vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
@@ -19,7 +19,8 @@ Commands:
   reproject <SRC> <DST>       Reproject vector layer (`--to <CRS>`)
   filter <SRC> <DST>          Filter vector features (`--where KEY=VALUE`)
   cog validate <PATH>         Validate Cloud-Optimized GeoTIFF layout
-  stac info <FILE>            Inspect a STAC Item or FeatureCollection JSON
+  stac info <FILE|URL>        Inspect a STAC Item or FeatureCollection JSON
+  stac search <API_URL>       Query a STAC API endpoint (`--collections`, `--bbox`, `--datetime`, `--limit`)
   bench [--quick]             Run built-in CRS, GeoTIFF, vector, and LAS benchmarks
   formats                     List recognized geospatial formats
   --version                   Print terrio-blood version
@@ -61,11 +62,16 @@ terrio buffer points.geojson zones.gpkg --distance 0.1 --segments 8
 terrio filter parcels.geojson residential.geojson --where zone=R1
 ```
 
-### Point Clouds, Zarr, STAC & Benchmarks
+### Point Clouds, Zarr, NetCDF, Remote VFS, STAC & Benchmarks
 
 ```sh
 terrio info lidar.las
+terrio info scan.copc.laz
 terrio info cube.zarr
+terrio info climate.nc
+terrio info https://example.org/scene.tif
+terrio info s3://public-bucket/dem.tif
 terrio stac info items.json
+terrio stac search https://earth-search.aws.element84.com/v1/search --collections sentinel-2-l2a --bbox -122.5,37.5,-122.0,38.0 --limit 5
 terrio bench
 ```

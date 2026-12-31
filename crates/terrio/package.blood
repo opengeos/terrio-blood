@@ -11,5 +11,6 @@ Package {
         Dep { name: "parquet", source: .Blood }
         Dep { name: "xml", source: .Blood }
         Dep { name: "snappy", source: .Blood }
+        Dep { name: "cache", source: .Blood }
     ]
 }

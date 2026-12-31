@@ -107,3 +107,54 @@ test "GeoPackage and MBTiles round-trip plus vector buffer and geometric clip vi
         assert nc_rt.features[0].properties.get_view("geom") is .Some(gv) && terrio.FieldValue.to_text(gv.to_owned()) == "user-geom"
     }
 }
+
+test "VFS URI resolution, LRU block-cached Range reader, and STAC API search via http.Client.Stub" {
+    assert resolve_vfs_url("s3://my-bucket/path/dem.tif")? == "https://my-bucket.s3.amazonaws.com/path/dem.tif"
+    assert resolve_vfs_url("s3://my.dotted/dem.tif")? == "https://s3.amazonaws.com/my.dotted/dem.tif"
+    assert resolve_vfs_url("gs://gcp-bucket/tile.tif")? == "https://storage.googleapis.com/gcp-bucket/tile.tif"
+    assert resolve_vfs_url("az://tiles@myacct/a.tif")? == "https://myacct.blob.core.windows.net/tiles/a.tif"
+    assert is_remote_uri("s3://b/k")
+    assert !is_remote_uri("/local/file.tif")
+
+    let sample_body: Vec<u8> = []
+    for i in 0u64..100 { sample_body.push(i.to_u8()) }
+    let stac_resp = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"id\":\"LC09_001\",\"collection\":\"landsat-c2-l2\",\"bbox\":[-122.5,37.5,-122.0,38.0],\"properties\":{\"datetime\":\"2026-06-01T00:00:00Z\",\"proj:epsg\":32610},\"assets\":{\"red\":{\"href\":\"https://example.org/b4.tif\",\"type\":\"image/tiff\"}}}]}"
+    let nc_bytes = terrio.write_netcdf_2d_f32("temp", 2, 2, [10.0, 20.0, 30.0, 40.0], [("units", "C")])?
+
+    let cfg0 = http.ClientStubConfig.empty()
+    let cfg1 = cfg0.with_route(http.StubRoute.ok(.Get, .Exact { path: "/data.bin" }, 200, http.ClientHeaders.new(), sample_body))
+    let cfg2 = cfg1.with_route(http.StubRoute.text(.Post, .Exact { path: "/search" }, 200, stac_resp))
+    let cfg = cfg2.with_route(http.StubRoute.ok(.Get, .Exact { path: "/grid.nc" }, 200, http.ClientHeaders.new(), nc_bytes))
+
+    provide { http.Client.Stub(move cfg) } {
+        // Block-cached range reader (block_size = 32 -> reading 10..50 fetches blocks 0 and 1)
+        let vfs = CachedHttpVfs.new("https://example.org/data.bin", 32, 8)?
+        let slice1 = CachedHttpVfs.read_range(mut vfs, 10, 40)?
+        assert slice1.len() == 40
+        assert slice1[0] == 10
+        assert slice1[39] == 49
+        assert vfs.range_requests == 2
+        assert vfs.cache_hits == 0
+
+        // Re-reading overlapping range hits LRU cache without extra HTTP calls
+        let slice2 = CachedHttpVfs.read_range(mut vfs, 16, 20)?
+        assert slice2.len() == 20
+        assert slice2[0] == 16
+        assert vfs.range_requests == 2
+        assert vfs.cache_hits == 2
+
+        // Live STAC API search client
+        let b = terrio.Bounds2.new(-122.5, 37.5, -122.0, 38.0)?
+        let items = stac_api_search("https://stac.example.org/search", ["landsat-c2-l2"], .Some(b), .Some("2026-01-01/2026-12-31"), 5)?
+        assert items.len() == 1
+        assert items[0].id == "LC09_001"
+        assert items[0].crs_spec == .Some("EPSG:32610")
+
+        // Remote NetCDF fetch + format_netcdf_info
+        let remote_nc = vfs_read_all("https://example.org/grid.nc")?
+        let nc = terrio.parse_netcdf_bytes(remote_nc.view_of())?
+        let rendered = format_netcdf_info("https://example.org/grid.nc", remote_nc.len(), nc)
+        assert rendered.contains("NetCDF-3 Classic")
+        assert rendered.contains("temp (f32, [2 x 2])")
+    }
+}

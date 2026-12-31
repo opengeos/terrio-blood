@@ -8,7 +8,7 @@ priv fn usage_text() -> str {
 
     Usage:
       terrio crs ...              Transform coordinates/bounds, inspect, identify, or export CRS
-      terrio info <PATH>          Inspect raster or vector metadata, CRS, bounds, and COG status
+      terrio info <PATH|URL>      Inspect local or remote (http/s3/gs/az) raster, vector, LAS/LAZ/COPC, Zarr, NetCDF, or MBTiles
       terrio stats <PATH>         Compute per-band raster statistics
       terrio convert <SRC> <DST>  Convert raster (GeoTIFF/COG) or vector (GeoJSON/Shapefile/CSV/GeoParquet/FlatGeobuf/KML/GML/GeoPackage)
       terrio clip <SRC> <DST>     Geometrically clip raster or vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
@@ -18,7 +18,8 @@ priv fn usage_text() -> str {
       terrio reproject <S> <D>    Reproject vector layer (`--to <CRS>`)
       terrio filter <SRC> <DST>   Filter vector features (`--where KEY=VALUE`)
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
-      terrio stac info <FILE>     Inspect a STAC Item or FeatureCollection JSON
+      terrio stac info <FILE|URL> Inspect a STAC Item or FeatureCollection JSON
+      terrio stac search <URL>    Query a STAC API endpoint (`--collections`, `--bbox`, `--datetime`, `--limit`)
       terrio bench [--quick]      Run built-in CRS, GeoTIFF, vector, and LAS benchmarks
       terrio formats              List recognized geospatial formats
       terrio --version            Print version
@@ -56,8 +57,8 @@ priv fn write_out(s: str) -> u8 needs { std.sys.Stdio } {
     0
 }
 
-/// Execute CLI commands with explicit argument slice (testable with `MemFs`).
-pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+/// Execute CLI commands with explicit argument slice (testable with `MemFs` and `http.Client.Stub`).
+pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client } {
     if args.len() == 0 {
         return write_out("${usage_text()}\n")
     }
@@ -126,6 +127,8 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     2
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    run_args(std.os.args())
+pub fn main() -> u8 {
+    provide { tls.Unaudited, http.Client.Host } {
+        run_args(std.os.args())
+    }
 }

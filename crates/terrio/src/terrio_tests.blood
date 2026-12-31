@@ -652,3 +652,123 @@ test "GeoParquet, FlatGeobuf, KML, and GML round-trip with attributes and CRS" {
     assert amp_rt.features[0].properties.get_view("A&B") is .Some(av) && FieldValue.to_text(av.to_owned()) == "v1"
     assert amp_rt.features[0].properties.get_view("zip") is .Some(zv) && FieldValue.to_text(zv.to_owned()) == "02138"
 }
+
+test "LAZ Point10 compression, COPC octree hierarchy, multi-chunk Zarr v2/v3, and NetCDF-3" {
+    // 1. LAZ multi-chunk arithmetic-coded Point10 round-trip
+    let pts: Vec<LasPoint> = []
+    for i in 0u64..150 {
+        let fi = i.to_f64()
+        pts.push(LasPoint {
+            x: 500_000.0 + fi * 0.25
+            y: 4_200_000.0 + (i % 10).to_f64() * 0.5
+            z: 100.0 + std.f64.sin(fi * 0.1) * 5.0
+            intensity: (100 + (i % 20) * 5).to_u16()
+            classification: if i % 3 == 0 { 2 } else { 5 }
+            return_number: 1
+            num_returns: if i % 4 == 0 { 2 } else { 1 }
+        })
+    }
+    let raw_las = write_las_bytes(pts, .Some("EPSG:32610"))?
+    let laz_bytes = write_laz_bytes(pts, .Some("EPSG:32610"), 64)?
+    assert laz_bytes.len() < raw_las.len()
+    let laz_vlr = parse_laz_vlr(laz_bytes.view_of())?
+    assert laz_vlr is .Some(v) && v.compressor == 2 && v.chunk_size == 64
+    let cloud = read_las_bytes(laz_bytes.view_of())?
+    assert cloud.header.is_laz
+    assert cloud.header.crs_spec == .Some("EPSG:32610")
+    assert cloud.points.len() == 150
+    for i in 0u64..150 {
+        assert_near(cloud.points[i].x, pts[i].x, 1e-3)
+        assert_near(cloud.points[i].y, pts[i].y, 1e-3)
+        assert_near(cloud.points[i].z, pts[i].z, 1e-3)
+        assert cloud.points[i].intensity == pts[i].intensity
+        assert cloud.points[i].classification == pts[i].classification
+        assert cloud.points[i].return_number == pts[i].return_number
+        assert cloud.points[i].num_returns == pts[i].num_returns
+    }
+
+    // 2. Synthetic COPC info VLR + 2-level hierarchy page parsing
+    let copc_buf = std.bytes.Bytes.new()
+    copc_buf.push_bytes(raw_las.view_of()[0..227])
+    // Append COPC info VLR (54-byte header + 160-byte payload)
+    let hier_root_off: u64 = 227 + 54 + 160
+    let hier_child_off: u64 = hier_root_off + 32
+    copc_buf.push_u16_le(0)
+    let copc_uid = "copc"
+    for k in 0u64..16 { copc_buf.push_byte(if k < copc_uid.len() { copc_uid.byte(k) } else { 0 }) }
+    copc_buf.push_u16_le(1)
+    copc_buf.push_u16_le(160)
+    for _ in 0u64..32 { copc_buf.push_byte(0) }
+    copc_buf.push_u64_le(std.f64.to_bits(500_050.0)) // center_x
+    copc_buf.push_u64_le(std.f64.to_bits(4_200_050.0)) // center_y
+    copc_buf.push_u64_le(std.f64.to_bits(100.0)) // center_z
+    copc_buf.push_u64_le(std.f64.to_bits(50.0)) // halfsize
+    copc_buf.push_u64_le(std.f64.to_bits(0.5)) // spacing
+    copc_buf.push_u64_le(hier_root_off)
+    copc_buf.push_u64_le(32)
+    copc_buf.push_u64_le(std.f64.to_bits(0.0))
+    copc_buf.push_u64_le(std.f64.to_bits(100.0))
+    for _ in 0u64..88 { copc_buf.push_byte(0) } // reserved
+    // Root hierarchy entry pointing to child page (point_count = -1)
+    copc_buf.push_u32_le(0)
+    copc_buf.push_u32_le(0)
+    copc_buf.push_u32_le(0)
+    copc_buf.push_u32_le(0)
+    copc_buf.push_u64_le(hier_child_off)
+    copc_buf.push_u32_le(32)
+    copc_buf.push_u32_le((-1i32).to_u32())
+    // Child hierarchy entry (level 1, x=1, y=0, z=0, 42 points)
+    copc_buf.push_u32_le(1)
+    copc_buf.push_u32_le(1)
+    copc_buf.push_u32_le(0)
+    copc_buf.push_u32_le(0)
+    copc_buf.push_u64_le(1024)
+    copc_buf.push_u32_le(512)
+    copc_buf.push_u32_le(42)
+    copc_buf.put_u32_le(96, hier_root_off.to_u32())
+    copc_buf.put_u32_le(100, 1)
+    let copc_vec = std.bytes.Bytes.into_vec(move copc_buf)
+    let .Some(cinfo) = parse_copc_info(copc_vec.view_of())? else { assert false; return }
+    assert_near(cinfo.halfsize, 50.0, 1e-9)
+    assert_near(cinfo.spacing, 0.5, 1e-9)
+    let entries = read_copc_hierarchy(copc_vec.view_of(), cinfo)?
+    assert entries.len() == 1
+    assert entries[0].point_count == 42
+    let nb = CopcEntry.bounds(cinfo, entries[0])
+    assert_near(nb.min_x, 500_050.0, 1e-9)
+    assert_near(nb.max_x, 500_100.0, 1e-9)
+
+    // 3. Multi-chunk Zarr v3 (gzip, partial edge chunks) and Zarr v2 (zlib, int16)
+    provide { std.sys.MemFs } {
+        let grid_f32: Vec<f64> = []
+        for i in 0u64..35 { grid_f32.push((i + 1).to_f64() * 0.5) }
+        write_zarr_2d("/mc3.zarr", 3, 5, 7, 2, 3, "float32", "gzip", grid_f32)?
+        let (m3, v3) = read_zarr_2d("/mc3.zarr")?
+        assert m3.zarr_format == 3
+        assert m3.codec == "gzip"
+        assert v3.len() == 35
+        for i in 0u64..35 { assert_near(v3[i], grid_f32[i], 1e-5) }
+
+        let grid_i16: Vec<f64> = []
+        for i in 0u64..24 { grid_i16.push(i.to_f64() - 10.0) }
+        write_zarr_2d("/mc2.zarr", 2, 4, 6, 2, 3, "int16", "zlib", grid_i16)?
+        let (m2, v2) = read_zarr_2d("/mc2.zarr")?
+        assert m2.zarr_format == 2
+        assert m2.codec == "zlib"
+        assert v2.len() == 24
+        for i in 0u64..24 { assert_near(v2[i], grid_i16[i], 1e-9) }
+    }
+
+    // 4. NetCDF-3 Classic round-trip
+    let nc_vals: Vec<f64> = [1.0, 2.5, 3.25, 4.75, 5.0, 6.5]
+    let nc_bytes = write_netcdf_2d_f32("elev", 2, 3, nc_vals, [("Conventions", "CF-1.8"), ("title", "DEM")])?
+    assert detect_format_bytes(nc_bytes.view_of()) == .NetCdf
+    let nc_meta = parse_netcdf_bytes(nc_bytes.view_of())?
+    assert nc_meta.format_version == 1
+    assert nc_meta.dimensions.len() == 2
+    assert nc_meta.global_attrs.len() == 2
+    assert nc_meta.variables.len() == 1
+    let nc_rt = read_netcdf_var_f64(nc_bytes.view_of(), nc_meta, "elev")?
+    assert nc_rt.len() == 6
+    for i in 0u64..6 { assert_near(nc_rt[i], nc_vals[i], 1e-5) }
+}

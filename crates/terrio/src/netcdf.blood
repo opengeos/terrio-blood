@@ -1,0 +1,482 @@
+// Pure-Blood NetCDF-3 Classic (CDF\x01) and 64-bit Offset (CDF\x02) reader and writer (zero host capabilities).
+
+namespace terrio
+
+priv const NC_DIMENSION: u32 = 10
+priv const NC_VARIABLE: u32 = 11
+priv const NC_ATTRIBUTE: u32 = 12
+
+priv const NC_MAX_DIMS: u64 = 4096
+priv const NC_MAX_VARS: u64 = 4096
+priv const NC_MAX_ATTRS: u64 = 4096
+priv const NC_MAX_ELEMS: u64 = 16_777_216
+
+/// NetCDF-3 external data type codes (Unidata specification).
+@derive(Copy, Eq, Show)
+pub enum NetCdfType {
+    Byte
+    Char
+    Short
+    Int
+    Float
+    Double
+}
+
+pub fn NetCdfType.name(t: NetCdfType) -> str {
+    match t {
+        .Byte => "i8"
+        .Char => "char"
+        .Short => "i16"
+        .Int => "i32"
+        .Float => "f32"
+        .Double => "f64"
+    }
+}
+
+pub fn NetCdfType.elem_size(t: NetCdfType) -> u64 {
+    match t {
+        .Byte | .Char => 1
+        .Short => 2
+        .Int | .Float => 4
+        .Double => 8
+    }
+}
+
+priv fn nc_type_from_u32(code: u32) -> NetCdfType fails { TerrioError } {
+    match code {
+        1 => .Byte
+        2 => .Char
+        3 => .Short
+        4 => .Int
+        5 => .Float
+        6 => .Double
+        _ => fail TerrioError.Format { message: "unknown NetCDF-3 data type code $code" }
+    }
+}
+
+priv fn nc_type_to_u32(t: NetCdfType) -> u32 {
+    match t {
+        .Byte => 1
+        .Char => 2
+        .Short => 3
+        .Int => 4
+        .Float => 5
+        .Double => 6
+    }
+}
+
+/// One NetCDF-3 dimension (`length == 0` denotes the unlimited record dimension).
+pub struct NetCdfDim {
+    pub name: str
+    pub length: u64
+    pub is_unlimited: bool
+}
+
+/// One NetCDF-3 attribute (global or per-variable).
+pub struct NetCdfAttr {
+    pub name: str
+    pub nc_type: NetCdfType
+    pub text_value: str
+}
+
+/// One NetCDF-3 variable descriptor.
+pub struct NetCdfVar {
+    pub name: str
+    pub dim_ids: Vec<u64>
+    pub shape: Vec<u64>
+    pub attributes: Vec<NetCdfAttr>
+    pub nc_type: NetCdfType
+    pub vsize: u64
+    pub begin: u64
+    pub is_record: bool
+}
+
+/// Parsed NetCDF-3 file header metadata.
+pub struct NetCdfFile {
+    pub format_version: u8
+    pub num_recs: u64
+    pub dimensions: Vec<NetCdfDim>
+    pub global_attrs: Vec<NetCdfAttr>
+    pub variables: Vec<NetCdfVar>
+    pub rec_size: u64
+}
+
+@derive(Copy)
+priv struct NcCur {
+    pos: u64
+}
+
+priv fn nc_u32(b: [u8], mut c: NcCur) -> u32 fails { TerrioError } {
+    if c.pos + 4 > b.len() {
+        fail TerrioError.Format { message: "NetCDF-3 truncated u32" }
+    }
+    let v = (b[c.pos].to_u32() << 24)
+        | (b[c.pos + 1].to_u32() << 16)
+        | (b[c.pos + 2].to_u32() << 8)
+        | b[c.pos + 3].to_u32()
+    c.pos += 4
+    v
+}
+
+priv fn nc_u64(b: [u8], mut c: NcCur) -> u64 fails { TerrioError } {
+    let hi = nc_u32(b, mut c)?.to_u64()
+    let lo = nc_u32(b, mut c)?.to_u64()
+    (hi << 32) | lo
+}
+
+priv fn nc_pad4(n: u64) -> u64 {
+    let rem = n % 4
+    if rem == 0 { 0 } else { 4 - rem }
+}
+
+priv fn nc_read_name(b: [u8], mut c: NcCur) -> str fails { TerrioError } {
+    let n = nc_u32(b, mut c)?.to_u64()
+    if n > 65536 || n > b.len() - c.pos {
+        fail TerrioError.Format { message: "NetCDF-3 name out of bounds" }
+    }
+    let v: Vec<u8> = Vec.with_capacity(n)
+    v.push_bytes(b[c.pos..(c.pos + n)])
+    c.pos += n
+    let pad = nc_pad4(n)
+    if pad > b.len() - c.pos {
+        fail TerrioError.Format { message: "NetCDF-3 name padding truncated" }
+    }
+    c.pos += pad
+    std.text.from_utf8(v) catch {
+        std.Malformed { .. } => fail TerrioError.Format { message: "NetCDF-3 name is not valid UTF-8" }
+    }
+}
+
+priv fn nc_read_attrs(b: [u8], mut c: NcCur) -> Vec<NetCdfAttr> fails { TerrioError } {
+    let tag = nc_u32(b, mut c)?
+    let cnt = nc_u32(b, mut c)?.to_u64()
+    if tag == 0 && cnt == 0 {
+        return []
+    }
+    if tag != NC_ATTRIBUTE || cnt > NC_MAX_ATTRS {
+        fail TerrioError.Format { message: "NetCDF-3 invalid attribute list (tag=$tag, count=$cnt)" }
+    }
+    let out: Vec<NetCdfAttr> = Vec.with_capacity(std.num.min(cnt, 256))
+    for _ in 0u64..cnt {
+        let name = nc_read_name(b, mut c)?
+        let nct = nc_type_from_u32(nc_u32(b, mut c)?)?
+        let nelems = nc_u32(b, mut c)?.to_u64()
+        let esz = NetCdfType.elem_size(nct)
+        if nelems > NC_MAX_ELEMS || nelems > (b.len() - c.pos) / esz {
+            fail TerrioError.Format { message: "NetCDF-3 attribute `$name` values out of bounds" }
+        }
+        let nbytes = nelems * esz
+        let text_val = ""
+        if nct == .Char {
+            let trimmed = nbytes
+            while trimmed > 0 && b[c.pos + trimmed - 1] == 0 {
+                trimmed -= 1
+            }
+            let sv: Vec<u8> = Vec.with_capacity(trimmed)
+            sv.push_bytes(b[c.pos..(c.pos + trimmed)])
+            text_val = (try std.text.from_utf8(sv)).ok() ?? ""
+        } else if nelems == 1 {
+            let p = c.pos
+            match nct {
+                .Byte => {
+                    let s = ""
+                    std.text.push_i64(mut s, b[p].to_i8().to_i64())
+                    text_val = s
+                }
+                .Short => {
+                    let raw16 = (b[p].to_u16() << 8) | b[p + 1].to_u16()
+                    let s = ""
+                    std.text.push_i64(mut s, raw16.to_i16().to_i64())
+                    text_val = s
+                }
+                .Int => {
+                    let raw32 = (b[p].to_u32() << 24) | (b[p + 1].to_u32() << 16) | (b[p + 2].to_u32() << 8) | b[p + 3].to_u32()
+                    let s = ""
+                    std.text.push_i64(mut s, raw32.to_i32().to_i64())
+                    text_val = s
+                }
+                .Float => {
+                    let raw32 = (b[p].to_u32() << 24) | (b[p + 1].to_u32() << 16) | (b[p + 2].to_u32() << 8) | b[p + 3].to_u32()
+                    let s = ""
+                    std.text.push_f64_trimmed(mut s, std.f32.from_bits(raw32).to_f64(), 8)
+                    text_val = s
+                }
+                .Double => {
+                    let hi = ((b[p].to_u32() << 24) | (b[p + 1].to_u32() << 16) | (b[p + 2].to_u32() << 8) | b[p + 3].to_u32()).to_u64()
+                    let lo = ((b[p + 4].to_u32() << 24) | (b[p + 5].to_u32() << 16) | (b[p + 6].to_u32() << 8) | b[p + 7].to_u32()).to_u64()
+                    let s = ""
+                    std.text.push_f64_trimmed(mut s, std.f64.from_bits((hi << 32) | lo), 12)
+                    text_val = s
+                }
+                .Char => {}
+            }
+        } else {
+            text_val = "[$nelems ${NetCdfType.name(nct)}]"
+        }
+        c.pos += nbytes
+        let pad = nc_pad4(nbytes)
+        if pad > b.len() - c.pos {
+            fail TerrioError.Format { message: "NetCDF-3 attribute padding truncated" }
+        }
+        c.pos += pad
+        out.push(NetCdfAttr { name, nc_type: nct, text_value: text_val })
+    }
+    out
+}
+
+/// Parse a NetCDF-3 Classic (`CDF\x01`) or 64-bit Offset (`CDF\x02`) header from raw bytes.
+pub fn parse_netcdf_bytes(b: [u8]) -> NetCdfFile fails { TerrioError } {
+    if b.len() < 8 {
+        fail TerrioError.Format { message: "NetCDF file too short" }
+    }
+    if b[0] == 0x89 && b[1] == 'H' && b[2] == 'D' && b[3] == 'F' {
+        fail TerrioError.Unsupported { feature: "NetCDF-4 / HDF5 container (NetCDF-3 Classic and 64-bit Offset are supported)" }
+    }
+    if b[0] != 'C' || b[1] != 'D' || b[2] != 'F' || (b[3] != 1 && b[3] != 2) {
+        fail TerrioError.Format { message: "invalid NetCDF-3 magic bytes (expected CDF\\x01 or CDF\\x02)" }
+    }
+    let ver = b[3]
+    let c = NcCur { pos: 4 }
+    let num_recs_raw = nc_u32(b, mut c)?
+    let num_recs = if num_recs_raw == 0xFFFF_FFFF { 0u64 } else { num_recs_raw.to_u64() }
+
+    // dim_list
+    let dtag = nc_u32(b, mut c)?
+    let dcnt = nc_u32(b, mut c)?.to_u64()
+    let dims: Vec<NetCdfDim> = []
+    if !(dtag == 0 && dcnt == 0) {
+        if dtag != NC_DIMENSION || dcnt > NC_MAX_DIMS {
+            fail TerrioError.Format { message: "NetCDF-3 invalid dimension list (tag=$dtag, count=$dcnt)" }
+        }
+        for _ in 0u64..dcnt {
+            let nm = nc_read_name(b, mut c)?
+            let dlen = nc_u32(b, mut c)?.to_u64()
+            let unlim = dlen == 0
+            dims.push(NetCdfDim {
+                name: nm
+                length: if unlim { num_recs } else { dlen }
+                is_unlimited: unlim
+            })
+        }
+    }
+
+    // global att_list
+    let global_attrs = nc_read_attrs(b, mut c)?
+
+    // var_list
+    let vtag = nc_u32(b, mut c)?
+    let vcnt = nc_u32(b, mut c)?.to_u64()
+    let vars: Vec<NetCdfVar> = []
+    let rec_size: u64 = 0
+    if !(vtag == 0 && vcnt == 0) {
+        if vtag != NC_VARIABLE || vcnt > NC_MAX_VARS {
+            fail TerrioError.Format { message: "NetCDF-3 invalid variable list (tag=$vtag, count=$vcnt)" }
+        }
+        for _ in 0u64..vcnt {
+            let vname = nc_read_name(b, mut c)?
+            let ndims = nc_u32(b, mut c)?.to_u64()
+            if ndims > 64 {
+                fail TerrioError.Format { message: "NetCDF-3 variable `$vname` has too many dimensions: $ndims" }
+            }
+            let dim_ids: Vec<u64> = Vec.with_capacity(ndims)
+            let shape: Vec<u64> = Vec.with_capacity(ndims)
+            let is_rec = false
+            for di in 0u64..ndims {
+                let did = nc_u32(b, mut c)?.to_u64()
+                if did >= dims.len() {
+                    fail TerrioError.Format { message: "NetCDF-3 variable `$vname` dimension id $did out of bounds" }
+                }
+                dim_ids.push(did)
+                shape.push(dims[did].length)
+                if di == 0 && dims[did].is_unlimited {
+                    is_rec = true
+                }
+            }
+            let vattrs = nc_read_attrs(b, mut c)?
+            let nct = nc_type_from_u32(nc_u32(b, mut c)?)?
+            let vsize = nc_u32(b, mut c)?.to_u64()
+            let begin = if ver == 1 { nc_u32(b, mut c)?.to_u64() } else { nc_u64(b, mut c)? }
+            if is_rec {
+                rec_size += vsize
+            }
+            vars.push(NetCdfVar {
+                name: vname
+                dim_ids
+                shape
+                attributes: vattrs
+                nc_type: nct
+                vsize
+                begin
+                is_record: is_rec
+            })
+        }
+    }
+
+    NetCdfFile {
+        format_version: ver
+        num_recs
+        dimensions: dims
+        global_attrs
+        variables: vars
+        rec_size
+    }
+}
+
+priv fn nc_decode_scalar(b: [u8], pos: u64, nct: NetCdfType) -> f64 fails { TerrioError } {
+    let sz = NetCdfType.elem_size(nct)
+    if pos > b.len() || sz > b.len() - pos {
+        fail TerrioError.Format { message: "NetCDF-3 variable data truncated" }
+    }
+    match nct {
+        .Byte => b[pos].to_i8().to_f64()
+        .Char => b[pos].to_f64()
+        .Short => ((b[pos].to_u16() << 8) | b[pos + 1].to_u16()).to_i16().to_f64()
+        .Int => {
+            let u = (b[pos].to_u32() << 24) | (b[pos + 1].to_u32() << 16) | (b[pos + 2].to_u32() << 8) | b[pos + 3].to_u32()
+            u.to_i32().to_f64()
+        }
+        .Float => {
+            let u = (b[pos].to_u32() << 24) | (b[pos + 1].to_u32() << 16) | (b[pos + 2].to_u32() << 8) | b[pos + 3].to_u32()
+            std.f32.from_bits(u).to_f64()
+        }
+        .Double => {
+            let hi = ((b[pos].to_u32() << 24) | (b[pos + 1].to_u32() << 16) | (b[pos + 2].to_u32() << 8) | b[pos + 3].to_u32()).to_u64()
+            let lo = ((b[pos + 4].to_u32() << 24) | (b[pos + 5].to_u32() << 16) | (b[pos + 6].to_u32() << 8) | b[pos + 7].to_u32()).to_u64()
+            std.f64.from_bits((hi << 32) | lo)
+        }
+    }
+}
+
+/// Read all numeric values of variable `var_name` from a NetCDF-3 byte slice as `Vec<f64>`.
+pub fn read_netcdf_var_f64(b: [u8], nc: NetCdfFile, var_name: str) -> Vec<f64> fails { TerrioError } {
+    let found: Option<u64> = for i in 0u64..nc.variables.len() {
+        if nc.variables[i].name == var_name {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(vi) = found else {
+        fail TerrioError.InvalidArgument { message: "NetCDF variable `$var_name` not found" }
+    }
+    let v = nc.variables[vi]
+    let total: u64 = 1
+    for d in v.shape {
+        if d > 0 && total > NC_MAX_ELEMS / d {
+            fail TerrioError.Format { message: "NetCDF variable `$var_name` exceeds element limit" }
+        }
+        total *= d
+    }
+    let esz = NetCdfType.elem_size(v.nc_type)
+    let out: Vec<f64> = Vec.with_capacity(std.num.min(total, 65536))
+    if !v.is_record {
+        for i in 0u64..total {
+            out.push(nc_decode_scalar(b, v.begin + i * esz, v.nc_type)?)
+        }
+    } else {
+        let per_rec: u64 = 1
+        for di in 1u64..v.shape.len() {
+            per_rec *= v.shape[di]
+        }
+        for r in 0u64..nc.num_recs {
+            let rec_base = v.begin + r * nc.rec_size
+            for k in 0u64..per_rec {
+                out.push(nc_decode_scalar(b, rec_base + k * esz, v.nc_type)?)
+            }
+        }
+    }
+    out
+}
+
+priv fn nc_push_u32_be(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte(((v >> 24) & 0xFF).to_u8())
+    b.push_byte(((v >> 16) & 0xFF).to_u8())
+    b.push_byte(((v >> 8) & 0xFF).to_u8())
+    b.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn nc_push_name(mut b: std.bytes.Bytes, name: str) {
+    let raw = std.bytes.of_str(name)
+    nc_push_u32_be(mut b, raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+    let pad = nc_pad4(raw.len())
+    for _ in 0u64..pad { b.push_byte(0) }
+}
+
+priv fn nc_push_text_attrs(mut b: std.bytes.Bytes, attrs: Vec<(str, str)>) {
+    if attrs.len() == 0 {
+        nc_push_u32_be(mut b, 0)
+        nc_push_u32_be(mut b, 0)
+        return
+    }
+    nc_push_u32_be(mut b, NC_ATTRIBUTE)
+    nc_push_u32_be(mut b, attrs.len().to_u32())
+    for (k, val) in attrs {
+        nc_push_name(mut b, k)
+        nc_push_u32_be(mut b, nc_type_to_u32(.Char))
+        let vb = std.bytes.of_str(val)
+        nc_push_u32_be(mut b, vb.len().to_u32())
+        b.push_bytes(vb.view_of())
+        let pad = nc_pad4(vb.len())
+        for _ in 0u64..pad { b.push_byte(0) }
+    }
+}
+
+/// Write a 2D `float32` array as a NetCDF-3 Classic (`CDF\x01`) file with dimensions `(y, x)`.
+pub fn write_netcdf_2d_f32(
+    var_name: str,
+    rows: u64,
+    cols: u64,
+    vals: Vec<f64>,
+    global_attrs: Vec<(str, str)>,
+) -> Vec<u8> fails { TerrioError } {
+    if rows == 0 || cols == 0 {
+        fail TerrioError.InvalidArgument { message: "NetCDF dimensions must be positive" }
+    }
+    if rows > NC_MAX_ELEMS / cols || vals.len() != rows * cols {
+        fail TerrioError.InvalidArgument { message: "NetCDF value length mismatch" }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('C')
+    b.push_byte('D')
+    b.push_byte('F')
+    b.push_byte(1) // Classic format
+    nc_push_u32_be(mut b, 0) // numrecs = 0
+
+    // dim_list: y, x
+    nc_push_u32_be(mut b, NC_DIMENSION)
+    nc_push_u32_be(mut b, 2)
+    nc_push_name(mut b, "y")
+    nc_push_u32_be(mut b, rows.to_u32())
+    nc_push_name(mut b, "x")
+    nc_push_u32_be(mut b, cols.to_u32())
+
+    // global attributes
+    nc_push_text_attrs(mut b, global_attrs)
+
+    // var_list: 1 variable (var_name)
+    nc_push_u32_be(mut b, NC_VARIABLE)
+    nc_push_u32_be(mut b, 1)
+    nc_push_name(mut b, var_name)
+    nc_push_u32_be(mut b, 2) // ndims
+    nc_push_u32_be(mut b, 0) // dim y
+    nc_push_u32_be(mut b, 1) // dim x
+    nc_push_text_attrs(mut b, []) // no var attrs
+    nc_push_u32_be(mut b, nc_type_to_u32(.Float))
+    let raw_bytes = vals.len() * 4
+    let vsize = raw_bytes + nc_pad4(raw_bytes)
+    nc_push_u32_be(mut b, vsize.to_u32())
+    let begin_pos = b.len()
+    nc_push_u32_be(mut b, 0) // patched below
+
+    let data_start = b.len().to_u32()
+    b.put_u32_be(begin_pos, data_start)
+
+    for v in vals {
+        let bits = std.f32.to_bits(v.to_f32())
+        nc_push_u32_be(mut b, bits)
+    }
+    let pad = nc_pad4(raw_bytes)
+    for _ in 0u64..pad { b.push_byte(0) }
+    std.bytes.Bytes.into_vec(move b)
+}
