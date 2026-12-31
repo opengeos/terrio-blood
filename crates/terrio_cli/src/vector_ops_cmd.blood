@@ -415,7 +415,24 @@ pub fn fetch_wfs_layer(
     }
 }
 
-/// Fetch features from an OGC API Features Part 1 `/collections/{id}/items` endpoint (with `next` pagination).
+priv fn ogc_url_origin(url: str) -> Option<str> {
+    let lo = std.text.ascii_lower_str(url)
+    if !(lo.starts_with("http://") || lo.starts_with("https://")) { return .None }
+    let .Ok(si) = try lo.find("://") else { return .None }
+    let rest = { let rv: view str = lo[(si + 3)..]; rv.to_owned() }
+    let end = rest.len()
+    let rb = std.bytes.of_str(rest)
+    for i in 0u64..rb.len() {
+        let ch = rb[i]
+        if ch == '/' || ch == '?' || ch == '#' || ch == '\\' { end = i; break }
+    }
+    let auth = { let av: view str = rest[0..end]; av.to_owned() }
+    if auth.is_empty() || auth.contains("@") { return .None }
+    let scheme = { let sv: view str = lo[0..(si + 3)]; sv.to_owned() }
+    .Some("$scheme$auth")
+}
+
+/// Fetch features from an OGC API Features Part 1 `/collections/{id}/items` endpoint (with same-origin `next` pagination).
 pub fn fetch_ogc_api_features(
     base_url: str,
     collection: str,
@@ -423,6 +440,9 @@ pub fn fetch_ogc_api_features(
     limit: u64 = 100,
     max_pages: u64 = 10,
 ) -> terrio.VectorLayer needs { http.Client } fails { terrio.TerrioError } {
+    let .Some(expected_origin) = ogc_url_origin(base_url) else {
+        fail terrio.TerrioError.InvalidArgument { message: "OGC API base URL must use http:// or https://: `$base_url`" }
+    }
     let base = base_url.clone()
     while base.ends_with("/") && base.len() > 1 {
         let v: view str = base[0..(base.len() - 1)]
@@ -443,7 +463,7 @@ pub fn fetch_ogc_api_features(
         let page_layer = terrio.parse_geojson(txt, collection)?
         for f in page_layer.features { all_feats.push(f.clone()) }
 
-        // Look for rel="next" pagination link
+        // Look for rel="next" pagination link and enforce same scheme+origin to prevent SSRF
         let found_next = ""
         let root = std.json.Cursor.new(std.bytes.of_str(txt).view_of())
         if (try root.field("links")) is .Ok(lc) {
@@ -454,7 +474,16 @@ pub fn fetch_ogc_api_features(
                 let rel = if (try item.field("rel")) is .Ok(rc) { (try rc.as_str()).ok() ?? "" } else { "" }
                 if rel == "next" {
                     if (try item.field("href")) is .Ok(hc) {
-                        found_next = (try hc.as_str()).ok() ?? ""
+                        let cand = (try hc.as_str()).ok() ?? ""
+                        if !cand.is_empty() {
+                            let .Some(cand_origin) = ogc_url_origin(cand) else {
+                                fail terrio.TerrioError.InvalidArgument { message: "refusing OGC API next link with unsupported scheme or userinfo" }
+                            }
+                            if cand_origin != expected_origin {
+                                fail terrio.TerrioError.InvalidArgument { message: "refusing cross-origin OGC API pagination redirect to `$cand_origin`" }
+                            }
+                            found_next = cand
+                        }
                         break
                     }
                 }

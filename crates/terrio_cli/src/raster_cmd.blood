@@ -163,7 +163,28 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Cli
     }
     if fmt is .Png | .Jpeg | .Webp | .Jp2 | .AaiGrid | .SrtmHgt | .Dted | .Envi | .Ehdr | .Hfa | .Saga | .PcRaster | .Xyz | .Vrt {
         let out = try {
-            let buf = terrio.read_raster_file(path)?
+            let buf = if is_remote_uri(path) {
+                match fmt {
+                    .Png => terrio.parse_png_bytes(raw.view_of())?
+                    .Jpeg => terrio.parse_jpeg_bytes(raw.view_of())?
+                    .Webp => terrio.parse_webp_bytes(raw.view_of())?
+                    .Jp2 => terrio.parse_jp2_bytes(raw.view_of())?
+                    .Dted => terrio.parse_dted_bytes(raw.view_of())?
+                    .Hfa => terrio.parse_hfa_bytes(raw.view_of())?
+                    .PcRaster => terrio.parse_pcraster_bytes(raw.view_of())?
+                    .AaiGrid => {
+                        let txt = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail terrio.TerrioError.Format { message: "AAIGrid invalid UTF-8" } }
+                        terrio.parse_aaigrid(txt)?
+                    }
+                    .Xyz => {
+                        let txt = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail terrio.TerrioError.Format { message: "XYZ invalid UTF-8" } }
+                        terrio.parse_xyz_text(txt)?
+                    }
+                    _ => fail terrio.TerrioError.Unsupported { feature: "remote multi-file raster format ${terrio.FormatId.name(fmt)}" }
+                }
+            } else {
+                terrio.read_raster_file(path)?
+            }
             let b = terrio.RasterBuffer.bounds(buf)
             let crs_str = buf.crs_spec ?? "(none)"
             let nd_str = if buf.nodata is .Some(v) { fmt_f64_trim(v, 6) } else { "(none)" }

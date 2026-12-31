@@ -519,3 +519,62 @@ test "Phase 11 CLI: Cloud Auth SigV4/Azure/GCS, vfs_list, chained VSI, dataset o
         assert chk_resp is .Some(s) && s.contains("OK: /p11/pts.geojson")
     }
 }
+
+test "Audit Batch 1 regressions: UI XSS/file-read guard, OGC SSRF guard, SAS redaction, MCP guards, and 1D mdread" {
+    // 1. UI HTML escaping prevents XSS injection via --dataset
+    let html = ui_index_html(.Some("\"><script>alert(1)</script>"))
+    assert !html.contains("<script>alert(1)</script>")
+    assert html.contains("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;")
+
+    // 2. Azure arbitrary dotted host rejected & SAS query redacted from errors
+    assert (try resolve_vfs_url("az://c@evil.example.com/blob")).is_err()
+    assert resolve_vfs_url("az://c@acct.blob.core.windows.net/blob")? == "https://acct.blob.core.windows.net/c/blob"
+    assert vfs_redact_url("https://acct.blob.core.windows.net/c?sig=TOPSECRET") == "https://acct.blob.core.windows.net/c"
+    assert vfs_redact_url("https://user:pass@example.org/a.tif?token=secret") == "https://example.org/a.tif"
+
+    // 3. OGC API Features rejects cross-origin SSRF rel="next" link; Azure 403 error redacts SAS token
+    let bad_ogc = "{\"type\":\"FeatureCollection\",\"features\":[],\"links\":[{\"rel\":\"next\",\"href\":\"http://169.254.169.254/latest/meta-data/\"}]}"
+    let cfg0 = http.ClientStubConfig.empty()
+    let cfg1 = cfg0.with_route(http.StubRoute.text(.Get, .Exact { path: "/collections/sites/items" }, 200, bad_ogc))
+    let cfg = cfg1.with_route(http.StubRoute.text(.Get, .Exact { path: "/mycont" }, 403, "Forbidden"))
+
+    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(move cfg) } {
+        assert (try fetch_ogc_api_features("https://api.example.org", "sites")).is_err()
+
+        let az_err = try vfs_list("az://mycont@myacct/p", CloudAuth { azure_sas_token: .Some("sv=2024&sig=LEAKME") })
+        match az_err {
+            .Err(e) => assert !("$e").contains("LEAKME")
+            .Ok(_) => assert false
+        }
+
+        std.sys.Fs.make_dir_all("/audit1")?
+        std.sys.write_text("/audit1/allowed.geojson", "{\"type\":\"FeatureCollection\",\"features\":[]}")?
+        std.sys.write_text("/audit1/secret.geojson", "{\"type\":\"FeatureCollection\",\"features\":[]}")?
+
+        // 4. UI /api/info refuses unconfigured or non-matching paths and decodes +/%2B in /api/crs
+        let (c_none, _, _) = ui_handle_request("GET", "/api/info?path=/audit1/secret.geojson", .None)
+        assert c_none == 403
+        let (c_other, _, _) = ui_handle_request("GET", "/api/info?path=/audit1/secret.geojson", .Some("/audit1/allowed.geojson"))
+        assert c_other == 403
+        let (c_ok, _, b_ok) = ui_handle_request("GET", "/api/info?path=/audit1/allowed.geojson", .Some("/audit1/allowed.geojson"))
+        assert c_ok == 200 && b_ok.contains("GeoJSON")
+        let (c_crs, _, _) = ui_handle_request("GET", "/api/crs?src=EPSG%3A4326&dst=%2Bproj%3Dmerc+%2Bdatum%3DWGS84&x=-122.4&y=37.7", .None)
+        assert c_crs == 200
+
+        // 5. MCP guards: single-label host rejected, directory rejected on non-zarr tools, NetCDF-4 inspected
+        let ssrf_r = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_info\",\"arguments\":{\"path\":\"http://metadata/computeMetadata\"}}}")
+        assert ssrf_r is .Some(s) && s.contains("\"isError\":true")
+        let dir_r = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_pc_info\",\"arguments\":{\"path\":\"/audit1\"}}}")
+        assert dir_r is .Some(s) && s.contains("non-regular file")
+
+        // 1D array to terrio mdread -o fails cleanly without unsigned underflow trap
+        let arr1d = terrio.MdArray { name: "vec", dims: [terrio.MdDim { name: "x", size: 3 }], dtype: .F32, data: [1.0, 2.0, 3.0] }
+        let h5_1d = terrio.write_hdf5_bytes(terrio.MdGroup { name: "/", arrays: [arr1d] }, false)
+        std.sys.Fs.write("/audit1/one_d.nc4", h5_1d)?
+        let nc4_r = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_info\",\"arguments\":{\"path\":\"/audit1/one_d.nc4\"}}}")
+        assert nc4_r is .Some(s) && s.contains("NetCDF-4/HDF5")
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["mdread", "/audit1/one_d.nc4", "-o", "/audit1/out.tif"]) == 1
+        }
+    }
+}

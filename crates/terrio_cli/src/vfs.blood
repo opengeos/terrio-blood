@@ -4,6 +4,31 @@
 
 namespace terrio_cli
 
+/// Strip query strings, fragments, and userinfo from a URL before including it in error messages.
+pub fn vfs_redact_url(url: str) -> str {
+    let base = if (try url.find("?")) is .Ok(qi) {
+        let v: view str = url[0..qi]
+        v.to_owned()
+    } else if (try url.find("#")) is .Ok(hi) {
+        let v: view str = url[0..hi]
+        v.to_owned()
+    } else {
+        url.clone()
+    }
+    if (try base.find("://")) is .Ok(si) {
+        let rest = { let rv: view str = base[(si + 3)..]; rv.to_owned() }
+        let slash = (try rest.find("/")).ok() ?? rest.len()
+        let auth = { let av: view str = rest[0..slash]; av.to_owned() }
+        if (try auth.find("@")) is .Ok(ai) {
+            let scheme = { let sv: view str = base[0..(si + 3)]; sv.to_owned() }
+            let host = { let hv: view str = auth[(ai + 1)..]; hv.to_owned() }
+            let path = { let pv: view str = rest[slash..]; pv.to_owned() }
+            return "$scheme$host$path"
+        }
+    }
+    base
+}
+
 /// Return true if `path` uses a remote cloud or HTTP URI scheme.
 pub fn is_remote_uri(path: str) -> bool {
     let lo = std.text.ascii_lower_str(path)
@@ -95,6 +120,10 @@ pub fn resolve_vfs_url(uri: str, azure_account: Option<str> = .None) -> str fail
             }
             if !account.is_empty() {
                 if account.contains(".") {
+                    let alo = std.text.ascii_lower_str(account)
+                    if !(alo.ends_with(".blob.core.windows.net") || alo.ends_with(".dfs.core.windows.net")) {
+                        fail terrio.TerrioError.InvalidArgument { message: "Azure account host `$account` must end with .blob.core.windows.net or .dfs.core.windows.net" }
+                    }
                     return "https://$account/$container/$blob"
                 }
                 return "https://$account.blob.core.windows.net/$container/$blob"
@@ -156,11 +185,12 @@ pub fn CachedHttpVfs.fetch_block(mut vfs: CachedHttpVfs, blk_idx: u64) -> Vec<u8
         url: vfs.url.clone()
         max_response_bytes: max_resp
     }
+    let safe_url = vfs_redact_url(vfs.url)
     let req = req0.with_header("Range", range_hdr) catch {
-        e => fail terrio.TerrioError.Io { path: vfs.url.clone(), message: "VFS Range header error: $e" }
+        e => fail terrio.TerrioError.Io { path: safe_url.clone(), message: "VFS Range header error: $e" }
     }
     let resp = http.Client.execute(req) catch {
-        e => fail terrio.TerrioError.Io { path: vfs.url.clone(), message: "VFS HTTP Range fetch failed: $e" }
+        e => fail terrio.TerrioError.Io { path: safe_url.clone(), message: "VFS HTTP Range fetch failed: $e" }
     }
     // HTTP 416 Range Not Satisfiable at/past EOF yields an empty block (short read)
     if resp.status == 416 {
@@ -170,7 +200,7 @@ pub fn CachedHttpVfs.fetch_block(mut vfs: CachedHttpVfs, blk_idx: u64) -> Vec<u8
         return empty
     }
     if resp.status != 206 && resp.status != 200 {
-        fail terrio.TerrioError.Io { path: vfs.url.clone(), message: "VFS HTTP status ${resp.status}" }
+        fail terrio.TerrioError.Io { path: safe_url, message: "VFS HTTP status ${resp.status}" }
     }
     vfs.range_requests += 1
     if resp.header("Content-Range") is .Some(cr) {
@@ -258,11 +288,12 @@ pub fn vfs_read_all(uri: str, max_bytes: u64 = 33_554_432) -> Vec<u8> needs { ht
         url: resolved.clone()
         max_response_bytes: max_bytes
     }
+    let safe_resolved = vfs_redact_url(resolved)
     let resp = http.Client.execute(req) catch {
-        e => fail terrio.TerrioError.Io { path: resolved.clone(), message: "HTTP GET failed: $e" }
+        e => fail terrio.TerrioError.Io { path: safe_resolved.clone(), message: "HTTP GET failed: $e" }
     }
     if !resp.is_ok() {
-        fail terrio.TerrioError.Io { path: resolved, message: "HTTP status ${resp.status}" }
+        fail terrio.TerrioError.Io { path: safe_resolved, message: "HTTP status ${resp.status}" }
     }
     resp.body
 }
@@ -690,14 +721,15 @@ pub fn vfs_list(uri: str, auth: CloudAuth = CloudAuth {}) -> Vec<terrio.VsiEntry
         let base_url = "https://$account.blob.core.windows.net/$container?restype=container&comp=list"
         let u1 = if prefix.is_empty() { base_url } else { "$base_url&prefix=$prefix" }
         let url = if auth.azure_sas_token is .Some(sas) { azure_apply_sas(u1, sas) } else { u1 }
+        let safe_az = vfs_redact_url(u1)
         let req = http.ClientRequest { method: .Get, url: url.clone(), max_response_bytes: 16_777_216 }
         if auth.azure_account_key is .Some(akey) {
             let s2s = "GET\n\n\n\n\n\n\n\n\n\n\n\n/$account/$container\ncomp:list\nrestype:container"
             let sk_hdr = azure_shared_key_auth(account, std.bytes.of_str(akey).view_of(), s2s)
-            req = req.with_header("Authorization", sk_hdr) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "Azure SharedKey header: $e" } }
+            req = req.with_header("Authorization", sk_hdr) catch { e => fail terrio.TerrioError.Io { path: safe_az.clone(), message: "Azure SharedKey header: $e" } }
         }
-        let resp = http.Client.execute(req) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "Azure list failed: $e" } }
-        if !resp.is_ok() { fail terrio.TerrioError.Io { path: url, message: "Azure list HTTP ${resp.status}" } }
+        let resp = http.Client.execute(req) catch { e => fail terrio.TerrioError.Io { path: safe_az.clone(), message: "Azure list failed: $e" } }
+        if !resp.is_ok() { fail terrio.TerrioError.Io { path: safe_az, message: "Azure list HTTP ${resp.status}" } }
         let txt = std.text.from_utf8(resp.body) catch { std.Malformed { .. } => fail terrio.TerrioError.Format { message: "Azure XML invalid UTF-8" } }
         return parse_azure_list_xml(txt)
     }
