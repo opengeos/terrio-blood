@@ -923,6 +923,13 @@ pub fn write_laz_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>, chunk_size: u3
     if chunk_size == 0 {
         fail TerrioError.InvalidArgument { message: "LAZ chunk_size must be positive" }
     }
+    if pts.len() > LAZ_MAX_POINTS {
+        fail TerrioError.InvalidArgument { message: "LAZ point count ${pts.len()} exceeds cap ($LAZ_MAX_POINTS)" }
+    }
+    let cs_u = chunk_size.to_u64()
+    if pts.len() > 0 && (pts.len() + cs_u - 1) / cs_u > LAZ_MAX_CHUNKS {
+        fail TerrioError.InvalidArgument { message: "LAZ chunk count exceeds cap ($LAZ_MAX_CHUNKS)" }
+    }
     // Reuse LAS 1.2 writer validation/header layout by generating uncompressed LAS first, then compressing point chunks
     let las = write_las_bytes(pts, crs_spec)?
     let hdr = parse_las_header(las.view_of())?
@@ -1055,6 +1062,9 @@ pub fn read_laz_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
         }
         cur_pos += cbytes_len
         rem_pts -= chunk_pts
+    }
+    if rem_pts != 0 {
+        fail TerrioError.Format { message: "LAZ chunk table covers fewer points than the header declares" }
     }
     LasCloud { header: hdr, points: pts }
 }

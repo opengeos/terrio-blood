@@ -101,7 +101,7 @@ pub fn resolve_vfs_url(uri: str, azure_account: Option<str> = .None) -> str fail
             }
         }
         let .Some(acct) = azure_account else {
-            fail terrio.TerrioError.InvalidArgument { message: "Azure URI `$uri` requires account name (az://container@account/blob or AZURE_STORAGE_ACCOUNT)" }
+            fail terrio.TerrioError.InvalidArgument { message: "Azure URI `$uri` requires an account name: use az://container@account/blob" }
         }
         return "https://$acct.blob.core.windows.net/$head/$blob"
     }
