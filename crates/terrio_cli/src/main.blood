@@ -4,9 +4,10 @@ namespace terrio_cli
 
 priv fn usage_text() -> str {
     """
-    terrio-blood ${terrio.VERSION} (pure-Blood geospatial I/O scaffold)
+    terrio-blood ${terrio.VERSION} (pure-Blood geospatial I/O)
 
     Usage:
+      terrio crs ...          Transform coordinates/bounds, inspect, identify, or export CRS
       terrio info <PATH>      Inspect detected format, driver kind, and size
       terrio formats          List recognized geospatial formats
       terrio --version        Print version
@@ -58,6 +59,13 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
     if cmd == "formats" {
         return write_out(format_list_text())
+    }
+    if cmd == "crs" {
+        let rest: Vec<str> = []
+        for idx in 1u64..args.len() {
+            rest.push(args[idx].clone())
+        }
+        return run_crs_args(rest)
     }
     if cmd == "info" {
         if args.len() != 2 {

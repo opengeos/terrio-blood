@@ -32,10 +32,73 @@ pub fn detect_magic4(magic_le: u32) -> i32 {
     format_code(terrio.detect_format_bytes(buf))
 }
 
-test "detect_magic4 recognizes TIFF and Parquet magic headers" {
+/// Reproject a 3D point `(x, y, z)` between two EPSG integer codes.
+/// Writes `[x, y]` (or `[x, y, z]` when `out.len() >= 3`). Returns `0` on success.
+@export("terrio_transform_epsg")
+pub fn transform_epsg(src_epsg: u32, dst_epsg: u32, x: f64, y: f64, z: f64, mut out: [f64]) -> i32 {
+    if out.len() < 2 {
+        return -1
+    }
+    let pt = try {
+        let (src, dst) = terrio_crs.Crs.from_epsg_pair(src_epsg, dst_epsg)?
+        let tf = terrio_crs.Transform.new(src, dst)
+        terrio_crs.Transform.transform_3d(tf, x, y, z)?
+    } catch {
+        terrio_crs.proj.CrsError { .. } => return -2
+    }
+    out[0] = pt.x
+    out[1] = pt.y
+    if out.len() >= 3 {
+        out[2] = pt.z
+    }
+    0
+}
+
+/// Reproject a 2D bounding box `(min_x, min_y, max_x, max_y)` between two EPSG integer codes.
+/// Writes `[min_x, min_y, max_x, max_y]` into `out` (length >= 4). Returns `0` on success.
+@export("terrio_transform_bounds_epsg")
+pub fn transform_bounds_epsg(
+    src_epsg: u32,
+    dst_epsg: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    mut out: [f64],
+) -> i32 {
+    if out.len() < 4 {
+        return -1
+    }
+    let b = try {
+        let (src, dst) = terrio_crs.Crs.from_epsg_pair(src_epsg, dst_epsg)?
+        let tf = terrio_crs.Transform.new(src, dst)
+        terrio_crs.Transform.transform_bounds(tf, terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y })?
+    } catch {
+        terrio_crs.proj.CrsError { .. } => return -2
+    }
+    out[0] = b.min_x
+    out[1] = b.min_y
+    out[2] = b.max_x
+    out[3] = b.max_y
+    0
+}
+
+test "detect_magic4 and EPSG transform exports" {
     let tiff_le: u32 = 0x002A4949
     let par1: u32 = 0x31524150
     assert detect_magic4(tiff_le) == 1
     assert detect_magic4(par1) == 5
     assert detect_magic4(0) == 0
+
+    let pt: Vec<f64> = [0.0, 0.0, 0.0]
+    assert transform_epsg(4326, 3857, -122.4194, 37.7749, 12.5, mut pt.view_of_mut()) == 0
+    assert std.f64.abs(pt[0] - (-13627665.271218073)) < 1e-4
+    assert std.f64.abs(pt[1] - 4547675.354340558) < 1e-4
+    assert std.f64.abs(pt[2] - 12.5) < 1e-6
+
+    let bb: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    assert transform_bounds_epsg(3031, 4326, -1_000_000.0, -1_000_000.0, 1_000_000.0, 1_000_000.0, mut bb.view_of_mut()) == 0
+    assert std.f64.abs(bb[0] - (-180.0)) < 1e-6
+    assert std.f64.abs(bb[1] - (-90.0)) < 1e-6
+    assert std.f64.abs(bb[2] - 180.0) < 1e-6
 }

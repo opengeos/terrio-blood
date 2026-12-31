@@ -11,10 +11,10 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 - [x] Zero-import browser WebAssembly scaffold (`wasm/`)
 - [x] Zensical docs site (`blood.terrio.dev`), GitHub Pages workflow, Claude Code Review workflow, and `.pre-commit-config.yaml`
 
-## Phase 1: Coordinate Reference Systems
+## Phase 1: Coordinate Reference Systems (Done)
 
-- [ ] Integrate [opengeos/terrio-crs-blood](https://github.com/opengeos/terrio-crs-blood) (`terrio_crs`) as a dependency for `crates/terrio` and `crates/terrio_cli`
-- [ ] Wire `terrio crs <SRC> --to <DST>` subcommand, bounds reprojection, and CRS inspection in `terrio_cli`
+- [x] Integrate [opengeos/terrio-crs-blood](https://github.com/opengeos/terrio-crs-blood) (`terrio_crs`) as a dependency for `crates/terrio`, `crates/terrio_cli`, and `wasm/`
+- [x] Wire `terrio crs <SRC> --to <DST>` subcommand, bounds/layer reprojection, CRS inspection/identification/export, and WASM EPSG exports
 
 ## Phase 2: Raster Core (GeoTIFF & COG)
 

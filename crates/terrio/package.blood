@@ -2,4 +2,11 @@ Package {
     name: "terrio"
     version: "0.1.0"
     src: "src"
+    deps: [
+        Dep {
+            name: "terrio_crs"
+            source: .Git { url: "https://github.com/opengeos/terrio-crs-blood.git", rev: "06a02ce4b4e82b21c13fe4cf91a95b651be87859" }
+            caps: [.Env, .Fs, .Stdio]
+        }
+    ]
 }

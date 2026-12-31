@@ -1,0 +1,105 @@
+// Coordinate Reference System integration backed by `opengeos/terrio-crs-blood`.
+
+namespace terrio
+
+priv fn map_crs_err(e: terrio_crs.proj.CrsError) -> TerrioError {
+    TerrioError.Crs { message: e.message.clone() }
+}
+
+/// Parse any CRS specification (`EPSG:<code>`, `ESRI:<code>`, `IAU:<code>`, `+proj=...`, WKT1, WKT2, PROJJSON).
+pub fn parse_crs(spec: str) -> terrio_crs.Crs fails { TerrioError } {
+    terrio_crs.Crs.parse(spec) catch {
+        e => fail map_crs_err(e)
+    }
+}
+
+/// Build a reusable CRS transform from two specification strings (GIS `(x/lon, y/lat)` axis order).
+pub fn make_transform(src_spec: str, dst_spec: str) -> terrio_crs.Transform fails { TerrioError } {
+    terrio_crs.Transform.from_specs(src_spec, dst_spec) catch {
+        e => fail map_crs_err(e)
+    }
+}
+
+/// Reproject a single 2D point from `src_spec` to `dst_spec`.
+pub fn reproject_point(src_spec: str, dst_spec: str, p: Point2) -> Point2 fails { TerrioError } {
+    let tf = make_transform(src_spec, dst_spec)?
+    let out = terrio_crs.Transform.transform_2d(tf, p.x, p.y) catch {
+        e => fail map_crs_err(e)
+    }
+    Point2 { x: out.x, y: out.y }
+}
+
+/// Reproject a 2D bounding box with 21 densified interior points per edge (antimeridian and pole safe).
+pub fn reproject_bounds(src_spec: str, dst_spec: str, b: Bounds2) -> Bounds2 fails { TerrioError } {
+    let tf = make_transform(src_spec, dst_spec)?
+    let inp = terrio_crs.proj.Bounds2 { min_x: b.min_x, min_y: b.min_y, max_x: b.max_x, max_y: b.max_y }
+    let out = terrio_crs.Transform.transform_bounds(tf, inp) catch {
+        e => fail map_crs_err(e)
+    }
+    Bounds2 { min_x: out.min_x, min_y: out.min_y, max_x: out.max_x, max_y: out.max_y }
+}
+
+priv fn reproject_pt(tf: terrio_crs.Transform, p: Point2) -> Point2 fails { TerrioError } {
+    let out = terrio_crs.Transform.transform_2d(tf, p.x, p.y) catch {
+        e => fail map_crs_err(e)
+    }
+    Point2 { x: out.x, y: out.y }
+}
+
+priv fn reproject_pts(tf: terrio_crs.Transform, pts: Vec<Point2>) -> Vec<Point2> fails { TerrioError } {
+    let out: Vec<Point2> = Vec.with_capacity(pts.len())
+    for p in pts {
+        out.push(reproject_pt(tf, p)?)
+    }
+    out
+}
+
+/// Reproject a 2D `Geometry` using an existing `terrio_crs.Transform`.
+pub fn reproject_geometry(tf: terrio_crs.Transform, g: Geometry) -> Geometry fails { TerrioError } {
+    match g {
+        .Point(p) => .Point(reproject_pt(tf, p)?)
+        .LineString(pts) => .LineString(reproject_pts(tf, pts)?)
+        .MultiPoint(pts) => .MultiPoint(reproject_pts(tf, pts)?)
+        .Polygon(rings) => {
+            let out_rings: Vec<Vec<Point2>> = Vec.with_capacity(rings.len())
+            for ring in rings {
+                out_rings.push(reproject_pts(tf, ring)?)
+            }
+            .Polygon(out_rings)
+        }
+    }
+}
+
+/// Reproject all geometries in a `VectorLayer` into `dst_spec`.
+pub fn VectorLayer.reproject(layer: VectorLayer, dst_spec: str) -> VectorLayer fails { TerrioError } {
+    let .Some(src_spec) = layer.crs_spec else {
+        fail TerrioError.Crs { message: "cannot reproject VectorLayer `${layer.name}`: missing source CRS" }
+    }
+    let tf = make_transform(src_spec, dst_spec)?
+    let out_features: Vec<Feature> = Vec.with_capacity(layer.features.len())
+    for feat in layer.features {
+        let new_geom: Option<Geometry> = if feat.geometry is .Some(g) {
+            .Some(reproject_geometry(tf, g)?)
+        } else {
+            .None
+        }
+        out_features.push(Feature {
+            id: feat.id
+            geometry: new_geom
+            properties: feat.properties.clone()
+        })
+    }
+    VectorLayer {
+        name: layer.name.clone()
+        crs_spec: .Some(dst_spec.clone())
+        features: out_features
+    }
+}
+
+/// Reproject a `RasterDataset`'s world bounding box into `dst_spec`.
+pub fn RasterDataset.reproject_bounds(ds: RasterDataset, dst_spec: str) -> Bounds2 fails { TerrioError } {
+    let .Some(src_spec) = ds.crs_spec else {
+        fail TerrioError.Crs { message: "cannot reproject RasterDataset bounds: missing source CRS" }
+    }
+    reproject_bounds(src_spec, dst_spec, RasterDataset.bounds(ds))?
+}
