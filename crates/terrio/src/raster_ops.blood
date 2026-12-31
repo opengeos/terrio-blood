@@ -143,7 +143,7 @@ pub fn clip_bounds(buf: RasterBuffer, b: Bounds2) -> RasterBuffer fails { Terrio
 
 priv fn sample_pixel(buf: RasterBuffer, band: u64, col_f: f64, row_f: f64, method: Resampling) -> f64 {
     let fill = buf.nodata ?? 0.0
-    if col_f < 0.0 || row_f < 0.0 || col_f >= buf.width.to_f64() || row_f >= buf.height.to_f64() {
+    if !(col_f >= 0.0 && row_f >= 0.0 && col_f < buf.width.to_f64() && row_f < buf.height.to_f64()) {
         return fill
     }
     let plane = band * buf.width * buf.height
@@ -242,6 +242,9 @@ pub fn warp_raster(
     let inv_tf = make_transform(dst_crs, src_crs)?
 
     let fill = buf.nodata ?? 0.0
+    if dw > 65536 || dh > 65536 || buf.band_count > 4096 || dw * dh * buf.band_count > 67_108_864 {
+        fail TerrioError.InvalidArgument { message: "warp output exceeds in-memory pixel limit" }
+    }
     let out_plane = dw * dh
     let out_data: Vec<f64> = Vec.filled(out_plane * buf.band_count, fill)
     for r in 0u64..dh {

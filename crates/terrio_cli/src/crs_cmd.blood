@@ -5,9 +5,9 @@ namespace terrio_cli
 priv fn crs_usage() -> str {
     """
     Usage:
-      terrio crs <SRC> --to <DST> [--epoch <YEAR>] [--grid-dir <DIR>] [--authority-order] <X> <Y> [Z]
-      terrio crs <SRC> --to <DST> [--grid-dir <DIR>] --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>
-      terrio crs <SRC> --to <DST> [--epoch <YEAR>] [--grid-dir <DIR>] [--authority-order]   (stdin)
+      terrio crs <SRC> --to <DST> [--epoch <YEAR>] [--grid-dir <DIR>] [--authority-order] [--no-ballpark] <X> <Y> [Z]
+      terrio crs <SRC> --to <DST> [--grid-dir <DIR>] [--no-ballpark] --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>
+      terrio crs <SRC> --to <DST> [--epoch <YEAR>] [--grid-dir <DIR>] [--authority-order] [--no-ballpark]   (stdin)
       terrio crs --info <CRS>
       terrio crs --identify <CRS>
       terrio crs --to-wkt1 <CRS>
@@ -36,6 +36,34 @@ priv fn parse_f64_arg(s: str, label: str) -> f64 fails { terrio_crs.proj.CrsErro
     v
 }
 
+priv fn split_ascii_ws(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let b = line.byte(i)
+            if b == 32 || b == 9 || b == 13 || b == 10 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        let start = i
+        while i < n {
+            let b = line.byte(i)
+            if b == 32 || b == 9 || b == 13 || b == 10 {
+                break
+            }
+            i += 1
+        }
+        if i > start {
+            parts.push(line[start..i].clone())
+        }
+    }
+    parts
+}
+
 priv fn run_crs_point_str(
     tf: terrio_crs.Transform,
     x: f64,
@@ -44,6 +72,10 @@ priv fn run_crs_point_str(
     epoch_opt: Option<f64>,
     grids: Map<str, terrio_crs.grid.ShiftGrid>,
 ) -> str fails { terrio_crs.proj.CrsError } {
+    terrio.validate_crs_coord(tf, x, y) catch {
+        terrio.TerrioError.Crs { message } => fail terrio_crs.proj.CrsError { message }
+        e => fail terrio_crs.proj.CrsError { message: "$e" }
+    }
     let p = if grids.len() > 0 {
         terrio_crs.Transform.transform_3d_with_grids(tf, x, y, z_opt ?? 0.0, epoch_opt, grids)?
     } else if epoch_opt is .Some(ep) {
@@ -127,6 +159,17 @@ pub fn run_crs_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
                         std.text.push_u64(mut s, gk.directory[i].to_u64())
                     }
                     s.push("\n")
+                    if gk.doubles.len() > 0 {
+                        s.push("GeoDoubleParams (${gk.doubles.len()} doubles): ")
+                        for i in 0u64..gk.doubles.len() {
+                            if i > 0 { s.push(",") }
+                            std.text.push_f64_trimmed(mut s, gk.doubles[i], 15)
+                        }
+                        s.push("\n")
+                    }
+                    if !gk.ascii.is_empty() {
+                        s.push("GeoAsciiParams: ${gk.ascii}\n")
+                    }
                     s
                 }
                 _ => terrio_crs.format_crs_info(c)
@@ -141,6 +184,7 @@ pub fn run_crs_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
 
     let always_xy = true
+    let allow_ballpark = true
     let epoch_opt: Option<f64> = .None
     let grid_dir_opt: Option<str> = .None
     let clean: Vec<str> = []
@@ -149,6 +193,9 @@ pub fn run_crs_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         let a = args[i]
         if a == "--authority-order" {
             always_xy = false
+            i += 1
+        } else if a == "--no-ballpark" {
+            allow_ballpark = false
             i += 1
         } else if a == "--epoch" && i + 1 < args.len() {
             let ep = parse_f64_arg(args[i + 1], "epoch") catch {
@@ -184,7 +231,7 @@ pub fn run_crs_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let tf = try {
         let sc = terrio_crs.Crs.parse(clean[0])?
         let dc = terrio_crs.Crs.parse(clean[2])?
-        let opts = terrio_crs.TransformOptions { always_xy, allow_ballpark: true }
+        let opts = terrio_crs.TransformOptions { always_xy, allow_ballpark }
         terrio_crs.Transform.with_options(sc, dc, opts)
     } catch {
         terrio_crs.proj.CrsError { message } => {
@@ -213,11 +260,7 @@ pub fn run_crs_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
                 if line.is_empty() || line.starts_with("#") {
                     continue
                 }
-                let parts: Vec<str> = []
-                for tok in line.split(" ") {
-                    let t = tok.trim()
-                    if !t.is_empty() { parts.push(t) }
-                }
+                let parts = split_ascii_ws(line)
                 if parts.len() != 2 && parts.len() != 3 {
                     fail terrio_crs.proj.CrsError { message: "expected `x y` or `x y z`, got: $line" }
                 }
@@ -245,6 +288,17 @@ pub fn run_crs_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             let min_y = parse_f64_arg(clean[5], "min_y")?
             let max_x = parse_f64_arg(clean[6], "max_x")?
             let max_y = parse_f64_arg(clean[7], "max_y")?
+            if min_x > max_x || min_y > max_y {
+                fail terrio_crs.proj.CrsError { message: "bounds min must not exceed max" }
+            }
+            terrio.validate_crs_coord(tf, min_x, min_y) catch {
+                terrio.TerrioError.Crs { message } => fail terrio_crs.proj.CrsError { message }
+                e => fail terrio_crs.proj.CrsError { message: "$e" }
+            }
+            terrio.validate_crs_coord(tf, max_x, max_y) catch {
+                terrio.TerrioError.Crs { message } => fail terrio_crs.proj.CrsError { message }
+                e => fail terrio_crs.proj.CrsError { message: "$e" }
+            }
             let b = terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y }
             let out_b = if grids.len() > 0 {
                 terrio_crs.Transform.transform_bounds_with_grids(tf, b, grids)?
