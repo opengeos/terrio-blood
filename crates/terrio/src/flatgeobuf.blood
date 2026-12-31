@@ -109,13 +109,15 @@ priv fn fgb_tree_bytes(num_items: u64, node_size: u64) -> u64 fails { TerrioErro
     let ns = if node_size < 2 { 2 } else { node_size }
     let n = num_items
     let total_nodes = n
-    while n > 1 {
+    // Match FlatGeobuf generateLevelBounds: always emit at least one parent level (1 item -> 2 nodes).
+    loop {
         let rem = n % ns
         n = (n / ns) + (if rem != 0 { 1 } else { 0 })
         if total_nodes > 100_000_000 - n {
             fail TerrioError.Format { message: "FlatGeobuf index tree too large" }
         }
         total_nodes += n
+        if n == 1 { break }
     }
     total_nodes * 40
 }

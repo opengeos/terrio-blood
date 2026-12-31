@@ -491,6 +491,7 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                         } else if in_member {
                             member_depth += 1
                             if tag == "Point" || tag == "LineString" {
+                                capture_prop = ""
                                 cur_geom_kind = tag
                                 cur_geom_dim = 2
                                 cur_geom_srs = if token.attr(buf, "srsName") is .Some(sa) { .Some(sa.value(buf).trim()) } else { crs_spec.clone() }
@@ -499,6 +500,7 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                                     if dv is .Some(d) { cur_geom_dim = d }
                                 }
                             } else if tag == "Polygon" {
+                                capture_prop = ""
                                 cur_geom_kind = "Polygon"
                                 cur_geom_dim = 2
                                 cur_geom_srs = if token.attr(buf, "srsName") is .Some(sa) { .Some(sa.value(buf).trim()) } else { crs_spec.clone() }
