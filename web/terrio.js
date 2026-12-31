@@ -14,6 +14,41 @@ const FORMAT_NAMES = [
   "Zarr",
   "NetCDF",
   "CSV",
+  "KML",
+  "GML",
+  "MBTiles",
+  "PNG",
+  "JPEG",
+  "WebP",
+  "JPEG2000",
+  "AAIGrid",
+  "SRTMHGT",
+  "DTED",
+  "ENVI",
+  "EHdr",
+  "HFA",
+  "SAGA",
+  "PCRaster",
+  "XYZ",
+  "VRT",
+  "GPX",
+  "TopoJSON",
+  "EsriJSON",
+  "EsriPBF",
+  "OSM",
+  "OSMPBF",
+  "MapInfo",
+  "CityJSON",
+  "CityGML",
+  "DXF",
+  "XLSX",
+  "PLY",
+  "E57",
+  "EPT",
+  "VPC",
+  "HDF5",
+  "HDF4",
+  "GRIB2",
 ];
 
 /**
@@ -43,7 +78,8 @@ export async function loadTerrio(source) {
 
   function withOutF64(len, fn) {
     const byteLen = len * 8;
-    const ptr = e.blood_alloc(byteLen, 8);
+    const ptr = e.blood_alloc(byteLen, 8) >>> 0;
+    if (ptr === 0) throw new Error(`terrio_wasm out of memory (${byteLen} bytes)`);
     try {
       const rc = fn(ptr, len);
       if (rc !== 0) {
@@ -57,12 +93,14 @@ export async function loadTerrio(source) {
 
   function withInBytes(data, fn) {
     const arr = data instanceof Uint8Array ? data : enc.encode(String(data));
-    const ptr = e.blood_alloc(Math.max(arr.length, 1), 1);
+    const allocLen = Math.max(arr.length, 1);
+    const ptr = e.blood_alloc(allocLen, 1) >>> 0;
+    if (ptr === 0) throw new Error(`terrio_wasm out of memory (${allocLen} bytes)`);
     try {
       new Uint8Array(e.memory.buffer, ptr, arr.length).set(arr);
       return fn(ptr, arr.length);
     } finally {
-      e.blood_free(ptr, Math.max(arr.length, 1));
+      e.blood_free(ptr, allocLen);
     }
   }
 

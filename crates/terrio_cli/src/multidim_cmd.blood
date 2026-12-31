@@ -212,6 +212,9 @@ pub fn run_mdread_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } 
             arr = terrio.MdArray.transpose(arr, perm)?
         }
         if out_opt is .Some(dst) {
+            if arr.dims.len() < 2 {
+                fail terrio.TerrioError.InvalidArgument { message: "writing raster output requires a 2D or 3D array (got ${arr.dims.len()}D)" }
+            }
             let gt = terrio.GeoTransform.north_up(0.0, arr.dims[arr.dims.len() - 2].size.to_f64(), 1.0, 1.0)?
             let r = terrio.MdArray.to_raster(arr, gt, .None)?
             terrio.write_raster_file(dst, r)?
