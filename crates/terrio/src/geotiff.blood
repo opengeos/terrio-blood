@@ -843,7 +843,6 @@ pub fn read_geotiff_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
         fail TerrioError.Format { message: "GeoTIFF raster exceeds in-memory pixel limit" }
     }
     let fill_val = ifd.nodata ?? 0.0
-    let data: Vec<f64> = Vec.filled(w * h * bands, fill_val)
     let plane_size = w * h
 
     if ifd.is_tiled {
@@ -867,11 +866,16 @@ pub fn read_geotiff_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
         for tidx in 0u64..total_tiles {
             let off = ifd.offsets[tidx]
             let cnt = ifd.byte_counts[tidx]
+            if off > 0 && cnt > 0 && (off > b.len() || cnt > b.len() - off) {
+                fail TerrioError.Format { message: "GeoTIFF tile out of bounds" }
+            }
+        }
+        let data: Vec<f64> = Vec.filled(w * h * bands, fill_val)
+        for tidx in 0u64..total_tiles {
+            let off = ifd.offsets[tidx]
+            let cnt = ifd.byte_counts[tidx]
             if off == 0 || cnt == 0 {
                 continue
-            }
-            if off > b.len() || cnt > b.len() - off {
-                fail TerrioError.Format { message: "GeoTIFF tile out of bounds" }
             }
             let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected)?
             if ifd.predictor == 2 {
@@ -908,49 +912,72 @@ pub fn read_geotiff_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
                 }
             }
         }
-    } else {
-        let rps = ifd.rows_per_strip
-        let strips_per_band = (h + rps - 1) / rps
-        let block_samples = if ifd.planar_config == 2 { 1u64 } else { bands }
-        let total_strips = if ifd.planar_config == 2 { strips_per_band * bands } else { strips_per_band }
-        if ifd.offsets.len() < total_strips || ifd.byte_counts.len() < total_strips {
-            fail TerrioError.Format { message: "GeoTIFF strip offset/bytecount table incomplete" }
+        return RasterBuffer {
+            width: w
+            height: h
+            band_count: bands
+            pixel_type: pt
+            compression: ifd.compression
+            is_tiled: ifd.is_tiled
+            tile_width: ifd.tile_width
+            tile_length: ifd.tile_length
+            is_bigtiff: bigtiff
+            overview_count: if ifds.len() > 0 { ifds.len() - 1 } else { 0 }
+            transform: extract_geotransform(ifd)
+            crs_spec: extract_crs_spec(ifd)
+            nodata: ifd.nodata
+            data
         }
-        for sidx in 0u64..total_strips {
-            let off = ifd.offsets[sidx]
-            let cnt = ifd.byte_counts[sidx]
-            if off == 0 || cnt == 0 {
-                continue
-            }
-            if off > b.len() || cnt > b.len() - off {
-                fail TerrioError.Format { message: "GeoTIFF strip out of bounds" }
-            }
-            let band_plane = if ifd.planar_config == 2 { sidx / strips_per_band } else { 0u64 }
-            let local_s = if ifd.planar_config == 2 { sidx % strips_per_band } else { sidx }
-            let y0 = local_s * rps
-            let strip_rows = std.num.min(rps, h - y0)
-            let expected = w * strip_rows * block_samples * sb
-            let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected)?
-            if ifd.predictor == 2 {
-                undo_horizontal_predictor(mut block, w, strip_rows, block_samples, ifd.bits_per_sample, le)
-            } else if ifd.predictor == 3 {
-                undo_float_predictor(mut block, w, strip_rows, block_samples, ifd.bits_per_sample, le)
-            }
-            let bv = block.view_of()
-            for r in 0u64..strip_rows {
-                let gy = y0 + r
-                for c in 0u64..w {
-                    if ifd.planar_config == 2 {
-                        let boff = (r * w + c) * sb
+    }
+    if ifd.rows_per_strip == 0 {
+        fail TerrioError.Format { message: "GeoTIFF rows_per_strip cannot be zero" }
+    }
+    let rps = std.num.min(ifd.rows_per_strip, h)
+    let strips_per_band = (h + rps - 1) / rps
+    let block_samples = if ifd.planar_config == 2 { 1u64 } else { bands }
+    let total_strips = if ifd.planar_config == 2 { strips_per_band * bands } else { strips_per_band }
+    if ifd.offsets.len() < total_strips || ifd.byte_counts.len() < total_strips {
+        fail TerrioError.Format { message: "GeoTIFF strip offset/bytecount table incomplete" }
+    }
+    for sidx in 0u64..total_strips {
+        let off = ifd.offsets[sidx]
+        let cnt = ifd.byte_counts[sidx]
+        if off > 0 && cnt > 0 && (off > b.len() || cnt > b.len() - off) {
+            fail TerrioError.Format { message: "GeoTIFF strip out of bounds" }
+        }
+    }
+    let data: Vec<f64> = Vec.filled(w * h * bands, fill_val)
+    for sidx in 0u64..total_strips {
+        let off = ifd.offsets[sidx]
+        let cnt = ifd.byte_counts[sidx]
+        if off == 0 || cnt == 0 {
+            continue
+        }
+        let band_plane = if ifd.planar_config == 2 { sidx / strips_per_band } else { 0u64 }
+        let local_s = if ifd.planar_config == 2 { sidx % strips_per_band } else { sidx }
+        let y0 = local_s * rps
+        let strip_rows = std.num.min(rps, h - y0)
+        let expected = w * strip_rows * block_samples * sb
+        let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected)?
+        if ifd.predictor == 2 {
+            undo_horizontal_predictor(mut block, w, strip_rows, block_samples, ifd.bits_per_sample, le)
+        } else if ifd.predictor == 3 {
+            undo_float_predictor(mut block, w, strip_rows, block_samples, ifd.bits_per_sample, le)
+        }
+        let bv = block.view_of()
+        for r in 0u64..strip_rows {
+            let gy = y0 + r
+            for c in 0u64..w {
+                if ifd.planar_config == 2 {
+                    let boff = (r * w + c) * sb
+                    if boff + sb <= bv.len() {
+                        data[band_plane * plane_size + gy * w + c] = read_sample_f64(bv, boff, pt, le)
+                    }
+                } else {
+                    for band in 0u64..bands {
+                        let boff = ((r * w + c) * bands + band) * sb
                         if boff + sb <= bv.len() {
-                            data[band_plane * plane_size + gy * w + c] = read_sample_f64(bv, boff, pt, le)
-                        }
-                    } else {
-                        for band in 0u64..bands {
-                            let boff = ((r * w + c) * bands + band) * sb
-                            if boff + sb <= bv.len() {
-                                data[band * plane_size + gy * w + c] = read_sample_f64(bv, boff, pt, le)
-                            }
+                            data[band * plane_size + gy * w + c] = read_sample_f64(bv, boff, pt, le)
                         }
                     }
                 }

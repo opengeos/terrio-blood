@@ -149,8 +149,8 @@ pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs }
                     return 2
                 }
             }
-            if ts < 16 || ts % 16 != 0 {
-                std.sys.Stdio.eprintln("error: --tile-size must be a multiple of 16 >= 16, got $ts")
+            if ts < 16 || ts % 16 != 0 || ts > 4096 {
+                std.sys.Stdio.eprintln("error: --tile-size must be a multiple of 16 between 16 and 4096, got $ts")
                 return 2
             }
             opts = terrio.GeoTiffWriteOptions { tile_size: ts, tiled: true, ..opts }
