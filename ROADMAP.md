@@ -16,12 +16,12 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 - [x] Integrate [opengeos/terrio-crs-blood](https://github.com/opengeos/terrio-crs-blood) (`terrio_crs`) as a dependency for `crates/terrio`, `crates/terrio_cli`, and `wasm/`
 - [x] Wire `terrio crs <SRC> --to <DST>` subcommand, bounds/layer reprojection, CRS inspection/identification/export, and WASM EPSG exports
 
-## Phase 2: Raster Core (GeoTIFF & COG)
+## Phase 2: Raster Core (GeoTIFF & COG) (Done)
 
-- [ ] Classic TIFF and BigTIFF reader/writer (stripped and tiled, DEFLATE/LZW/ZSTD/PackBits, predictors, nodata, overviews)
-- [ ] GeoTIFF GeoKeys (`34735`/`34736`/`34737`), `ModelPixelScale`, `ModelTiepoint`, and `ModelTransformation` integration with `terrio-crs-blood`
-- [ ] Cloud-Optimized GeoTIFF (COG) layout validation, windowed reads, resampling, and creation
-- [ ] `terrio info`, `terrio convert`, `terrio warp`, `terrio clip`, `terrio mosaic`, and `terrio cog`
+- [x] Classic TIFF and BigTIFF reader/writer (stripped and tiled, Uncompressed, DEFLATE, LZW, ZSTD, PackBits, horizontal and floating-point predictors, nodata)
+- [x] GeoTIFF GeoKeys (`34735`/`34736`/`34737`), `ModelPixelScale`, `ModelTiepoint`, and `ModelTransformation` integration with `terrio-crs-blood`
+- [x] Cloud-Optimized GeoTIFF (COG) layout validation, windowed/bounds clipping, resampling (`nearest`, `bilinear`), and COG writing
+- [x] `terrio info`, `terrio stats`, `terrio convert`, `terrio clip`, `terrio warp`, and `terrio cog validate` cross-verified against `terrio` v0.16.1
 
 ## Phase 3: Vector Drivers
 

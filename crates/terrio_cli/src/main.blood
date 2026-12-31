@@ -7,11 +7,16 @@ priv fn usage_text() -> str {
     terrio-blood ${terrio.VERSION} (pure-Blood geospatial I/O)
 
     Usage:
-      terrio crs ...          Transform coordinates/bounds, inspect, identify, or export CRS
-      terrio info <PATH>      Inspect detected format, driver kind, and size
-      terrio formats          List recognized geospatial formats
-      terrio --version        Print version
-      terrio --help           Show this help message
+      terrio crs ...              Transform coordinates/bounds, inspect, identify, or export CRS
+      terrio info <PATH>          Inspect dataset metadata, CRS, bounds, and COG status
+      terrio stats <PATH>         Compute per-band raster statistics
+      terrio convert <SRC> <DST>  Convert GeoTIFF (`--cog`, `--compress`, `--tile-size`)
+      terrio clip <SRC> <DST>     Clip GeoTIFF to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
+      terrio warp <SRC> <DST>     Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`)
+      terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
+      terrio formats              List recognized geospatial formats
+      terrio --version            Print version
+      terrio --help               Show this help message
     """
 }
 
@@ -72,17 +77,26 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             std.sys.Stdio.eprintln("error: `terrio info` requires a single file path")
             return 2
         }
-        let info = terrio.probe_dataset(args[1]) catch {
-            terrio.TerrioError.Io { path, message } => {
-                std.sys.Stdio.eprintln("error reading $path: $message")
-                return 1
-            }
-            e => {
-                std.sys.Stdio.eprintln("error: $e")
-                return 1
-            }
-        }
-        return write_out(format_dataset_info(info))
+        return run_info_cmd(args[1])
+    }
+    let sub_args: Vec<str> = []
+    for idx in 1u64..args.len() {
+        sub_args.push(args[idx].clone())
+    }
+    if cmd == "stats" {
+        return run_stats_cmd(sub_args)
+    }
+    if cmd == "convert" {
+        return run_convert_cmd(sub_args)
+    }
+    if cmd == "clip" {
+        return run_clip_cmd(sub_args)
+    }
+    if cmd == "warp" {
+        return run_warp_cmd(sub_args)
+    }
+    if cmd == "cog" {
+        return run_cog_cmd(sub_args)
     }
     std.sys.Stdio.eprintln("error: unknown command `$cmd` (try `terrio --help`)")
     2

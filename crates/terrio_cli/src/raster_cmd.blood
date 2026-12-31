@@ -1,0 +1,264 @@
+// Raster CLI subcommands: rich `info`, `stats`, `convert`, `clip`, `warp`, and `cog validate`.
+
+namespace terrio_cli
+
+priv fn fmt_f64_trim(v: f64, dec: u8) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, v, dec)
+    s
+}
+
+priv fn compression_name(code: u64) -> str {
+    match code {
+        1 => "None"
+        5 => "LZW"
+        8 | 32946 => "DEFLATE"
+        32773 => "PackBits"
+        50000 => "ZSTD"
+        _ => "code $code"
+    }
+}
+
+/// Format rich GeoTIFF / BigTIFF metadata for `terrio info`.
+pub fn format_geotiff_info(path: str, byte_size: u64, buf: terrio.RasterBuffer, cog: terrio.CogReport) -> str {
+    let fmt = if buf.is_bigtiff { "BigTIFF" } else { "GeoTIFF" }
+    let comp = compression_name(buf.compression)
+    let layout = if buf.is_tiled { "Tiled (${buf.tile_width}x${buf.tile_length})" } else { "Stripped" }
+    let crs_str = buf.crs_spec ?? "(none)"
+    let nd_str = if buf.nodata is .Some(v) { fmt_f64_trim(v, 6) } else { "(none)" }
+    let b = terrio.RasterBuffer.bounds(buf)
+    let b0 = fmt_f64_trim(b.min_x, 6)
+    let b1 = fmt_f64_trim(b.min_y, 6)
+    let b2 = fmt_f64_trim(b.max_x, 6)
+    let b3 = fmt_f64_trim(b.max_y, 6)
+    let cog_str = if cog.is_valid { "valid" } else { "not COG" }
+    "Path:        $path\nFormat:      $fmt\nKind:        Raster\nBytes:       $byte_size\nSize:        ${buf.width} x ${buf.height}\nBands:       ${buf.band_count} (${buf.pixel_type})\nCompression: $comp\nLayout:      $layout\nOverviews:   ${buf.overview_count}\nCOG:         $cog_str\nCRS:         $crs_str\nNoData:      $nd_str\nBounds:      [$b0, $b1, $b2, $b3]\n"
+}
+
+pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error reading $path: $kind")
+            return 1
+        }
+    }
+    let fmt = terrio.detect_format(path, raw.view_of())
+    if fmt is .GeoTiff | .BigTiff {
+        let out = try {
+            let buf = terrio.read_geotiff_bytes(raw.view_of())?
+            let cog = terrio.validate_cog_bytes(raw.view_of())?
+            format_geotiff_info(path, raw.len(), buf, cog)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error parsing GeoTIFF $path: $e")
+                return 1
+            }
+        }
+        return write_out(out)
+    }
+    let info = terrio.DatasetInfo {
+        path: path.clone()
+        format: fmt
+        kind: terrio.FormatId.driver_kind(fmt)
+        byte_size: raw.len()
+    }
+    write_out(format_dataset_info(info))
+}
+
+pub fn run_stats_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("error: `terrio stats <PATH>` requires a GeoTIFF path")
+        return 2
+    }
+    let out = try {
+        let buf = terrio.read_geotiff_file(args[0])?
+        let s = ""
+        for b in 0u64..buf.band_count {
+            let st = terrio.compute_band_stats(buf, b)?
+            let mn = fmt_f64_trim(st.min, 6)
+            let mx = fmt_f64_trim(st.max, 6)
+            let mu = fmt_f64_trim(st.mean, 6)
+            let sd = fmt_f64_trim(st.std_dev, 6)
+            let bnum = b + 1
+            s.push("Band $bnum: min=$mn max=$mx mean=$mu std=$sd valid=${st.valid_count} nodata=${st.nodata_count}\n")
+        }
+        s
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(out)
+}
+
+pub fn run_cog_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 2 || args[0] != "validate" {
+        std.sys.Stdio.eprintln("error: usage `terrio cog validate <PATH>`")
+        return 2
+    }
+    let raw = std.sys.Fs.read(args[1]) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error reading ${args[1]}: $kind")
+            return 1
+        }
+    }
+    let rep = terrio.validate_cog_bytes(raw.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    if rep.is_valid {
+        return write_out("VALID COG (tiled=${rep.is_tiled}, overviews=${rep.overview_count})\n")
+    }
+    let out = "INVALID COG:\n"
+    for w in rep.warnings {
+        out.push("  - $w\n")
+    }
+    let _ = write_out(out)
+    1
+}
+
+pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let opts = terrio.GeoTiffWriteOptions.default()
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--cog" {
+            opts = terrio.GeoTiffWriteOptions { cog: true, tiled: true, ..opts }
+            i += 1
+        } else if a == "--compress" && i + 1 < args.len() {
+            let c = std.text.ascii_lower_str(args[i + 1])
+            let comp: terrio.TiffCompression = match c {
+                "none" => .None
+                "deflate" => .Deflate
+                "zstd" => .Zstd
+                _ => {
+                    std.sys.Stdio.eprintln("error: unsupported compression `$c` (use none, deflate, or zstd)")
+                    return 2
+                }
+            }
+            opts = terrio.GeoTiffWriteOptions { compression: comp, ..opts }
+            i += 2
+        } else if a == "--tile-size" && i + 1 < args.len() {
+            let ts = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("error: invalid tile size `${args[i + 1]}`")
+                    return 2
+                }
+            }
+            opts = terrio.GeoTiffWriteOptions { tile_size: ts, tiled: true, ..opts }
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio convert <SRC> <DST> [--cog] [--compress none|deflate|zstd] [--tile-size N]`")
+        return 2
+    }
+    let res = try {
+        let buf = terrio.read_geotiff_file(pos[0])?
+        terrio.write_geotiff_file(pos[1], buf, opts)?
+        "Wrote ${pos[1]} (${buf.width}x${buf.height}, ${buf.band_count} bands)\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+pub fn run_clip_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 7 || args[2] != "--bounds" {
+        std.sys.Stdio.eprintln("error: usage `terrio clip <SRC> <DST> --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`")
+        return 2
+    }
+    let res = try {
+        let min_x = std.num.parse_f64(args[3]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid min_x" } }
+        let min_y = std.num.parse_f64(args[4]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid min_y" } }
+        let max_x = std.num.parse_f64(args[5]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid max_x" } }
+        let max_y = std.num.parse_f64(args[6]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid max_y" } }
+        let b = terrio.Bounds2.new(min_x, min_y, max_x, max_y)?
+        let buf = terrio.read_geotiff_file(args[0])?
+        let clipped = terrio.clip_bounds(buf, b)?
+        terrio.write_geotiff_file(args[1], clipped, terrio.GeoTiffWriteOptions.default())?
+        "Clipped to ${args[1]} (${clipped.width}x${clipped.height})\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+pub fn run_warp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let dst_crs: Option<str> = .None
+    let w: u64 = 0
+    let h: u64 = 0
+    let method: terrio.Resampling = .Bilinear
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--to" && i + 1 < args.len() {
+            dst_crs = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--width" && i + 1 < args.len() {
+            w = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("error: invalid width")
+                    return 2
+                }
+            }
+            i += 2
+        } else if a == "--height" && i + 1 < args.len() {
+            h = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("error: invalid height")
+                    return 2
+                }
+            }
+            i += 2
+        } else if a == "--resampling" && i + 1 < args.len() {
+            let m = std.text.ascii_lower_str(args[i + 1])
+            method = match m {
+                "nearest" => .Nearest
+                "bilinear" => .Bilinear
+                _ => {
+                    std.sys.Stdio.eprintln("error: unsupported resampling `$m` (use nearest or bilinear)")
+                    return 2
+                }
+            }
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    let .Some(target) = dst_crs else {
+        std.sys.Stdio.eprintln("error: usage `terrio warp <SRC> <DST> --to <CRS> [--width W] [--height H] [--resampling nearest|bilinear]`")
+        return 2
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("error: `terrio warp` requires <SRC> and <DST> paths")
+        return 2
+    }
+    let res = try {
+        let buf = terrio.read_geotiff_file(pos[0])?
+        let warped = terrio.warp_raster(buf, target, w, h, method)?
+        terrio.write_geotiff_file(pos[1], warped, terrio.GeoTiffWriteOptions.default())?
+        "Warped to ${pos[1]} (${warped.width}x${warped.height}, $target)\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}

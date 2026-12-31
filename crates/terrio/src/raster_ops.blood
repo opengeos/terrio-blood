@@ -1,0 +1,277 @@
+// Raster operations: band statistics, window & bounds clipping, resampling, and CRS warping.
+
+namespace terrio
+
+/// Resampling kernel for raster resizing and reprojection warps.
+@derive(Copy, Show, Eq)
+pub enum Resampling {
+    Nearest
+    Bilinear
+}
+
+/// Summary statistics for one raster band (excluding nodata and non-finite pixels).
+@derive(Copy, Show)
+pub struct BandStats {
+    pub min: f64
+    pub max: f64
+    pub mean: f64
+    pub std_dev: f64
+    pub valid_count: u64
+    pub nodata_count: u64
+}
+
+priv fn is_nodata(v: f64, nodata: Option<f64>) -> bool {
+    if !std.f64.is_finite(v) {
+        return true
+    }
+    if nodata is .Some(nd) {
+        if std.f64.is_nan(nd) {
+            return std.f64.is_nan(v)
+        }
+        return std.f64.abs(v - nd) <= 1e-12
+    }
+    false
+}
+
+/// Compute world bounding box of a `RasterBuffer`.
+pub fn RasterBuffer.bounds(buf: RasterBuffer) -> Bounds2 {
+    GeoTransform.raster_bounds(buf.transform, buf.width, buf.height)
+}
+
+/// Compute min, max, mean, and population standard deviation for 0-based `band`.
+pub fn compute_band_stats(buf: RasterBuffer, band: u64) -> BandStats fails { TerrioError } {
+    if band >= buf.band_count {
+        fail TerrioError.InvalidArgument { message: "band index $band out of range (${buf.band_count} bands)" }
+    }
+    let n = buf.width * buf.height
+    let off = band * n
+    let mn = std.f64.INFINITY
+    let mx = std.f64.NEG_INFINITY
+    let sum = 0.0
+    let valid: u64 = 0
+    let nd_cnt: u64 = 0
+    for i in 0u64..n {
+        let v = buf.data[off + i]
+        if is_nodata(v, buf.nodata) {
+            nd_cnt += 1
+        } else {
+            if v < mn { mn = v }
+            if v > mx { mx = v }
+            sum += v
+            valid += 1
+        }
+    }
+    if valid == 0 {
+        return BandStats { min: std.f64.NAN, max: std.f64.NAN, mean: std.f64.NAN, std_dev: std.f64.NAN, valid_count: 0, nodata_count: nd_cnt }
+    }
+    let mean = sum / valid.to_f64()
+    let var_sum = 0.0
+    for i in 0u64..n {
+        let v = buf.data[off + i]
+        if !is_nodata(v, buf.nodata) {
+            let d = v - mean
+            var_sum += d * d
+        }
+    }
+    BandStats {
+        min: mn
+        max: mx
+        mean
+        std_dev: std.f64.sqrt(var_sum / valid.to_f64())
+        valid_count: valid
+        nodata_count: nd_cnt
+    }
+}
+
+/// Extract a pixel `Window` from `buf`, updating its `GeoTransform` origin accordingly.
+pub fn clip_window(buf: RasterBuffer, win: Window) -> RasterBuffer fails { TerrioError } {
+    if win.width == 0 || win.height == 0 {
+        fail TerrioError.InvalidArgument { message: "clip window must have positive width and height" }
+    }
+    if win.col_off > buf.width || win.row_off > buf.height || win.width > buf.width - win.col_off || win.height > buf.height - win.row_off {
+        fail TerrioError.InvalidArgument { message: "clip window exceeds raster dimensions" }
+    }
+    let out_plane = win.width * win.height
+    let src_plane = buf.width * buf.height
+    let out_data: Vec<f64> = Vec.filled(out_plane * buf.band_count, 0.0)
+    for b in 0u64..buf.band_count {
+        for r in 0u64..win.height {
+            let sy = win.row_off + r
+            for c in 0u64..win.width {
+                let sx = win.col_off + c
+                out_data[b * out_plane + r * win.width + c] = buf.data[b * src_plane + sy * buf.width + sx]
+            }
+        }
+    }
+    let origin = GeoTransform.pixel_to_world(buf.transform, win.col_off.to_f64(), win.row_off.to_f64())
+    let new_gt = GeoTransform { c: origin.x, f: origin.y, ..buf.transform }
+    RasterBuffer {
+        width: win.width
+        height: win.height
+        band_count: buf.band_count
+        pixel_type: buf.pixel_type
+        compression: buf.compression
+        is_tiled: buf.is_tiled
+        tile_width: buf.tile_width
+        tile_length: buf.tile_length
+        is_bigtiff: buf.is_bigtiff
+        overview_count: 0
+        transform: new_gt
+        crs_spec: buf.crs_spec.clone()
+        nodata: buf.nodata
+        data: out_data
+    }
+}
+
+/// Clip a `RasterBuffer` to a world-coordinate `Bounds2` (intersected with the raster extent).
+pub fn clip_bounds(buf: RasterBuffer, b: Bounds2) -> RasterBuffer fails { TerrioError } {
+    let p0 = GeoTransform.world_to_pixel(buf.transform, b.min_x, b.max_y)?
+    let p1 = GeoTransform.world_to_pixel(buf.transform, b.max_x, b.min_y)?
+    let c_min = std.f64.floor(std.f64.min(p0.x, p1.x))
+    let c_max = std.f64.ceil(std.f64.max(p0.x, p1.x))
+    let r_min = std.f64.floor(std.f64.min(p0.y, p1.y))
+    let r_max = std.f64.ceil(std.f64.max(p0.y, p1.y))
+    let x0 = std.f64.clamp(c_min, 0.0, buf.width.to_f64()).to_u64()
+    let x1 = std.f64.clamp(c_max, 0.0, buf.width.to_f64()).to_u64()
+    let y0 = std.f64.clamp(r_min, 0.0, buf.height.to_f64()).to_u64()
+    let y1 = std.f64.clamp(r_max, 0.0, buf.height.to_f64()).to_u64()
+    if x1 <= x0 || y1 <= y0 {
+        fail TerrioError.InvalidArgument { message: "clip bounds do not intersect raster extent" }
+    }
+    clip_window(buf, Window { col_off: x0, row_off: y0, width: x1 - x0, height: y1 - y0 })?
+}
+
+priv fn sample_pixel(buf: RasterBuffer, band: u64, col_f: f64, row_f: f64, method: Resampling) -> f64 {
+    let fill = buf.nodata ?? 0.0
+    if col_f < 0.0 || row_f < 0.0 || col_f >= buf.width.to_f64() || row_f >= buf.height.to_f64() {
+        return fill
+    }
+    let plane = band * buf.width * buf.height
+    match method {
+        .Nearest => {
+            let c = std.f64.clamp(std.f64.floor(col_f), 0.0, (buf.width - 1).to_f64()).to_u64()
+            let r = std.f64.clamp(std.f64.floor(row_f), 0.0, (buf.height - 1).to_f64()).to_u64()
+            buf.data[plane + r * buf.width + c]
+        }
+        .Bilinear => {
+            let fx = std.f64.clamp(col_f - 0.5, 0.0, (buf.width - 1).to_f64())
+            let fy = std.f64.clamp(row_f - 0.5, 0.0, (buf.height - 1).to_f64())
+            let c0 = std.f64.floor(fx).to_u64()
+            let r0 = std.f64.floor(fy).to_u64()
+            let c1 = if c0 + 1 < buf.width { c0 + 1 } else { c0 }
+            let r1 = if r0 + 1 < buf.height { r0 + 1 } else { r0 }
+            let tc = fx - c0.to_f64()
+            let tr = fy - r0.to_f64()
+            let v00 = buf.data[plane + r0 * buf.width + c0]
+            let v10 = buf.data[plane + r0 * buf.width + c1]
+            let v01 = buf.data[plane + r1 * buf.width + c0]
+            let v11 = buf.data[plane + r1 * buf.width + c1]
+            if is_nodata(v00, buf.nodata) || is_nodata(v10, buf.nodata) || is_nodata(v01, buf.nodata) || is_nodata(v11, buf.nodata) {
+                return fill
+            }
+            let top = v00 + (v10 - v00) * tc
+            let bot = v01 + (v11 - v01) * tc
+            top + (bot - top) * tr
+        }
+    }
+}
+
+/// Resample a `RasterBuffer` to `(new_w, new_h)` preserving its world bounding box.
+pub fn resample_raster(buf: RasterBuffer, new_w: u64, new_h: u64, method: Resampling) -> RasterBuffer fails { TerrioError } {
+    if new_w == 0 || new_h == 0 {
+        fail TerrioError.InvalidArgument { message: "target raster dimensions must be positive" }
+    }
+    let out_plane = new_w * new_h
+    let out_data: Vec<f64> = Vec.filled(out_plane * buf.band_count, buf.nodata ?? 0.0)
+    let sx = buf.width.to_f64() / new_w.to_f64()
+    let sy = buf.height.to_f64() / new_h.to_f64()
+    for b in 0u64..buf.band_count {
+        for r in 0u64..new_h {
+            let src_r = (r.to_f64() + 0.5) * sy
+            for c in 0u64..new_w {
+                let src_c = (c.to_f64() + 0.5) * sx
+                out_data[b * out_plane + r * new_w + c] = sample_pixel(buf, b, src_c, src_r, method)
+            }
+        }
+    }
+    let new_gt = GeoTransform {
+        c: buf.transform.c
+        a: buf.transform.a * sx
+        b: buf.transform.b * sy
+        f: buf.transform.f
+        d: buf.transform.d * sx
+        e: buf.transform.e * sy
+    }
+    RasterBuffer {
+        width: new_w
+        height: new_h
+        band_count: buf.band_count
+        pixel_type: buf.pixel_type
+        compression: buf.compression
+        is_tiled: buf.is_tiled
+        tile_width: buf.tile_width
+        tile_length: buf.tile_length
+        is_bigtiff: buf.is_bigtiff
+        overview_count: 0
+        transform: new_gt
+        crs_spec: buf.crs_spec.clone()
+        nodata: buf.nodata
+        data: out_data
+    }
+}
+
+/// Reproject (warp) a `RasterBuffer` into `dst_crs` using `terrio_crs` inverse pixel mapping.
+/// If `dst_w` or `dst_h` is `0`, reuses the source raster's width/height.
+pub fn warp_raster(
+    buf: RasterBuffer,
+    dst_crs: str,
+    dst_w_in: u64,
+    dst_h_in: u64,
+    method: Resampling,
+) -> RasterBuffer fails { TerrioError } {
+    let .Some(src_crs) = buf.crs_spec else {
+        fail TerrioError.Crs { message: "cannot warp raster: missing source CRS" }
+    }
+    let src_bounds = RasterBuffer.bounds(buf)
+    let dst_bounds = reproject_bounds(src_crs, dst_crs, src_bounds)?
+    let dw = if dst_w_in > 0 { dst_w_in } else { buf.width }
+    let dh = if dst_h_in > 0 { dst_h_in } else { buf.height }
+    let px_w = Bounds2.width(dst_bounds) / dw.to_f64()
+    let px_h = Bounds2.height(dst_bounds) / dh.to_f64()
+    let dst_gt = GeoTransform.north_up(dst_bounds.min_x, dst_bounds.max_y, px_w, px_h)?
+    let inv_tf = make_transform(dst_crs, src_crs)?
+
+    let fill = buf.nodata ?? 0.0
+    let out_plane = dw * dh
+    let out_data: Vec<f64> = Vec.filled(out_plane * buf.band_count, fill)
+    for r in 0u64..dh {
+        for c in 0u64..dw {
+            let world_dst = GeoTransform.pixel_to_world(dst_gt, c.to_f64() + 0.5, r.to_f64() + 0.5)
+            let mapped = try terrio_crs.Transform.transform_2d(inv_tf, world_dst.x, world_dst.y)
+            if mapped is .Ok(world_src) {
+                let px_res = try GeoTransform.world_to_pixel(buf.transform, world_src.x, world_src.y)
+                if px_res is .Ok(src_px) {
+                    for b in 0u64..buf.band_count {
+                        out_data[b * out_plane + r * dw + c] = sample_pixel(buf, b, src_px.x, src_px.y, method)
+                    }
+                }
+            }
+        }
+    }
+    RasterBuffer {
+        width: dw
+        height: dh
+        band_count: buf.band_count
+        pixel_type: buf.pixel_type
+        compression: buf.compression
+        is_tiled: buf.is_tiled
+        tile_width: buf.tile_width
+        tile_length: buf.tile_length
+        is_bigtiff: buf.is_bigtiff
+        overview_count: 0
+        transform: dst_gt
+        crs_spec: .Some(dst_crs.clone())
+        nodata: buf.nodata
+        data: out_data
+    }
+}
