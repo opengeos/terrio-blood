@@ -1555,7 +1555,7 @@ pub fn write_geotiff_bytes(buf: RasterBuffer, opts: GeoTiffWriteOptions) -> Vec<
             for ovr in ovrs {
                 specs.push(build_ifd_spec(ovr, opts, 1, false)?)
                 if ovr.mask is .Some(om) {
-                    ovr_masks.push((ovr.width, ovr.height, om))
+                    ovr_masks.push((ovr.width, ovr.height, om.clone()))
                 }
             }
         }
