@@ -227,6 +227,8 @@ pub fn detect_format_path(path: str) -> FormatId {
         .Dxf
     } else if lower.ends_with(".xlsx") {
         .Xlsx
+    } else if lower.ends_with("ept.json") || lower.ends_with(".ept") {
+        .Ept
     } else if lower.ends_with(".geojson") || lower.ends_with(".geojsonl") || lower.ends_with(".json") {
         .GeoJson
     } else if lower.ends_with(".gpkg") {
@@ -251,8 +253,6 @@ pub fn detect_format_path(path: str) -> FormatId {
         .Ply
     } else if lower.ends_with(".e57") {
         .E57
-    } else if lower.ends_with("ept.json") || lower.ends_with(".ept") {
-        .Ept
     } else if lower.ends_with(".vpc") {
         .Vpc
     } else if lower.ends_with(".zarr") {

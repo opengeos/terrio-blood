@@ -76,12 +76,15 @@ priv fn t_field(data: [u8], mut c: TCur, mut last_id: i16) -> (i16, u8) fails { 
     (fid, wt)
 }
 
-priv fn t_skip(data: [u8], mut c: TCur, wt: u8, depth: u64) fails { TerrioError } {
+priv fn t_skip(data: [u8], mut c: TCur, wt: u8, depth: u64, in_container: bool = false) fails { TerrioError } {
     if depth > 16 {
         fail TerrioError.Format { message: "GeoParquet Thrift nesting depth exceeded" }
     }
     match wt {
-        1 | 2 => {}
+        1 | 2 => {
+            // In Thrift Compact Protocol, booleans in lists/sets/maps occupy 1 byte; struct fields occupy 0 bytes
+            if in_container { let _ = t_u8(data, mut c)? }
+        }
         3 => { let _ = t_u8(data, mut c)? }
         4 | 5 | 6 => { let _ = t_varint(data, mut c)? }
         7 => {
@@ -100,7 +103,7 @@ priv fn t_skip(data: [u8], mut c: TCur, wt: u8, depth: u64) fails { TerrioError 
             let cnt = if sz_nibble == 15 { t_varint(data, mut c)? } else { sz_nibble.to_u64() }
             if cnt > 1_000_000 { fail TerrioError.Format { message: "GeoParquet Thrift list too large" } }
             for _ in 0u64..cnt {
-                t_skip(data, mut c, et, depth + 1)?
+                t_skip(data, mut c, et, depth + 1, true)?
             }
         }
         11 => {
@@ -111,8 +114,8 @@ priv fn t_skip(data: [u8], mut c: TCur, wt: u8, depth: u64) fails { TerrioError 
                 let kt = (kv >> 4) & 0x0F
                 let vt = kv & 0x0F
                 for _ in 0u64..cnt {
-                    t_skip(data, mut c, kt, depth + 1)?
-                    t_skip(data, mut c, vt, depth + 1)?
+                    t_skip(data, mut c, kt, depth + 1, true)?
+                    t_skip(data, mut c, vt, depth + 1, true)?
                 }
             }
         }
@@ -121,7 +124,7 @@ priv fn t_skip(data: [u8], mut c: TCur, wt: u8, depth: u64) fails { TerrioError 
             loop {
                 let (_, sub_wt) = t_field(data, mut c, mut last_id)?
                 if sub_wt == 0 { break }
-                t_skip(data, mut c, sub_wt, depth + 1)?
+                t_skip(data, mut c, sub_wt, depth + 1, false)?
             }
         }
         13 => {
@@ -281,7 +284,7 @@ priv fn decode_rle_hybrid(src: [u8], bit_width: u64, count: u64) -> Vec<u32> fai
     if count > GPQ_MAX_VALUES {
         fail TerrioError.Format { message: "GeoParquet RLE count exceeds limit" }
     }
-    let out: Vec<u32> = Vec.with_capacity(count)
+    let out: Vec<u32> = Vec.with_capacity(std.num.min(count, 65_536))
     if bit_width == 0 {
         for _ in 0u64..count { out.push(0) }
         return out
@@ -368,46 +371,60 @@ priv fn decode_plain_values(
     src: [u8],
     count: u64,
 ) -> Vec<PqCell> fails { TerrioError } {
-    let out: Vec<PqCell> = Vec.with_capacity(count)
+    if count > GPQ_MAX_VALUES {
+        fail TerrioError.Format { message: "GeoParquet plain value count exceeds limit" }
+    }
     match pt {
         .Boolean => {
-            let need = (count + 7) / 8
+            let need = if count == 0 { 0u64 } else { (count - 1) / 8 + 1 }
             if need > src.len() { fail TerrioError.Format { message: "GeoParquet truncated BOOLEAN page" } }
+            let out: Vec<PqCell> = Vec.with_capacity(count)
             for i in 0u64..count {
                 let b = (src[i / 8] >> (i % 8).to_u8()) & 1
                 out.push(.Bool(b != 0))
             }
+            out
         }
         .Int32 => {
-            if count * 4 > src.len() { fail TerrioError.Format { message: "GeoParquet truncated INT32 page" } }
+            if count > src.len() / 4 { fail TerrioError.Format { message: "GeoParquet truncated INT32 page" } }
+            let out: Vec<PqCell> = Vec.with_capacity(count)
             for i in 0u64..count {
                 out.push(.Int(std.bytes.load_i32_le(src, i * 4).to_i64()))
             }
+            out
         }
         .Int64 => {
-            if count * 8 > src.len() { fail TerrioError.Format { message: "GeoParquet truncated INT64 page" } }
+            if count > src.len() / 8 { fail TerrioError.Format { message: "GeoParquet truncated INT64 page" } }
+            let out: Vec<PqCell> = Vec.with_capacity(count)
             for i in 0u64..count {
                 out.push(.Int(std.bytes.load_i64_le(src, i * 8)))
             }
+            out
         }
         .Float => {
-            if count * 4 > src.len() { fail TerrioError.Format { message: "GeoParquet truncated FLOAT page" } }
+            if count > src.len() / 4 { fail TerrioError.Format { message: "GeoParquet truncated FLOAT page" } }
+            let out: Vec<PqCell> = Vec.with_capacity(count)
             for i in 0u64..count {
                 let bits = std.bytes.load_u32_le(src, i * 4)
                 out.push(.Float(std.f32.from_bits(bits).to_f64()))
             }
+            out
         }
         .Double => {
-            if count * 8 > src.len() { fail TerrioError.Format { message: "GeoParquet truncated DOUBLE page" } }
+            if count > src.len() / 8 { fail TerrioError.Format { message: "GeoParquet truncated DOUBLE page" } }
+            let out: Vec<PqCell> = Vec.with_capacity(count)
             for i in 0u64..count {
                 let bits = std.bytes.load_u64_le(src, i * 8)
                 out.push(.Float(std.f64.from_bits(bits)))
             }
+            out
         }
         .ByteArray => {
+            if count > src.len() / 4 { fail TerrioError.Format { message: "GeoParquet truncated BYTE_ARRAY page" } }
+            let out: Vec<PqCell> = Vec.with_capacity(count)
             let pos: u64 = 0
             for _ in 0u64..count {
-                if pos + 4 > src.len() { fail TerrioError.Format { message: "GeoParquet truncated BYTE_ARRAY length" } }
+                if src.len() - pos < 4 { fail TerrioError.Format { message: "GeoParquet truncated BYTE_ARRAY length" } }
                 let slen = std.bytes.load_u32_le(src, pos).to_u64()
                 pos += 4
                 if slen > src.len() - pos { fail TerrioError.Format { message: "GeoParquet truncated BYTE_ARRAY payload" } }
@@ -416,10 +433,10 @@ priv fn decode_plain_values(
                 pos += slen
                 out.push(.Bytes(v))
             }
+            out
         }
         _ => fail TerrioError.Unsupported { feature: "GeoParquet physical type ${parquet.PhysicalType.label(pt)}" }
     }
-    out
 }
 
 priv fn decode_column_chunk_cells(

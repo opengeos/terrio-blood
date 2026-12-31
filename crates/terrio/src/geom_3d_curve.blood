@@ -68,11 +68,40 @@ pub enum GeomExt {
 }
 
 /// Stroke a single 3-point circular arc `(p0, p1, p2)` into linear segments (interpolating Z and M).
+/// Supports full closed circles when `p0 == p2` and `p1 != p0` (with diameter `p0 -> p1`).
 pub fn stroke_circular_arc(p0: Coord4, p1: Coord4, p2: Coord4, segs_per_quadrant: u64 = 8) -> Vec<Coord4> {
-    // Check collinearity via determinant
     let ax = p0.x; let ay = p0.y
     let bx = p1.x; let by = p1.y
     let cx = p2.x; let cy = p2.y
+    let tau = std.f64.TAU
+    // Closed circle: p0 == p2, p1 is the antipodal point on the diameter
+    if std.f64.hypot(cx - ax, cy - ay) < 1e-12 && std.f64.hypot(bx - ax, by - ay) > 1e-12 {
+        let ux = 0.5 * (ax + bx)
+        let uy = 0.5 * (ay + by)
+        let r = 0.5 * std.f64.hypot(bx - ax, by - ay)
+        let a0 = std.f64.atan2(ay - uy, ax - ux)
+        let n_segs = std.num.max(8u64, segs_per_quadrant * 4)
+        let out: Vec<Coord4> = Vec.with_capacity(n_segs + 1)
+        for i in 0u64..=n_segs {
+            let t = i.to_f64() / n_segs.to_f64()
+            let ang = a0 + t * tau
+            let x = if i == 0 || i == n_segs { ax } else { ux + r * std.f64.cos(ang) }
+            let y = if i == 0 || i == n_segs { ay } else { uy + r * std.f64.sin(ang) }
+            let z: Option<f64> = match (p0.z, p2.z) {
+                (.Some(z0), .Some(z2)) => .Some(z0 + (z2 - z0) * t)
+                (.Some(z0), .None) => .Some(z0)
+                _ => .None
+            }
+            let m: Option<f64> = match (p0.m, p2.m) {
+                (.Some(m0), .Some(m2)) => .Some(m0 + (m2 - m0) * t)
+                (.Some(m0), .None) => .Some(m0)
+                _ => .None
+            }
+            out.push(Coord4 { x, y, z, m })
+        }
+        return out
+    }
+    // Check collinearity via determinant
     let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
     if std.f64.abs(d) < 1e-12 {
         return [p0, p1, p2]
@@ -90,7 +119,6 @@ pub fn stroke_circular_arc(p0: Coord4, p1: Coord4, p2: Coord4, segs_per_quadrant
 
     // Determine sweep direction (CCW if cross((p1-p0),(p2-p0)) > 0 else CW)
     let orient = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-    let tau = std.f64.TAU
     let sweep = if orient > 0.0 {
         // CCW from a0 through a1 to a2_ang
         let s1 = a1 - a0
@@ -333,7 +361,7 @@ pub fn to_wkt_ext(g: GeomExt) -> str {
             out.push("COMPOUNDCURVE$suf (")
             for i in 0u64..parts.len() {
                 if i > 0 { out.push(", ") }
-                if parts[i].0 { out.push("CIRCULARSTRING ") }
+                if parts[i].0 { out.push("CIRCULARSTRING$suf ") }
                 fmt_coord_seq(mut out, parts[i].1, dim)
             }
             out.push(")")
@@ -346,13 +374,13 @@ pub fn to_wkt_ext(g: GeomExt) -> str {
                 if parts.len() == 1 && !parts[0].0 {
                     fmt_coord_seq(mut out, parts[0].1, dim)
                 } else if parts.len() == 1 && parts[0].0 {
-                    out.push("CIRCULARSTRING ")
+                    out.push("CIRCULARSTRING$suf ")
                     fmt_coord_seq(mut out, parts[0].1, dim)
                 } else {
-                    out.push("COMPOUNDCURVE (")
+                    out.push("COMPOUNDCURVE$suf (")
                     for p_i in 0u64..parts.len() {
                         if p_i > 0 { out.push(", ") }
-                        if parts[p_i].0 { out.push("CIRCULARSTRING ") }
+                        if parts[p_i].0 { out.push("CIRCULARSTRING$suf ") }
                         fmt_coord_seq(mut out, parts[p_i].1, dim)
                     }
                     out.push(")")
@@ -431,6 +459,13 @@ priv fn g3d_strip_outer_parens(s: str) -> str {
 
 /// Parse ISO WKT supporting 2D, Z, M, ZM, CircularString, CompoundCurve, and CurvePolygon.
 pub fn parse_wkt_ext(wkt: str) -> GeomExt fails { TerrioError } {
+    parse_wkt_ext_with_dim(wkt, .None, 0)?
+}
+
+priv fn parse_wkt_ext_with_dim(wkt: str, parent_dim: Option<CoordDim>, depth: u64) -> GeomExt fails { TerrioError } {
+    if depth > 16 {
+        fail TerrioError.Format { message: "ISO WKT nesting depth exceeded" }
+    }
     let s = wkt.trim()
     let lp = s.find("(") catch { NotFound => fail TerrioError.Format { message: "WKT missing `(`" } }
     let head_v: view str = s[0..lp]
@@ -438,7 +473,7 @@ pub fn parse_wkt_ext(wkt: str) -> GeomExt fails { TerrioError } {
     let head = std.text.ascii_upper_str(head_v.to_owned().trim())
     let body = g3d_strip_outer_parens(body_v.to_owned())
 
-    // Extract dimension modifier (ZM, Z, M)
+    // Extract dimension modifier (ZM, Z, M), inheriting parent_dim when omitted on child rings
     let dim: CoordDim = if head.ends_with(" ZM") || head.ends_with("ZM") {
         .XYZM
     } else if head.ends_with(" Z") || head.ends_with("Z") {
@@ -446,7 +481,7 @@ pub fn parse_wkt_ext(wkt: str) -> GeomExt fails { TerrioError } {
     } else if head.ends_with(" M") || head.ends_with("M") {
         .XYM
     } else {
-        .XY
+        parent_dim ?? .XY
     }
     let kind = head.replace(" ZM", "").replace(" Z", "").replace(" M", "").trim()
     if kind.ends_with("ZM") {
@@ -509,10 +544,10 @@ pub fn parse_wkt_ext(wkt: str) -> GeomExt fails { TerrioError } {
             for grp in split_top_level_groups(body) {
                 let ug = std.text.ascii_upper_str(grp)
                 if ug.starts_with("COMPOUNDCURVE") {
-                    let sub = parse_wkt_ext(grp)?
+                    let sub = parse_wkt_ext_with_dim(grp, .Some(dim), depth + 1)?
                     if sub is .CompoundCurve(parts) { rings.push(parts) }
                 } else if ug.starts_with("CIRCULARSTRING") {
-                    let sub = parse_wkt_ext(grp)?
+                    let sub = parse_wkt_ext_with_dim(grp, .Some(dim), depth + 1)?
                     if sub is .CircularString(cs) { rings.push([(true, cs)]) }
                 } else {
                     let p0 = grp.find("(") catch { NotFound => 0 }
@@ -634,9 +669,11 @@ priv fn wkb_rd_f64(b: [u8], pos: u64, le: bool) -> f64 {
     std.f64.from_bits(bits)
 }
 
+priv const WKB_EXT_MAX_ITEMS: u64 = 10_000_000
+
 priv fn parse_wkb_coord4(b: [u8], mut pos: u64, le: bool, dim: CoordDim) -> Coord4 fails { TerrioError } {
     let need: u64 = match dim { .XY => 16, .XYZ | .XYM => 24, .XYZM => 32 }
-    if pos + need > b.len() {
+    if pos > b.len() || need > b.len() - pos {
         fail TerrioError.Format { message: "ISO WKB truncated while reading coordinate" }
     }
     let x = wkb_rd_f64(b, pos, le); pos += 8
@@ -646,8 +683,11 @@ priv fn parse_wkb_coord4(b: [u8], mut pos: u64, le: bool, dim: CoordDim) -> Coor
     Coord4 { x, y, z, m }
 }
 
-priv fn parse_wkb_ext_at(b: [u8], mut pos: u64) -> GeomExt fails { TerrioError } {
-    if pos + 5 > b.len() {
+priv fn parse_wkb_ext_at(b: [u8], mut pos: u64, depth: u64) -> GeomExt fails { TerrioError } {
+    if depth > 16 {
+        fail TerrioError.Format { message: "ISO WKB nesting depth exceeded" }
+    }
+    if pos > b.len() || b.len() - pos < 5 {
         fail TerrioError.Format { message: "ISO WKB header truncated" }
     }
     let le = b[pos] == 1
@@ -657,13 +697,16 @@ priv fn parse_wkb_ext_at(b: [u8], mut pos: u64) -> GeomExt fails { TerrioError }
     // Handle EWKB flags (0x80000000 Z, 0x40000000 M, 0x20000000 SRID) as well as ISO +1000/+2000/+3000
     let has_srid = (raw_type & 0x2000_0000) != 0
     if has_srid {
-        if pos + 4 > b.len() { fail TerrioError.Format { message: "EWKB SRID truncated" } }
+        if b.len() - pos < 4 { fail TerrioError.Format { message: "EWKB SRID truncated" } }
         pos += 4
     }
     let has_ewkb_z = (raw_type & 0x8000_0000) != 0
     let has_ewkb_m = (raw_type & 0x4000_0000) != 0
     let clean = raw_type & 0x0FFF_FFFF
     let iso_band = clean / 1000
+    if iso_band > 3 {
+        fail TerrioError.Format { message: "ISO WKB unsupported dimension prefix $iso_band" }
+    }
     let base_type = clean % 1000
     let has_z = has_ewkb_z || iso_band == 1 || iso_band == 3
     let has_m = has_ewkb_m || iso_band == 2 || iso_band == 3
@@ -673,23 +716,33 @@ priv fn parse_wkb_ext_at(b: [u8], mut pos: u64) -> GeomExt fails { TerrioError }
         (false, true) => .XYM
         (false, false) => .XY
     }
+    let coord_bytes: u64 = match dim { .XY => 16, .XYZ | .XYM => 24, .XYZM => 32 }
 
     match base_type {
         1 => .Point(parse_wkb_coord4(b, mut pos, le, dim)?)
         2 | 8 => {
-            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB linestring count truncated" } }
+            if b.len() - pos < 4 { fail TerrioError.Format { message: "ISO WKB linestring count truncated" } }
             let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            if n > WKB_EXT_MAX_ITEMS || n > (b.len() - pos) / coord_bytes {
+                fail TerrioError.Format { message: "ISO WKB coordinate count out of bounds" }
+            }
             let cs: Vec<Coord4> = Vec.with_capacity(n)
             for _ in 0u64..n { cs.push(parse_wkb_coord4(b, mut pos, le, dim)?) }
             if base_type == 8 { .CircularString(cs) } else { .LineString(cs) }
         }
         3 => {
-            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB polygon ring count truncated" } }
+            if b.len() - pos < 4 { fail TerrioError.Format { message: "ISO WKB polygon ring count truncated" } }
             let nr = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            if nr > WKB_EXT_MAX_ITEMS || nr > (b.len() - pos) / 4 {
+                fail TerrioError.Format { message: "ISO WKB polygon ring count out of bounds" }
+            }
             let rings: Vec<Vec<Coord4>> = Vec.with_capacity(nr)
             for _ in 0u64..nr {
-                if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB ring count truncated" } }
+                if b.len() - pos < 4 { fail TerrioError.Format { message: "ISO WKB ring count truncated" } }
                 let np = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+                if np > WKB_EXT_MAX_ITEMS || np > (b.len() - pos) / coord_bytes {
+                    fail TerrioError.Format { message: "ISO WKB ring point count out of bounds" }
+                }
                 let ring: Vec<Coord4> = Vec.with_capacity(np)
                 for _k in 0u64..np { ring.push(parse_wkb_coord4(b, mut pos, le, dim)?) }
                 rings.push(ring)
@@ -697,41 +750,53 @@ priv fn parse_wkb_ext_at(b: [u8], mut pos: u64) -> GeomExt fails { TerrioError }
             .Polygon(rings)
         }
         4 => {
-            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB multipoint count truncated" } }
+            if b.len() - pos < 4 { fail TerrioError.Format { message: "ISO WKB multipoint count truncated" } }
             let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            if n > WKB_EXT_MAX_ITEMS || n > (b.len() - pos) / 5 {
+                fail TerrioError.Format { message: "ISO WKB multipoint count out of bounds" }
+            }
             let pts: Vec<Coord4> = Vec.with_capacity(n)
             for _ in 0u64..n {
-                let sub = parse_wkb_ext_at(b, mut pos)?
+                let sub = parse_wkb_ext_at(b, mut pos, depth + 1)?
                 if sub is .Point(c) { pts.push(c) }
             }
             .MultiPoint(pts)
         }
         5 => {
-            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB multilinestring count truncated" } }
+            if b.len() - pos < 4 { fail TerrioError.Format { message: "ISO WKB multilinestring count truncated" } }
             let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            if n > WKB_EXT_MAX_ITEMS || n > (b.len() - pos) / 5 {
+                fail TerrioError.Format { message: "ISO WKB multilinestring count out of bounds" }
+            }
             let ls: Vec<Vec<Coord4>> = Vec.with_capacity(n)
             for _ in 0u64..n {
-                let sub = parse_wkb_ext_at(b, mut pos)?
+                let sub = parse_wkb_ext_at(b, mut pos, depth + 1)?
                 if sub is .LineString(cs) { ls.push(cs) }
             }
             .MultiLineString(ls)
         }
         6 => {
-            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB multipolygon count truncated" } }
+            if b.len() - pos < 4 { fail TerrioError.Format { message: "ISO WKB multipolygon count truncated" } }
             let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            if n > WKB_EXT_MAX_ITEMS || n > (b.len() - pos) / 5 {
+                fail TerrioError.Format { message: "ISO WKB multipolygon count out of bounds" }
+            }
             let ps: Vec<Vec<Vec<Coord4>>> = Vec.with_capacity(n)
             for _ in 0u64..n {
-                let sub = parse_wkb_ext_at(b, mut pos)?
+                let sub = parse_wkb_ext_at(b, mut pos, depth + 1)?
                 if sub is .Polygon(rs) { ps.push(rs) }
             }
             .MultiPolygon(ps)
         }
         9 => {
-            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB compoundcurve count truncated" } }
+            if b.len() - pos < 4 { fail TerrioError.Format { message: "ISO WKB compoundcurve count truncated" } }
             let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            if n > WKB_EXT_MAX_ITEMS || n > (b.len() - pos) / 5 {
+                fail TerrioError.Format { message: "ISO WKB compoundcurve count out of bounds" }
+            }
             let parts: Vec<(bool, Vec<Coord4>)> = Vec.with_capacity(n)
             for _ in 0u64..n {
-                let sub = parse_wkb_ext_at(b, mut pos)?
+                let sub = parse_wkb_ext_at(b, mut pos, depth + 1)?
                 match sub {
                     .CircularString(cs) => parts.push((true, cs))
                     .LineString(cs) => parts.push((false, cs))
@@ -741,11 +806,14 @@ priv fn parse_wkb_ext_at(b: [u8], mut pos: u64) -> GeomExt fails { TerrioError }
             .CompoundCurve(parts)
         }
         10 => {
-            if pos + 4 > b.len() { fail TerrioError.Format { message: "ISO WKB curvepolygon count truncated" } }
+            if b.len() - pos < 4 { fail TerrioError.Format { message: "ISO WKB curvepolygon count truncated" } }
             let n = wkb_rd_u32(b, pos, le).to_u64(); pos += 4
+            if n > WKB_EXT_MAX_ITEMS || n > (b.len() - pos) / 5 {
+                fail TerrioError.Format { message: "ISO WKB curvepolygon count out of bounds" }
+            }
             let rings: Vec<Vec<(bool, Vec<Coord4>)>> = Vec.with_capacity(n)
             for _ in 0u64..n {
-                let sub = parse_wkb_ext_at(b, mut pos)?
+                let sub = parse_wkb_ext_at(b, mut pos, depth + 1)?
                 match sub {
                     .CompoundCurve(parts) => rings.push(parts)
                     .CircularString(cs) => rings.push([(true, cs)])
@@ -762,7 +830,7 @@ priv fn parse_wkb_ext_at(b: [u8], mut pos: u64) -> GeomExt fails { TerrioError }
 /// Decode ISO/EWKB bytes into a full 2D/3D/M/curved `GeomExt`.
 pub fn parse_wkb_ext(b: [u8]) -> GeomExt fails { TerrioError } {
     let pos: u64 = 0
-    parse_wkb_ext_at(b, mut pos)?
+    parse_wkb_ext_at(b, mut pos, 0)?
 }
 
 // ============================================================================

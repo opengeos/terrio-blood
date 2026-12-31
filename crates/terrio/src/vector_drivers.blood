@@ -18,26 +18,40 @@ priv fn vd_json_esc(s: str) -> str {
     s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
 }
 
+priv fn vd_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
 priv fn vd_xml_attr(tag: str, name: str) -> Option<str> {
     let needle = "$name=\""
-    let p_opt: Option<u64> = try tag.find(needle)
-    if p_opt is .Some(p) {
-        let start = p + needle.len()
-        let e_opt: Option<u64> = try tag.find_from("\"", start)
-        if e_opt is .Some(e) {
-            let v: view str = tag[start..e]
-            return .Some(v.to_owned())
+    let search: u64 = 0
+    while search < tag.len() {
+        let p_opt: Option<u64> = try tag.find_from(needle, search)
+        let .Some(p) = p_opt else { break }
+        if p > 0 && vd_is_ws(tag.byte(p - 1)) {
+            let start = p + needle.len()
+            let e_opt: Option<u64> = try tag.find_from("\"", start)
+            if e_opt is .Some(e) {
+                let v: view str = tag[start..e]
+                return .Some(v.to_owned())
+            }
         }
+        search = p + 1
     }
     let needle_sq = "$name='"
-    let p2_opt: Option<u64> = try tag.find(needle_sq)
-    if p2_opt is .Some(p) {
-        let start = p + needle_sq.len()
-        let e_opt: Option<u64> = try tag.find_from("'", start)
-        if e_opt is .Some(e) {
-            let v: view str = tag[start..e]
-            return .Some(v.to_owned())
+    search = 0
+    while search < tag.len() {
+        let p2_opt: Option<u64> = try tag.find_from(needle_sq, search)
+        let .Some(p) = p2_opt else { break }
+        if p > 0 && vd_is_ws(tag.byte(p - 1)) {
+            let start = p + needle_sq.len()
+            let e_opt: Option<u64> = try tag.find_from("'", start)
+            if e_opt is .Some(e) {
+                let v: view str = tag[start..e]
+                return .Some(v.to_owned())
+            }
         }
+        search = p + 1
     }
     .None
 }
@@ -200,8 +214,8 @@ priv fn decode_topo_arc_ref(arcs: Vec<Vec<Point2>>, raw_idx: i64) -> Vec<Point2>
         let ui = raw_idx.to_u64()
         if ui < arcs.len() { arcs[ui].clone() } else { [] }
     } else {
-        // Bitwise complement `~idx = -idx - 1` means reversed arc
-        let ui = (-raw_idx - 1).to_u64()
+        // Bitwise complement `~idx = -(idx + 1)` means reversed arc (safe for i64::MIN)
+        let ui = (-(raw_idx + 1)).to_u64()
         if ui >= arcs.len() { return [] }
         let src = arcs[ui]
         let rev: Vec<Point2> = Vec.with_capacity(src.len())
@@ -677,7 +691,7 @@ pub fn parse_esripbf_bytes(raw: [u8], layer_name: str = "esripbf") -> VectorLaye
         let wtype = tag & 7
         if wtype == 2 {
             let len = pb_read_varint(raw, mut pos)?
-            if pos + len > raw.len() { fail TerrioError.Format { message: "EsriPBF field truncated" } }
+            if len > raw.len() - pos { fail TerrioError.Format { message: "EsriPBF field truncated" } }
             let sub = raw[pos..(pos + len)]
             pos += len
             if fno == 2 {
@@ -689,7 +703,7 @@ pub fn parse_esripbf_bytes(raw: [u8], layer_name: str = "esripbf") -> VectorLaye
                     let sw = stag & 7
                     if sw == 2 {
                         let slen = pb_read_varint(sub, mut sp)?
-                        if sp + slen > sub.len() { break }
+                        if slen > sub.len() - sp { break }
                         let fbuf = sub[sp..(sp + slen)]
                         sp += slen
                         if sfno == 3 {
@@ -702,7 +716,7 @@ pub fn parse_esripbf_bytes(raw: [u8], layer_name: str = "esripbf") -> VectorLaye
                                 let fw = ftag & 7
                                 if fw == 2 {
                                     let flen = pb_read_varint(fbuf, mut fp)?
-                                    if fp + flen > fbuf.len() { break }
+                                    if flen > fbuf.len() - fp { break }
                                     let pay = fbuf[fp..(fp + flen)]
                                     fp += flen
                                     if ffno == 1 {
@@ -712,7 +726,7 @@ pub fn parse_esripbf_bytes(raw: [u8], layer_name: str = "esripbf") -> VectorLaye
                                         while ap < pay.len() {
                                             let atag = pb_read_varint(pay, mut ap)?
                                             let alen = pb_read_varint(pay, mut ap)?
-                                            if ap + alen > pay.len() { break }
+                                            if alen > pay.len() - ap { break }
                                             let sval = (try std.text.from_utf8_slice(pay[ap..(ap + alen)])).ok() ?? ""
                                             ap += alen
                                             if (atag >> 3) == 1 { k = sval } else if (atag >> 3) == 2 { v = sval }
@@ -1028,16 +1042,25 @@ pub fn to_osm_pbf_bytes(layer: VectorLayer) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv fn checked_add_i64(a: i64, b: i64) -> i64 fails { TerrioError } {
+    if (b > 0 && a > std.i64.MAX - b) || (b < 0 && a < std.i64.MIN - b) {
+        fail TerrioError.Format { message: "OSM PBF delta integer overflow" }
+    }
+    a + b
+}
+
+priv const OSM_PBF_MAX_BLOB_BYTES: u64 = 33_554_432
+
 /// Decode OSM PBF (`OSMHeader` + `OSMData` `PrimitiveBlock` with `DenseNodes` and `Way`s) into a `VectorLayer`.
 pub fn parse_osm_pbf_bytes(raw: [u8], layer_name: str = "osm_pbf") -> VectorLayer fails { TerrioError } {
     let features: Vec<Feature> = []
     let pos: u64 = 0
     let fid: i64 = 1
 
-    while pos + 4 <= raw.len() {
+    while raw.len() - pos >= 4 {
         let hdr_len = rd_u32_be(raw, pos).to_u64()
         pos += 4
-        if pos + hdr_len > raw.len() { break }
+        if hdr_len > raw.len() - pos { break }
         let hdr_slice = raw[pos..(pos + hdr_len)]
         pos += hdr_len
         // Parse BlobHeader (field 1=type, field 3=datasize)
@@ -1050,7 +1073,7 @@ pub fn parse_osm_pbf_bytes(raw: [u8], layer_name: str = "osm_pbf") -> VectorLaye
             let wt = tag & 7
             if wt == 2 {
                 let len = pb_read_varint(hdr_slice, mut hp)?
-                if hp + len > hdr_slice.len() { break }
+                if len > hdr_slice.len() - hp { break }
                 if fno == 1 { btype = (try std.text.from_utf8_slice(hdr_slice[hp..(hp + len)])).ok() ?? "" }
                 hp += len
             } else if wt == 0 {
@@ -1058,7 +1081,7 @@ pub fn parse_osm_pbf_bytes(raw: [u8], layer_name: str = "osm_pbf") -> VectorLaye
                 if fno == 3 { datasize = v }
             } else { break }
         }
-        if pos + datasize > raw.len() { break }
+        if datasize > raw.len() - pos { break }
         let blob_slice = raw[pos..(pos + datasize)]
         pos += datasize
         if btype != "OSMData" { continue }
@@ -1073,16 +1096,22 @@ pub fn parse_osm_pbf_bytes(raw: [u8], layer_name: str = "osm_pbf") -> VectorLaye
             let wt = tag & 7
             if wt == 0 {
                 let v = pb_read_varint(blob_slice, mut bp)?
-                if fno == 2 { raw_size = v }
+                if fno == 2 {
+                    if v > OSM_PBF_MAX_BLOB_BYTES {
+                        fail TerrioError.Format { message: "OSM PBF blob raw_size exceeds 32 MiB limit" }
+                    }
+                    raw_size = v
+                }
             } else if wt == 2 {
                 let len = pb_read_varint(blob_slice, mut bp)?
-                if bp + len > blob_slice.len() { break }
+                if len > blob_slice.len() - bp { break }
                 let pay = blob_slice[bp..(bp + len)]
                 bp += len
                 if fno == 1 {
                     plain = pay.to_vec()
                 } else if fno == 3 {
-                    let zopts = std.compress.deflate.Options { max_out: raw_size + 4096, ..std.compress.deflate.Options.default() }
+                    let cap = std.num.min(raw_size, OSM_PBF_MAX_BLOB_BYTES) + 4096
+                    let zopts = std.compress.deflate.Options { max_out: cap, ..std.compress.deflate.Options.default() }
                     plain = std.compress.deflate.inflate_zlib(pay, zopts) catch {
                         e => fail TerrioError.Format { message: "OSM PBF zlib inflate failed: $e" }
                     }
@@ -1105,7 +1134,7 @@ pub fn parse_osm_pbf_bytes(raw: [u8], layer_name: str = "osm_pbf") -> VectorLaye
                 if fno == 17 { gran = v.to_f64() }
             } else if wt == 2 {
                 let len = pb_read_varint(pv, mut pp)?
-                if pp + len > pv.len() { break }
+                if len > pv.len() - pp { break }
                 let sub = pv[pp..(pp + len)]
                 pp += len
                 if fno == 1 {
@@ -1113,7 +1142,7 @@ pub fn parse_osm_pbf_bytes(raw: [u8], layer_name: str = "osm_pbf") -> VectorLaye
                     while sp < sub.len() {
                         let stag = pb_read_varint(sub, mut sp)?
                         let slen = pb_read_varint(sub, mut sp)?
-                        if sp + slen > sub.len() { break }
+                        if slen > sub.len() - sp { break }
                         let _ = stag
                         strings.push((try std.text.from_utf8_slice(sub[sp..(sp + slen)])).ok() ?? "")
                         sp += slen
@@ -1133,7 +1162,7 @@ pub fn parse_osm_pbf_bytes(raw: [u8], layer_name: str = "osm_pbf") -> VectorLaye
                 let wt = tag & 7
                 if wt == 2 {
                     let len = pb_read_varint(pg, mut gp)?
-                    if gp + len > pg.len() { break }
+                    if len > pg.len() - gp { break }
                     let sub = pg[gp..(gp + len)]
                     gp += len
                     if fno == 2 {
@@ -1149,16 +1178,16 @@ pub fn parse_osm_pbf_bytes(raw: [u8], layer_name: str = "osm_pbf") -> VectorLaye
                             let dwt = dtag & 7
                             if dwt == 2 {
                                 let dlen = pb_read_varint(sub, mut dp)?
-                                if dp + dlen > sub.len() { break }
+                                if dlen > sub.len() - dp { break }
                                 let packed = sub[dp..(dp + dlen)]
                                 dp += dlen
                                 let kp: u64 = 0
                                 let acc: i64 = 0
                                 while kp < packed.len() {
                                     let uv = pb_read_varint(packed, mut kp)?
-                                    if dfno == 1 { acc += pb_zigzag_dec(uv); ids.push(acc) }
-                                    else if dfno == 8 { acc += pb_zigzag_dec(uv); lats.push(acc) }
-                                    else if dfno == 9 { acc += pb_zigzag_dec(uv); lons.push(acc) }
+                                    if dfno == 1 { acc = checked_add_i64(acc, pb_zigzag_dec(uv))?; ids.push(acc) }
+                                    else if dfno == 8 { acc = checked_add_i64(acc, pb_zigzag_dec(uv))?; lats.push(acc) }
+                                    else if dfno == 9 { acc = checked_add_i64(acc, pb_zigzag_dec(uv))?; lons.push(acc) }
                                     else if dfno == 10 { kvs.push(uv) }
                                 }
                             } else if dwt == 0 {
@@ -1224,14 +1253,13 @@ pub fn parse_mapinfo_mif_mid(mif: str, mid: str, layer_name: str = "mapinfo") ->
                     if v_opt is .Some(v) { ncol = v }
                 }
                 for _c in 0u64..ncol {
-                    if i < lines.len() {
-                        let cl = lines[i].trim()
-                        i += 1
-                        let cp = cl.replace("\t", " ").split(" ")
-                        for tok in cp {
-                            let tt = tok.trim()
-                            if !tt.is_empty() { col_names.push(tt.clone()); break }
-                        }
+                    if i >= lines.len() { break }
+                    let cl = lines[i].trim()
+                    i += 1
+                    let cp = cl.replace("\t", " ").split(" ")
+                    for tok in cp {
+                        let tt = tok.trim()
+                        if !tt.is_empty() { col_names.push(tt.clone()); break }
                     }
                 }
             } else if up == "DATA" {
@@ -1260,39 +1288,36 @@ pub fn parse_mapinfo_mif_mid(mif: str, mid: str, layer_name: str = "mapinfo") ->
             let npts: u64 = if toks.len() >= 2 { (try std.num.parse_u64(toks[1])).ok() ?? 0 } else { 0 }
             let pts: Vec<Point2> = []
             for _k in 0u64..npts {
-                if i < lines.len() {
-                    let pt_l = lines[i].trim()
-                    i += 1
-                    let pp = pt_l.split(" ")
-                    let nums: Vec<f64> = []
-                    for tok in pp {
-                        if (try std.num.parse_f64(tok.trim())) is .Ok(v) { nums.push(v) }
-                    }
-                    if nums.len() >= 2 { pts.push(Point2 { x: nums[0], y: nums[1] }) }
+                if i >= lines.len() { break }
+                let pt_l = lines[i].trim()
+                i += 1
+                let pp = pt_l.split(" ")
+                let nums: Vec<f64> = []
+                for tok in pp {
+                    if (try std.num.parse_f64(tok.trim())) is .Ok(v) { nums.push(v) }
                 }
+                if nums.len() >= 2 { pts.push(Point2 { x: nums[0], y: nums[1] }) }
             }
             geoms.push(.Some(.LineString(pts)))
         } else if kw == "REGION" && toks.len() >= 2 {
             let nrings = (try std.num.parse_u64(toks[1])).ok() ?? 0
             let rings: Vec<Vec<Point2>> = []
             for _r in 0u64..nrings {
-                if i < lines.len() {
-                    let npts = (try std.num.parse_u64(lines[i].trim())).ok() ?? 0
+                if i >= lines.len() { break }
+                let npts = (try std.num.parse_u64(lines[i].trim())).ok() ?? 0
+                i += 1
+                let ring: Vec<Point2> = []
+                for _k in 0u64..npts {
+                    if i >= lines.len() { break }
+                    let pt_l = lines[i].trim()
                     i += 1
-                    let ring: Vec<Point2> = []
-                    for _k in 0u64..npts {
-                        if i < lines.len() {
-                            let pt_l = lines[i].trim()
-                            i += 1
-                            let nums: Vec<f64> = []
-                            for tok in pt_l.split(" ") {
-                                if (try std.num.parse_f64(tok.trim())) is .Ok(v) { nums.push(v) }
-                            }
-                            if nums.len() >= 2 { ring.push(Point2 { x: nums[0], y: nums[1] }) }
-                        }
+                    let nums: Vec<f64> = []
+                    for tok in pt_l.split(" ") {
+                        if (try std.num.parse_f64(tok.trim())) is .Ok(v) { nums.push(v) }
                     }
-                    rings.push(ring)
+                    if nums.len() >= 2 { ring.push(Point2 { x: nums[0], y: nums[1] }) }
                 }
+                rings.push(ring)
             }
             geoms.push(.Some(.Polygon(rings)))
         } else if kw == "NONE" {
@@ -1416,7 +1441,7 @@ pub fn parse_cityjson_layer(text: str, layer_name: str = "cityjson") -> VectorLa
                 if amap.lookup(ak) is .Some(av) { props.insert(ak.clone(), av) }
             }
         }
-        let rings: Vec<Vec<Point2>> = []
+        let polys: Vec<Vec<Vec<Point2>>> = []
         if (try obj.field("geometry")) is .Ok(garr) {
             let cur_g = garr
             if (try cur_g.next_elem()) is .Ok(.Some(g0)) {
@@ -1425,6 +1450,7 @@ pub fn parse_cityjson_layer(text: str, layer_name: str = "cityjson") -> VectorLa
                     while true {
                         let s_opt = cur_s.next_elem() catch { std.json.Bad { .. } => break }
                         let .Some(surf) = s_opt else { break }
+                        let surf_rings: Vec<Vec<Point2>> = []
                         let cur_r = surf
                         while true {
                             let r_opt = cur_r.next_elem() catch { std.json.Bad { .. } => break }
@@ -1437,16 +1463,22 @@ pub fn parse_cityjson_layer(text: str, layer_name: str = "cityjson") -> VectorLa
                                 }
                                 if ring.len() >= 3 {
                                     ring.push(ring[0])
-                                    rings.push(ring)
+                                    surf_rings.push(ring)
                                 }
                             }
+                        }
+                        if surf_rings.len() > 0 {
+                            polys.push(surf_rings)
                         }
                     }
                 }
             }
         }
-        if rings.len() > 0 {
-            features.push(Feature { id: .Some(fid), geometry: .Some(.Polygon(rings)), properties: props })
+        if polys.len() == 1 {
+            features.push(Feature { id: .Some(fid), geometry: .Some(.Polygon(polys[0].clone())), properties: props })
+            fid += 1
+        } else if polys.len() > 1 {
+            features.push(Feature { id: .Some(fid), geometry: .Some(.MultiPolygon(polys)), properties: props })
             fid += 1
         }
     }
@@ -1460,24 +1492,31 @@ pub fn to_cityjson_layer(layer: VectorLayer) -> str {
     for i in 0u64..layer.features.len() {
         let f = layer.features[i]
         let .Some(g) = f.geometry else { continue }
-        let rings: Vec<Vec<Point2>> = match g {
-            .Polygon(rs) => rs.clone()
+        let polys: Vec<Vec<Vec<Point2>>> = match g {
+            .Polygon(rs) => [rs.clone()]
+            .MultiPolygon(ps) => ps.clone()
             _ => continue
         }
         let oid = "obj_${i + 1}"
         let bnd = "["
-        for ri in 0u64..rings.len() {
-            if ri > 0 { bnd.push(",") }
-            bnd.push("[[")
-            let r = rings[ri]
-            let cnt = if r.len() > 1 && pt_eq_eps(r[0], r[r.len() - 1]) { r.len() - 1 } else { r.len() }
-            for k in 0u64..cnt {
-                if k > 0 { bnd.push(",") }
-                let vi = verts.len()
-                verts.push(r[k])
-                bnd.push("$vi")
+        for pi in 0u64..polys.len() {
+            if pi > 0 { bnd.push(",") }
+            bnd.push("[")
+            let rings = polys[pi]
+            for ri in 0u64..rings.len() {
+                if ri > 0 { bnd.push(",") }
+                bnd.push("[")
+                let r = rings[ri]
+                let cnt = if r.len() > 1 && pt_eq_eps(r[0], r[r.len() - 1]) { r.len() - 1 } else { r.len() }
+                for k in 0u64..cnt {
+                    if k > 0 { bnd.push(",") }
+                    let vi = verts.len()
+                    verts.push(r[k])
+                    bnd.push("$vi")
+                }
+                bnd.push("]")
             }
-            bnd.push("]]")
+            bnd.push("]")
         }
         bnd.push("]")
         objs.push("\"$oid\":{\"type\":\"Building\",\"attributes\":${fmt_props_json(f.properties)},\"geometry\":[{\"type\":\"MultiSurface\",\"lod\":\"1\",\"boundaries\":$bnd}]}")
@@ -1756,15 +1795,23 @@ pub fn to_xlsx_bytes(layer: VectorLayer) -> Vec<u8> fails { TerrioError } {
     arch.to_bytes()
 }
 
-priv fn xlsx_col_index(cell_ref: str) -> u64 {
+priv const XLSX_MAX_COLS: u64 = 16_384
+
+priv fn xlsx_col_index(cell_ref: str) -> u64 fails { TerrioError } {
     let idx: u64 = 0
     for i in 0u64..cell_ref.len() {
         let ch = cell_ref.byte(i)
         if ch >= 'A' && ch <= 'Z' {
+            if idx > XLSX_MAX_COLS {
+                fail TerrioError.Format { message: "XLSX cell column reference `$cell_ref` exceeds Excel limit (16384)" }
+            }
             idx = idx * 26 + (ch - 'A').to_u64() + 1
         } else {
             break
         }
+    }
+    if idx > XLSX_MAX_COLS {
+        fail TerrioError.Format { message: "XLSX cell column reference `$cell_ref` exceeds Excel limit (16384)" }
     }
     if idx > 0 { idx - 1 } else { 0 }
 }
@@ -1797,32 +1844,52 @@ pub fn parse_xlsx_bytes(raw: [u8], layer_name: str = "xlsx") -> VectorLayer fail
         std.Malformed { .. } => fail TerrioError.Format { message: "XLSX sheet1.xml is not valid UTF-8" }
     }
 
-    // Parse all `<row>...</row>` elements
+    // Parse all `<row>...</row>` and self-closing `<row .../>` elements
     let rows: Vec<Vec<str>> = []
     let rp: u64 = 0
     while rp < sheet_txt.len() {
         let rs_opt: Option<u64> = try sheet_txt.find_from("<row", rp)
         let .Some(rs) = rs_opt else { break }
-        let re_opt: Option<u64> = try sheet_txt.find_from("</row>", rs)
+        let rgt = sheet_txt.find_from(">", rs) catch { NotFound => break }
+        if rgt > rs && sheet_txt.byte(rgt - 1) == '/' {
+            rows.push([])
+            rp = rgt + 1
+            continue
+        }
+        let re_opt: Option<u64> = try sheet_txt.find_from("</row>", rgt)
         let .Some(re) = re_opt else { break }
         let rv: view str = sheet_txt[rs..re]
         let rblk = rv.to_owned()
         let cells: Vec<str> = []
         let cp: u64 = 0
         while cp < rblk.len() {
-            let cs_opt: Option<u64> = try rblk.find_from("<c ", cp)
+            let cs_opt: Option<u64> = try rblk.find_from("<c", cp)
             let .Some(cs) = cs_opt else { break }
+            if cs + 2 >= rblk.len() { break }
+            let after_c = rblk.byte(cs + 2)
+            if after_c != ' ' && after_c != '>' && after_c != '/' {
+                cp = cs + 2
+                continue
+            }
             let cgt = rblk.find_from(">", cs) catch { NotFound => break }
-            let ce = rblk.find_from("</c>", cgt) catch { NotFound => break }
             let ctag_v: view str = rblk[cs..(cgt + 1)]
             let ctag = ctag_v.to_owned()
-            let cbody_v: view str = rblk[(cgt + 1)..ce]
-            let cbody = cbody_v.to_owned()
-            let cidx = if vd_xml_attr(ctag, "r") is .Some(cr) { xlsx_col_index(cr) } else { cells.len() }
+            let cidx = if vd_xml_attr(ctag, "r") is .Some(cr) { xlsx_col_index(cr)? } else { cells.len() }
+            if cidx >= XLSX_MAX_COLS {
+                fail TerrioError.Format { message: "XLSX column index $cidx exceeds limit" }
+            }
             if cells.len() <= cidx {
                 cells.reserve(cidx + 1 - cells.len())
                 while cells.len() <= cidx { cells.push("") }
             }
+            if cgt > cs && rblk.byte(cgt - 1) == '/' {
+                cells[cidx] = ""
+                cp = cgt + 1
+                continue
+            }
+            let ce = rblk.find_from("</c>", cgt) catch { NotFound => break }
+            let cbody_v: view str = rblk[(cgt + 1)..ce]
+            let cbody = cbody_v.to_owned()
             let ctype = vd_xml_attr(ctag, "t") ?? ""
             let val = if ctype == "inlineStr" {
                 vd_xml_body(cbody, "t") ?? ""

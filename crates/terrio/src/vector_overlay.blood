@@ -265,7 +265,9 @@ pub fn multipoly_boolean(
         next_he[e] = list[prev_idx]
     }
 
-    // Step 4: trace all minimal faces and classify each bounded (CCW, area > 0) face
+    // Step 4: trace all minimal cycles (both CCW outer boundaries and CW hole/exterior boundaries)
+    // and sample a point strictly inside the face immediately to the LEFT of each cycle's longest edge
+    // using a ray-intersection distance bound against all other edges in the planar subdivision.
     let visited: Vec<bool> = Vec.filled(n_he, false)
     let selected_he: Vec<bool> = Vec.filled(n_he, false)
 
@@ -285,9 +287,61 @@ pub fn multipoly_boolean(
         if ring_pts.len() < 3 { continue }
         ring_pts.push(ring_pts[0])
         let area = ring_signed_area_ov(ring_pts)
-        if area <= 1e-10 { continue } // Unbounded exterior face or degenerate slit
+        if std.f64.abs(area) <= 1e-10 { continue } // Degenerate slit
 
-        let sample = interior_sample_point(ring_pts)
+        // Pick longest directed edge of cycle to cast left-normal face probe ray
+        let best_e = cycle[0]
+        let best_len2 = -1.0
+        for ce in cycle {
+            let p0 = verts[he_from[ce]]
+            let p1 = verts[he_to[ce]]
+            let l2 = (p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y)
+            if l2 > best_len2 {
+                best_len2 = l2
+                best_e = ce
+            }
+        }
+        if best_len2 <= 1e-18 { continue }
+        let ep0 = verts[he_from[best_e]]
+        let ep1 = verts[he_to[best_e]]
+        let elen = std.f64.sqrt(best_len2)
+        let mx = 0.5 * (ep0.x + ep1.x)
+        let my = 0.5 * (ep0.y + ep1.y)
+        let nx = -(ep1.y - ep0.y) / elen
+        let ny = (ep1.x - ep0.x) / elen
+
+        // Find smallest positive ray hit distance to any other undirected edge in the arrangement
+        let t_min = std.f64.INFINITY
+        let skip_pair = best_e / 2
+        let n_undir = n_he / 2
+        for ui in 0u64..n_undir {
+            if ui == skip_pair { continue }
+            let e_idx = ui * 2
+            let q0 = verts[he_from[e_idx]]
+            let q1 = verts[he_to[e_idx]]
+            let dx = q1.x - q0.x
+            let dy = q1.y - q0.y
+            let denom = nx * dy - ny * dx
+            if std.f64.abs(denom) > 1e-12 {
+                let qpx = q0.x - mx
+                let qpy = q0.y - my
+                let t = (qpx * dy - qpy * dx) / denom
+                let s = (qpx * ny - qpy * nx) / denom
+                if t > 1e-11 && s >= -1e-9 && s <= 1.0 + 1e-9 && t < t_min {
+                    t_min = t
+                }
+            } else {
+                let perp = std.f64.abs((q0.x - mx) * (-ny) + (q0.y - my) * nx)
+                if perp <= 1e-9 {
+                    let t0 = (q0.x - mx) * nx + (q0.y - my) * ny
+                    let t1 = (q1.x - mx) * nx + (q1.y - my) * ny
+                    if t0 > 1e-11 && t0 < t_min { t_min = t0 }
+                    if t1 > 1e-11 && t1 < t_min { t_min = t1 }
+                }
+            }
+        }
+        let step = if std.f64.is_finite(t_min) { 0.5 * t_min } else { 1.0 }
+        let sample = Point2 { x: mx + nx * step, y: my + ny * step }
         let in_a = point_in_multipoly_ov(sample, a)
         let in_b = point_in_multipoly_ov(sample, b)
         let keep = match op {
@@ -303,18 +357,17 @@ pub fn multipoly_boolean(
     }
 
     // Step 5: dissolve internal shared edges (keep only half-edges whose twin is NOT selected)
-    let bnd_adj: Vec<Vec<u64>> = Vec.with_capacity(verts.len())
-    for _ in 0u64..verts.len() { bnd_adj.push([]) }
+    let is_bnd: Vec<bool> = Vec.filled(n_he, false)
     let bnd_edges: Vec<u64> = []
     for e in 0u64..n_he {
         if selected_he[e] && !selected_he[e ^ 1] {
-            bnd_adj[he_from[e]].push(e)
+            is_bnd[e] = true
             bnd_edges.push(e)
         }
     }
     if bnd_edges.len() == 0 { return [] }
 
-    // Trace dissolved boundary loops into outer rings (area > 0) and hole rings (area < 0)
+    // Trace dissolved boundary loops using planar angular predecessor order around pinch vertices
     let used_bnd: Vec<bool> = Vec.filled(n_he, false)
     let outers: Vec<Vec<Point2>> = []
     let holes: Vec<Vec<Point2>> = []
@@ -331,9 +384,17 @@ pub fn multipoly_boolean(
             ring.push(verts[he_from[cur]])
             let nv = he_to[cur]
             if nv == start_v { break }
+            let list = out_edges[nv]
+            let twin = cur ^ 1
+            let tpos: u64 = 0
+            for idx in 0u64..list.len() {
+                if list[idx] == twin { tpos = idx; break }
+            }
             let next_opt: Option<u64> = .None
-            for cand in bnd_adj[nv] {
-                if !used_bnd[cand] {
+            for step_i in 1u64..=list.len() {
+                let idx = (tpos + list.len() - step_i) % list.len()
+                let cand = list[idx]
+                if is_bnd[cand] && !used_bnd[cand] {
                     next_opt = .Some(cand)
                     break
                 }
@@ -350,20 +411,19 @@ pub fn multipoly_boolean(
         }
     }
 
-    // Assign each hole to the smallest outer ring containing it
+    // Assign each hole to the smallest outer ring strictly larger than the hole that contains it
     let polys: Vec<Vec<Vec<Point2>>> = Vec.with_capacity(outers.len())
     for o in outers { polys.push([o.clone()]) }
     for hole in holes {
+        let hole_area = std.f64.abs(ring_signed_area_ov(hole))
         let hp = interior_sample_point(hole)
         let best_i: Option<u64> = .None
         let best_area = std.f64.INFINITY
         for oi in 0u64..polys.len() {
-            if point_in_ring_ov(hp, polys[oi][0]) {
-                let oa = std.f64.abs(ring_signed_area_ov(polys[oi][0]))
-                if oa < best_area {
-                    best_area = oa
-                    best_i = .Some(oi)
-                }
+            let oa = std.f64.abs(ring_signed_area_ov(polys[oi][0]))
+            if oa > hole_area + 1e-10 && point_in_ring_ov(hp, polys[oi][0]) && oa < best_area {
+                best_area = oa
+                best_i = .Some(oi)
             }
         }
         if best_i is .Some(oi) {
@@ -610,17 +670,61 @@ priv fn geom_intersects(a: Geometry, b: Geometry) -> bool {
     }
 }
 
+priv fn linestring_in_multipoly(pts: Vec<Point2>, ops: Vec<Vec<Vec<Point2>>>) -> bool {
+    if pts.len() == 0 { return false }
+    for p in pts {
+        if !point_in_multipoly_ov(p, ops) { return false }
+    }
+    let boundary_segs: Vec<(Point2, Point2)> = []
+    for p in ops { collect_ring_segments(p, mut boundary_segs) }
+    for i in 1u64..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let mid = Point2 { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y) }
+        if !point_in_multipoly_ov(mid, ops) { return false }
+        for (s0, s1) in boundary_segs {
+            if seg_param_intersection(a, b, s0, s1) is .Some((t, u)) {
+                if t > 1e-9 && t < 1.0 - 1e-9 && u > 1e-9 && u < 1.0 - 1e-9 {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
 priv fn geom_contains(outer: Geometry, inner: Geometry) -> bool {
     let ops = geom_to_multipoly(outer)
     if ops.len() == 0 { return false }
     match inner {
         .Point(p) => point_in_multipoly_ov(p, ops)
-        _ => {
-            if Geometry.centroid(inner) is .Some(cp) {
-                point_in_multipoly_ov(cp, ops) && multipoly_boolean(geom_to_multipoly(inner), ops, .Difference).len() == 0
-            } else {
-                false
+        .MultiPoint(pts) => {
+            if pts.len() == 0 { return false }
+            for p in pts {
+                if !point_in_multipoly_ov(p, ops) { return false }
             }
+            true
+        }
+        .LineString(pts) => linestring_in_multipoly(pts, ops)
+        .MultiLineString(lines) => {
+            if lines.len() == 0 { return false }
+            for l in lines {
+                if !linestring_in_multipoly(l, ops) { return false }
+            }
+            true
+        }
+        .Polygon(_) | .MultiPolygon(_) => {
+            let ips = geom_to_multipoly(inner)
+            ips.len() > 0
+                && multipoly_boolean(ips, ops, .Difference).len() == 0
+                && multipoly_boolean(ips, ops, .Intersection).len() > 0
+        }
+        .GeometryCollection(children) => {
+            if children.len() == 0 { return false }
+            for ch in children {
+                if !geom_contains(outer, ch) { return false }
+            }
+            true
         }
     }
 }
