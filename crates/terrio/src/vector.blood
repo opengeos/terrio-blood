@@ -740,6 +740,44 @@ priv fn push_arc(mut ring: Vec<Point2>, center: Point2, radius: f64, a0: f64, a1
     }
 }
 
+priv fn push_offset_join(
+    mut ring: Vec<Point2>,
+    p: Point2,
+    n1x: f64,
+    n1y: f64,
+    n2x: f64,
+    n2y: f64,
+    dist: f64,
+    quad_segs: u64,
+    outer_cross_sign: f64,
+) {
+    let cross = n1x * n2y - n1y * n2x
+    if cross * outer_cross_sign > 1e-12 {
+        // Convex side of the bend: insert a smooth round join arc
+        let a0 = std.f64.atan2(n1y, n1x)
+        let a1 = std.f64.atan2(n2y, n2x)
+        push_arc(mut ring, p, dist, a0, a1, quad_segs)
+    } else {
+        // Concave (inner) side of the bend: compute clamped miter intersection so offset segments meet cleanly
+        let bx = n1x + n2x
+        let by = n1y + n2y
+        let blen = std.f64.hypot(bx, by)
+        let pt = if blen <= 1e-12 {
+            Point2 { x: p.x + dist * n1x, y: p.y + dist * n1y }
+        } else {
+            let ux = bx / blen
+            let uy = by / blen
+            let denom = ux * n1x + uy * n1y
+            let miter = if std.f64.abs(denom) > 0.25 { dist / denom } else { dist * 2.0 }
+            let clamped = std.f64.clamp(miter, -2.0 * dist, 2.0 * dist)
+            Point2 { x: p.x + clamped * ux, y: p.y + clamped * uy }
+        }
+        if ring.len() == 0 || !pts_close(ring[ring.len() - 1], pt) {
+            ring.push(pt)
+        }
+    }
+}
+
 priv fn buffer_polyline(pts: Vec<Point2>, dist: f64, quad_segs: u64) -> Option<Vec<Vec<Point2>>> {
     if dist <= 0.0 || pts.len() == 0 { return .None }
     // Deduplicate consecutive identical points
@@ -765,13 +803,13 @@ priv fn buffer_polyline(pts: Vec<Point2>, dist: f64, quad_segs: u64) -> Option<V
     }
     let ring: Vec<Point2> = []
     let cap_steps = quad_segs * 2
-    // Forward left side
-    for i in 0u64..m {
-        let a = Point2 { x: clean[i].x + dist * nx[i], y: clean[i].y + dist * ny[i] }
-        let b = Point2 { x: clean[i + 1].x + dist * nx[i], y: clean[i + 1].y + dist * ny[i] }
-        if ring.len() == 0 || !pts_close(ring[ring.len() - 1], a) { ring.push(a) }
-        if !pts_close(ring[ring.len() - 1], b) { ring.push(b) }
+    // Forward left side: start offset, interior joins, end offset
+    ring.push(Point2 { x: clean[0].x + dist * nx[0], y: clean[0].y + dist * ny[0] })
+    for i in 1u64..m {
+        push_offset_join(mut ring, clean[i], nx[i - 1], ny[i - 1], nx[i], ny[i], dist, quad_segs, -1.0)
     }
+    let end_left = Point2 { x: clean[m].x + dist * nx[m - 1], y: clean[m].y + dist * ny[m - 1] }
+    if !pts_close(ring[ring.len() - 1], end_left) { ring.push(end_left) }
     // End semicircle cap from left normal to right normal (-n)
     let end_a0 = std.f64.atan2(ny[m - 1], nx[m - 1])
     let end_a1 = end_a0 - std.f64.PI
@@ -782,15 +820,16 @@ priv fn buffer_polyline(pts: Vec<Point2>, dist: f64, quad_segs: u64) -> Option<V
             y: clean[m].y + dist * std.f64.sin(ang)
         })
     }
-    // Backward right side
-    let ri = m
+    // Backward right side: end offset, interior joins, start offset
+    let end_right = Point2 { x: clean[m].x - dist * nx[m - 1], y: clean[m].y - dist * ny[m - 1] }
+    if !pts_close(ring[ring.len() - 1], end_right) { ring.push(end_right) }
+    let ri = m - 1
     while ri > 0 {
+        push_offset_join(mut ring, clean[ri], -nx[ri], -ny[ri], -nx[ri - 1], -ny[ri - 1], dist, quad_segs, -1.0)
         ri -= 1
-        let a = Point2 { x: clean[ri + 1].x - dist * nx[ri], y: clean[ri + 1].y - dist * ny[ri] }
-        let b = Point2 { x: clean[ri].x - dist * nx[ri], y: clean[ri].y - dist * ny[ri] }
-        if !pts_close(ring[ring.len() - 1], a) { ring.push(a) }
-        if !pts_close(ring[ring.len() - 1], b) { ring.push(b) }
     }
+    let st_right = Point2 { x: clean[0].x - dist * nx[0], y: clean[0].y - dist * ny[0] }
+    if !pts_close(ring[ring.len() - 1], st_right) { ring.push(st_right) }
     // Start semicircle cap from right normal (-n0) back to left normal (+n0)
     let st_a0 = std.f64.atan2(-ny[0], -nx[0])
     let st_a1 = st_a0 - std.f64.PI

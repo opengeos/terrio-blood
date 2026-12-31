@@ -440,10 +440,13 @@ priv fn decode_column_chunk_cells(
     if start > file.len() || clen > file.len() - start {
         fail TerrioError.Format { message: "GeoParquet column chunk out of bounds" }
     }
+    if leaf.repetition == .Repeated {
+        fail TerrioError.Unsupported { feature: "GeoParquet REPEATED column `${leaf.name}`" }
+    }
     let chunk = file[start..(start + clen)]
     let pos: u64 = 0
     let dict: Vec<PqCell> = []
-    let cells: Vec<PqCell> = Vec.with_capacity(rg_rows)
+    let cells: Vec<PqCell> = Vec.with_capacity(std.num.min(rg_rows, 4096))
     let is_opt = leaf.repetition == .Optional
 
     while cells.len() < rg_rows && pos < chunk.len() {
@@ -627,7 +630,7 @@ priv fn json_esc_str(s: str) -> str {
     out
 }
 
-priv fn build_geo_meta_json(layer: VectorLayer) -> str {
+priv fn build_geo_meta_json(layer: VectorLayer, primary_col: str) -> str {
     let gtypes: Set<str> = Set.new()
     for feat in layer.features {
         if feat.geometry is .Some(g) {
@@ -675,7 +678,8 @@ priv fn build_geo_meta_json(layer: VectorLayer) -> str {
         crs_part = ",\"crs\":null"
     }
 
-    "{\"version\":\"1.1.0\",\"primary_column\":\"geometry\",\"columns\":{\"geometry\":{\"encoding\":\"WKB\",\"geometry_types\":$gt_json$bbox_part$crs_part}}}"
+    let pcol_q = json_esc_str(primary_col)
+    "{\"version\":\"1.1.0\",\"primary_column\":$pcol_q,\"columns\":{$pcol_q:{\"encoding\":\"WKB\",\"geometry_types\":$gt_json$bbox_part$crs_part}}}"
 }
 
 // -----------------------------------------------------------------------------
@@ -794,7 +798,6 @@ pub fn to_geoparquet_bytes(layer: VectorLayer) -> Vec<u8> fails { TerrioError } 
 
     for feat in layer.features {
         for k in feat.properties.keys_view() {
-            if k == "geometry" { continue }
             let val = match feat.properties.get_view(k) {
                 .Some(vv) => vv.to_owned()
                 .None => FieldValue.Null
@@ -837,8 +840,14 @@ pub fn to_geoparquet_bytes(layer: VectorLayer) -> Vec<u8> fails { TerrioError } 
         }
     }
 
+    // Choose a non-colliding primary geometry column name if a user property is named `geometry`
+    let geom_col_name = "geometry"
+    while col_idx_map.get_view(geom_col_name) is .Some(_) {
+        geom_col_name = "_$geom_col_name"
+    }
+
     let schema: Vec<parquet.Field> = [
-        parquet.Field { name: "geometry", column_type: .Binary, nullable: true }
+        parquet.Field { name: geom_col_name.clone(), column_type: .Binary, nullable: true }
     ]
     for ci in 0u64..col_names.len() {
         let resolved: ColKind = col_kinds[ci] ?? .Text
@@ -858,7 +867,7 @@ pub fn to_geoparquet_bytes(layer: VectorLayer) -> Vec<u8> fails { TerrioError } 
     w.set_created_by(.Some("terrio-blood ${VERSION}")) catch {
         e => fail TerrioError.Format { message: "GeoParquet created_by metadata failed: $e" }
     }
-    w.push_metadata("geo", .Some(build_geo_meta_json(layer))) catch {
+    w.push_metadata("geo", .Some(build_geo_meta_json(layer, geom_col_name))) catch {
         e => fail TerrioError.Format { message: "GeoParquet metadata failed: $e" }
     }
 

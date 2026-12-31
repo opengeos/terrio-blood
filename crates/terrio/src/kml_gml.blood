@@ -27,6 +27,27 @@ priv fn xml_local_str(t: xml.Token, buf: [u8]) -> str fails { TerrioError } {
     }
 }
 
+/// Parse an XML attribute/property text into `FieldValue` without corrupting leading-zero identifiers
+/// (such as ZIP codes like `02138`) or non-finite strings (`NaN`, `inf`).
+priv fn parse_xml_field_value(v: str) -> FieldValue {
+    if v.is_empty() {
+        return .Null
+    }
+    let has_leading_zero = (v.len() > 1 && v.byte(0) == '0' && v.byte(1) >= '0' && v.byte(1) <= '9')
+        || (v.len() > 2 && (v.byte(0) == '-' || v.byte(0) == '+') && v.byte(1) == '0' && v.byte(2) >= '0' && v.byte(2) <= '9')
+    if has_leading_zero {
+        return .Text(v.clone())
+    }
+    let iv_opt: Option<i64> = try std.num.parse_i64(v)
+    if iv_opt is .Some(iv) {
+        return .Int(iv)
+    }
+    if (try std.num.parse_f64(v)) is .Ok(nv) && std.f64.is_finite(nv) {
+        return .Float(nv)
+    }
+    .Text(v.clone())
+}
+
 priv fn parse_kml_coords(raw: str) -> Vec<Point2> fails { TerrioError } {
     let pts: Vec<Point2> = []
     // Split on ASCII whitespace
@@ -188,14 +209,7 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             } else if (tag == "value" && capture_tag == "value") || (tag == "SimpleData" && capture_tag == "SimpleData") {
                                 let v = cur_text.trim()
                                 if !cur_data_name.is_empty() {
-                                    let iv_opt: Option<i64> = try std.num.parse_i64(v)
-                                    let fv: FieldValue = if iv_opt is .Some(iv) {
-                                        .Int(iv)
-                                    } else if (try std.num.parse_f64(v)) is .Ok(nv) {
-                                        .Float(nv)
-                                    } else {
-                                        .Text(v)
-                                    }
+                                    let fv = parse_xml_field_value(v)
                                     props.insert(cur_data_name.clone(), move fv)
                                 }
                                 capture_tag = ""
@@ -365,9 +379,16 @@ priv fn gml_srs_is_lat_lon(srs: Option<str>) -> bool {
     if up.contains("CRS84") || up.contains("CRS:84") {
         return false
     }
-    up == "URN:OGC:DEF:CRS:EPSG::4326"
+    if up == "URN:OGC:DEF:CRS:EPSG::4326"
         || up == "HTTP://WWW.OPENGIS.NET/DEF/CRS/EPSG/0/4326"
         || up == "EPSG:4326"
+    {
+        return true
+    }
+    if (try parse_crs(raw)) is .Ok(c) {
+        return c.is_geographic && c.north_east_axes
+    }
+    false
 }
 
 priv fn parse_gml_pos_list(raw: str, dim: u64, swap_xy: bool) -> Vec<Point2> fails { TerrioError } {
@@ -539,16 +560,7 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                                 capture_coord = false
                             } else if !capture_prop.is_empty() && tag == capture_prop {
                                 let v = cur_text.trim()
-                                let iv_opt: Option<i64> = try std.num.parse_i64(v)
-                                let fv: FieldValue = if v.is_empty() {
-                                    .Null
-                                } else if iv_opt is .Some(iv) {
-                                    .Int(iv)
-                                } else if (try std.num.parse_f64(v)) is .Ok(nv) {
-                                    .Float(nv)
-                                } else {
-                                    .Text(v)
-                                }
+                                let fv = parse_xml_field_value(v)
                                 props.insert(capture_prop.clone(), move fv)
                                 capture_prop = ""
                             } else if tag == "Polygon" {

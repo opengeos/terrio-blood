@@ -469,6 +469,16 @@ test "geometric clipping (Liang-Barsky + Sutherland-Hodgman) and planar buffer" 
     let .Some(lbuf) = Geometry.buffer(seg, 1.0, 8)? else { assert false; return }
     assert_near(Geometry.area(lbuf), 20.0 + std.f64.PI, 0.2)
 
+    // Bent L-shaped polyline (0,0)-(10,0)-(10,10), radius 1 -> area = 20*2 - 1 + pi = 39 + pi (outer quarter-circle + inner miter)
+    let bend = Geometry.LineString([
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 10.0, y: 0.0 },
+        Point2 { x: 10.0, y: 10.0 },
+    ])
+    let .Some(bbuf) = Geometry.buffer(bend, 1.0, 8)? else { assert false; return }
+    // Exact area of unit-radius buffer of L-shape (10 + 10): 2*10 + 2*10 - 1 (inner corner overlap) + pi (two end caps + outer 90 deg join -> wait: 2*10 + 2*10 - 1 + (3/4 + 1/4)? Wait: two semicircles = pi, outer 90-deg join = pi/4, inner miter removes 1 -> 39 + 1.25*pi ~ 42.93)
+    assert_near(Geometry.area(bbuf), 39.0 + 1.25 * std.f64.PI, 0.3)
+
     // Positive polygon buffer on 10x10 square by +1 -> area ~ 100 + 40 + pi
     let .Some(p_exp) = Geometry.buffer(sq, 1.0, 8)? else { assert false; return }
     assert_near(Geometry.area(p_exp), 140.0 + std.f64.PI, 0.2)
@@ -629,9 +639,10 @@ test "GeoParquet, FlatGeobuf, KML, and GML round-trip with attributes and CRS" {
         assert false
     }
 
-    // KML attribute name with `&` round-trips cleanly (xml.Attribute.value decodes entities)
+    // KML attribute name with `&` and leading-zero ZIP code round-trip cleanly
     let amp_props: Map<str, FieldValue> = Map.new()
     amp_props.insert("A&B", .Text("v1"))
+    amp_props.insert("zip", .Text("02138"))
     let amp_layer = VectorLayer {
         name: "amp"
         crs_spec: .Some("EPSG:4326")
@@ -639,4 +650,5 @@ test "GeoParquet, FlatGeobuf, KML, and GML round-trip with attributes and CRS" {
     }
     let amp_rt = parse_kml_layer(to_kml_layer(amp_layer), "amp")?
     assert amp_rt.features[0].properties.get_view("A&B") is .Some(av) && FieldValue.to_text(av.to_owned()) == "v1"
+    assert amp_rt.features[0].properties.get_view("zip") is .Some(zv) && FieldValue.to_text(zv.to_owned()) == "02138"
 }

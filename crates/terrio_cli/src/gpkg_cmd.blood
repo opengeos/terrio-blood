@@ -126,7 +126,7 @@ pub fn parse_geopackage_bytes(raw: [u8], layer_name: str) -> terrio.VectorLayer 
     let geom_col = "geom"
     let srs_id: i64 = 4326
 
-    let gcols = db.query("SELECT table_name, column_name, srs_id FROM gpkg_geometry_columns LIMIT 1") catch {
+    let gcols = db.query("SELECT table_name, column_name, srs_id FROM gpkg_geometry_columns ORDER BY table_name LIMIT 1") catch {
         e => fail terrio.TerrioError.Format { message: "GeoPackage missing gpkg_geometry_columns: $e" }
     }
     if gcols.len() == 0 {
