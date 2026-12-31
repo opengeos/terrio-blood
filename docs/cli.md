@@ -11,9 +11,10 @@ Commands:
   crs ...                     Transform coordinates/bounds, inspect, identify, or export CRS
   info <PATH>                 Inspect raster, vector, LAS, or Zarr metadata, CRS, bounds, and COG status
   stats <PATH>                Compute per-band raster statistics
-  convert <SRC> <DST>         Convert raster (GeoTIFF/COG) or vector (GeoJSON/Shapefile/CSV)
+  convert <SRC> <DST>         Convert raster (GeoTIFF/COG, `--overviews N`) or vector (GeoJSON/Shapefile/CSV)
   clip <SRC> <DST>            Clip raster or bbox-filter vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
-  warp <SRC> <DST>            Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`)
+  warp <SRC> <DST>            Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`, `--cog`)
+  mosaic <IN...> -o <OUT>     Mosaic multiple GeoTIFFs (`--to <CRS>`, `--resampling`, `--cog`)
   reproject <SRC> <DST>       Reproject vector layer (`--to <CRS>`)
   filter <SRC> <DST>          Filter vector features (`--where KEY=VALUE`)
   cog validate <PATH>         Validate Cloud-Optimized GeoTIFF layout

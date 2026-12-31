@@ -177,6 +177,19 @@ pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs }
             }
             opts = terrio.GeoTiffWriteOptions { compression: comp, ..opts }
             i += 2
+        } else if a == "--overviews" && i + 1 < args.len() {
+            let ov = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("error: invalid --overviews level count `${args[i + 1]}`")
+                    return 2
+                }
+            }
+            if ov > 8 {
+                std.sys.Stdio.eprintln("error: --overviews must be between 0 and 8, got $ov")
+                return 2
+            }
+            opts = terrio.GeoTiffWriteOptions { overview_levels: ov.to_u8(), ..opts }
+            i += 2
         } else if a == "--tile-size" && i + 1 < args.len() {
             let ts = std.num.parse_u64(args[i + 1]) catch {
                 std.Malformed { .. } | std.Overflow { .. } => {
@@ -251,11 +264,25 @@ pub fn run_clip_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     write_out(res)
 }
 
+priv fn parse_resampling_arg(raw: str) -> terrio.Resampling fails { terrio.TerrioError } {
+    let m = std.text.ascii_lower_str(raw)
+    match m {
+        "nearest" => .Nearest
+        "bilinear" => .Bilinear
+        "cubic" => .Cubic
+        "average" => .Average
+        _ => fail terrio.TerrioError.InvalidArgument {
+            message: "unsupported resampling `$m` (use nearest, bilinear, cubic, or average)"
+        }
+    }
+}
+
 pub fn run_warp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let dst_crs: Option<str> = .None
     let w: u64 = 0
     let h: u64 = 0
     let method: terrio.Resampling = .Bilinear
+    let wopts = terrio.GeoTiffWriteOptions.default()
     let pos: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
@@ -263,6 +290,9 @@ pub fn run_warp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         if a == "--to" && i + 1 < args.len() {
             dst_crs = .Some(args[i + 1].clone())
             i += 2
+        } else if a == "--cog" {
+            wopts = terrio.GeoTiffWriteOptions { cog: true, tiled: true, ..wopts }
+            i += 1
         } else if a == "--width" && i + 1 < args.len() {
             w = std.num.parse_u64(args[i + 1]) catch {
                 std.Malformed { .. } | std.Overflow { .. } => {
@@ -280,12 +310,9 @@ pub fn run_warp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             }
             i += 2
         } else if a == "--resampling" && i + 1 < args.len() {
-            let m = std.text.ascii_lower_str(args[i + 1])
-            method = match m {
-                "nearest" => .Nearest
-                "bilinear" => .Bilinear
-                _ => {
-                    std.sys.Stdio.eprintln("error: unsupported resampling `$m` (use nearest or bilinear)")
+            method = parse_resampling_arg(args[i + 1]) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: $e")
                     return 2
                 }
             }
@@ -296,7 +323,7 @@ pub fn run_warp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
     }
     let .Some(target) = dst_crs else {
-        std.sys.Stdio.eprintln("error: usage `terrio warp <SRC> <DST> --to <CRS> [--width W] [--height H] [--resampling nearest|bilinear]`")
+        std.sys.Stdio.eprintln("error: usage `terrio warp <SRC> <DST> --to <CRS> [--width W] [--height H] [--resampling nearest|bilinear|cubic|average] [--cog]`")
         return 2
     }
     if pos.len() != 2 {
@@ -306,8 +333,64 @@ pub fn run_warp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let res = try {
         let buf = terrio.read_geotiff_file(pos[0])?
         let warped = terrio.warp_raster(buf, target, w, h, method)?
-        terrio.write_geotiff_file(pos[1], warped, terrio.GeoTiffWriteOptions.default())?
+        terrio.write_geotiff_file(pos[1], warped, wopts)?
         "Warped to ${pos[1]} (${warped.width}x${warped.height}, $target)\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+pub fn run_mosaic_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let out_opt: Option<str> = .None
+    let dst_crs: Option<str> = .None
+    let method: terrio.Resampling = .Nearest
+    let wopts = terrio.GeoTiffWriteOptions.default()
+    let inputs: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--to" && i + 1 < args.len() {
+            dst_crs = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--cog" {
+            wopts = terrio.GeoTiffWriteOptions { cog: true, tiled: true, ..wopts }
+            i += 1
+        } else if a == "--resampling" && i + 1 < args.len() {
+            method = parse_resampling_arg(args[i + 1]) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: $e")
+                    return 2
+                }
+            }
+            i += 2
+        } else {
+            inputs.push(a.clone())
+            i += 1
+        }
+    }
+    let .Some(dst_path) = out_opt else {
+        std.sys.Stdio.eprintln("error: usage `terrio mosaic <IN1> <IN2> ... -o <OUT.tif> [--to <CRS>] [--resampling nearest|bilinear|cubic|average] [--cog]`")
+        return 2
+    }
+    if inputs.len() == 0 {
+        std.sys.Stdio.eprintln("error: `terrio mosaic` requires at least one input GeoTIFF")
+        return 2
+    }
+    let res = try {
+        let bufs: Vec<terrio.RasterBuffer> = Vec.with_capacity(inputs.len())
+        for p in inputs {
+            bufs.push(terrio.read_geotiff_file(p)?)
+        }
+        let merged = terrio.mosaic_rasters(bufs, dst_crs, method)?
+        terrio.write_geotiff_file(dst_path, merged, wopts)?
+        "Mosaicked ${inputs.len()} rasters to $dst_path (${merged.width}x${merged.height}, ${merged.band_count} bands)\n"
     } catch {
         e => {
             std.sys.Stdio.eprintln("error: $e")

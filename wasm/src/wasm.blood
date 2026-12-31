@@ -259,6 +259,7 @@ test "detect_magic4, EPSG transform, WKT, GeoTIFF, and GeoJSON WASM exports" {
         transform: terrio.GeoTransform.north_up(100.0, 200.0, 2.0, 2.0)?
         crs_spec: .Some("EPSG:3857")
         nodata: .None
+        mask: .None
         data: vals
     }
     let tif_bytes = terrio.write_geotiff_bytes(rbuf, terrio.GeoTiffWriteOptions.cog_deflate())?

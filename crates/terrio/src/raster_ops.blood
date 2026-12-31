@@ -1,15 +1,18 @@
-// Raster operations: band statistics, window & bounds clipping, resampling, and CRS warping.
+// Raster operations: band statistics, window & bounds clipping, resampling
+// (nearest, bilinear, cubic, average), overviews, CRS warping, and mosaicking.
 
 namespace terrio
 
-/// Resampling kernel for raster resizing and reprojection warps.
+/// Resampling kernel for raster resizing, overview generation, warping, and mosaicking.
 @derive(Copy, Show, Eq)
 pub enum Resampling {
     Nearest
     Bilinear
+    Cubic
+    Average
 }
 
-/// Summary statistics for one raster band (excluding nodata and non-finite pixels).
+/// Summary statistics for one raster band (excluding nodata, masked, and non-finite pixels).
 @derive(Copy, Show)
 pub struct BandStats {
     pub min: f64
@@ -33,6 +36,15 @@ priv fn is_nodata(v: f64, nodata: Option<f64>) -> bool {
     false
 }
 
+priv fn is_pixel_masked(buf: RasterBuffer, idx: u64) -> bool {
+    if buf.mask is .Some(m) {
+        if idx < m.len() {
+            return m[idx] == 0
+        }
+    }
+    false
+}
+
 /// Compute world bounding box of a `RasterBuffer`.
 pub fn RasterBuffer.bounds(buf: RasterBuffer) -> Bounds2 {
     GeoTransform.raster_bounds(buf.transform, buf.width, buf.height)
@@ -52,7 +64,7 @@ pub fn compute_band_stats(buf: RasterBuffer, band: u64) -> BandStats fails { Ter
     let nd_cnt: u64 = 0
     for i in 0u64..n {
         let v = buf.data[off + i]
-        if is_nodata(v, buf.nodata) {
+        if is_pixel_masked(buf, i) || is_nodata(v, buf.nodata) {
             nd_cnt += 1
         } else {
             if v < mn { mn = v }
@@ -68,7 +80,7 @@ pub fn compute_band_stats(buf: RasterBuffer, band: u64) -> BandStats fails { Ter
     let var_sum = 0.0
     for i in 0u64..n {
         let v = buf.data[off + i]
-        if !is_nodata(v, buf.nodata) {
+        if !is_pixel_masked(buf, i) && !is_nodata(v, buf.nodata) {
             let d = v - mean
             var_sum += d * d
         }
@@ -103,6 +115,22 @@ pub fn clip_window(buf: RasterBuffer, win: Window) -> RasterBuffer fails { Terri
             }
         }
     }
+    let out_mask: Option<Vec<u8>> = if buf.mask is .Some(m) {
+        let nm: Vec<u8> = Vec.filled(out_plane, 255)
+        for r in 0u64..win.height {
+            let sy = win.row_off + r
+            for c in 0u64..win.width {
+                let sx = win.col_off + c
+                let idx = sy * buf.width + sx
+                if idx < m.len() {
+                    nm[r * win.width + c] = m[idx]
+                }
+            }
+        }
+        .Some(nm)
+    } else {
+        .None
+    }
     let origin = GeoTransform.pixel_to_world(buf.transform, win.col_off.to_f64(), win.row_off.to_f64())
     let new_gt = GeoTransform { c: origin.x, f: origin.y, ..buf.transform }
     RasterBuffer {
@@ -119,6 +147,7 @@ pub fn clip_window(buf: RasterBuffer, win: Window) -> RasterBuffer fails { Terri
         transform: new_gt
         crs_spec: buf.crs_spec.clone()
         nodata: buf.nodata
+        mask: out_mask
         data: out_data
     }
 }
@@ -141,6 +170,27 @@ pub fn clip_bounds(buf: RasterBuffer, b: Bounds2) -> RasterBuffer fails { Terrio
     clip_window(buf, Window { col_off: x0, row_off: y0, width: x1 - x0, height: y1 - y0 })?
 }
 
+priv fn cubic_weight(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax < 1.0 {
+        (1.5 * ax - 2.5) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+priv fn clamp_index(idx: i64, limit: u64) -> u64 {
+    if idx <= 0 {
+        0
+    } else if idx.to_u64() >= limit {
+        limit - 1
+    } else {
+        idx.to_u64()
+    }
+}
+
 priv fn sample_pixel(buf: RasterBuffer, band: u64, col_f: f64, row_f: f64, method: Resampling) -> f64 {
     let fill = buf.nodata ?? 0.0
     if !(col_f >= 0.0 && row_f >= 0.0 && col_f < buf.width.to_f64() && row_f < buf.height.to_f64()) {
@@ -151,9 +201,11 @@ priv fn sample_pixel(buf: RasterBuffer, band: u64, col_f: f64, row_f: f64, metho
         .Nearest => {
             let c = std.f64.clamp(std.f64.floor(col_f), 0.0, (buf.width - 1).to_f64()).to_u64()
             let r = std.f64.clamp(std.f64.floor(row_f), 0.0, (buf.height - 1).to_f64()).to_u64()
-            buf.data[plane + r * buf.width + c]
+            let p_idx = r * buf.width + c
+            if is_pixel_masked(buf, p_idx) { return fill }
+            buf.data[plane + p_idx]
         }
-        .Bilinear => {
+        .Bilinear | .Average => {
             let fx = std.f64.clamp(col_f - 0.5, 0.0, (buf.width - 1).to_f64())
             let fy = std.f64.clamp(row_f - 0.5, 0.0, (buf.height - 1).to_f64())
             let c0 = std.f64.floor(fx).to_u64()
@@ -162,10 +214,17 @@ priv fn sample_pixel(buf: RasterBuffer, band: u64, col_f: f64, row_f: f64, metho
             let r1 = if r0 + 1 < buf.height { r0 + 1 } else { r0 }
             let tc = fx - c0.to_f64()
             let tr = fy - r0.to_f64()
-            let v00 = buf.data[plane + r0 * buf.width + c0]
-            let v10 = buf.data[plane + r0 * buf.width + c1]
-            let v01 = buf.data[plane + r1 * buf.width + c0]
-            let v11 = buf.data[plane + r1 * buf.width + c1]
+            let i00 = r0 * buf.width + c0
+            let i10 = r0 * buf.width + c1
+            let i01 = r1 * buf.width + c0
+            let i11 = r1 * buf.width + c1
+            let v00 = buf.data[plane + i00]
+            let v10 = buf.data[plane + i10]
+            let v01 = buf.data[plane + i01]
+            let v11 = buf.data[plane + i11]
+            if is_pixel_masked(buf, i00) || is_pixel_masked(buf, i10) || is_pixel_masked(buf, i01) || is_pixel_masked(buf, i11) {
+                return fill
+            }
             if is_nodata(v00, buf.nodata) || is_nodata(v10, buf.nodata) || is_nodata(v01, buf.nodata) || is_nodata(v11, buf.nodata) {
                 return fill
             }
@@ -173,7 +232,65 @@ priv fn sample_pixel(buf: RasterBuffer, band: u64, col_f: f64, row_f: f64, metho
             let bot = v01 + (v11 - v01) * tc
             top + (bot - top) * tr
         }
+        .Cubic => {
+            let fx = col_f - 0.5
+            let fy = row_f - 0.5
+            let c0 = std.f64.floor(fx).to_i64()
+            let r0 = std.f64.floor(fy).to_i64()
+            let tc = fx - c0.to_f64()
+            let tr = fy - r0.to_f64()
+            let sum = 0.0
+            let wsum = 0.0
+            for j in -1i64..=2 {
+                let wy = cubic_weight(tr - j.to_f64())
+                let rr = clamp_index(r0 + j, buf.height)
+                for i in -1i64..=2 {
+                    let wx = cubic_weight(tc - i.to_f64())
+                    let cc = clamp_index(c0 + i, buf.width)
+                    let p_idx = rr * buf.width + cc
+                    let v = buf.data[plane + p_idx]
+                    if is_pixel_masked(buf, p_idx) || is_nodata(v, buf.nodata) {
+                        return fill
+                    }
+                    let w = wx * wy
+                    sum += v * w
+                    wsum += w
+                }
+            }
+            if wsum == 0.0 { fill } else { sum / wsum }
+        }
     }
+}
+
+priv fn sample_box_average(buf: RasterBuffer, band: u64, c_start: f64, c_end: f64, r_start: f64, r_end: f64) -> f64 {
+    let fill = buf.nodata ?? 0.0
+    let x0 = std.f64.clamp(std.f64.floor(c_start), 0.0, (buf.width - 1).to_f64()).to_u64()
+    let x1 = std.f64.clamp(std.f64.ceil(c_end), 1.0, buf.width.to_f64()).to_u64()
+    let y0 = std.f64.clamp(std.f64.floor(r_start), 0.0, (buf.height - 1).to_f64()).to_u64()
+    let y1 = std.f64.clamp(std.f64.ceil(r_end), 1.0, buf.height.to_f64()).to_u64()
+    let plane = band * buf.width * buf.height
+    let sum = 0.0
+    let wsum = 0.0
+    for r in y0..y1 {
+        let ry0 = std.f64.max(r.to_f64(), r_start)
+        let ry1 = std.f64.min((r + 1).to_f64(), r_end)
+        let wy = ry1 - ry0
+        if wy <= 0.0 { continue }
+        for c in x0..x1 {
+            let rx0 = std.f64.max(c.to_f64(), c_start)
+            let rx1 = std.f64.min((c + 1).to_f64(), c_end)
+            let wx = rx1 - rx0
+            if wx <= 0.0 { continue }
+            let p_idx = r * buf.width + c
+            let v = buf.data[plane + p_idx]
+            if !is_pixel_masked(buf, p_idx) && !is_nodata(v, buf.nodata) {
+                let w = wx * wy
+                sum += v * w
+                wsum += w
+            }
+        }
+    }
+    if wsum > 0.0 { sum / wsum } else { fill }
 }
 
 /// Resample a `RasterBuffer` to `(new_w, new_h)` preserving its world bounding box.
@@ -181,16 +298,28 @@ pub fn resample_raster(buf: RasterBuffer, new_w: u64, new_h: u64, method: Resamp
     if new_w == 0 || new_h == 0 {
         fail TerrioError.InvalidArgument { message: "target raster dimensions must be positive" }
     }
+    if new_w > 65536 || new_h > 65536 || buf.band_count > 4096 || new_w * new_h * buf.band_count > 67_108_864 {
+        fail TerrioError.InvalidArgument { message: "resampled raster exceeds in-memory pixel limit" }
+    }
     let out_plane = new_w * new_h
     let out_data: Vec<f64> = Vec.filled(out_plane * buf.band_count, buf.nodata ?? 0.0)
     let sx = buf.width.to_f64() / new_w.to_f64()
     let sy = buf.height.to_f64() / new_h.to_f64()
+    let use_box = (method == .Average) && (sx > 1.0 || sy > 1.0)
     for b in 0u64..buf.band_count {
         for r in 0u64..new_h {
+            let r0 = r.to_f64() * sy
+            let r1 = (r + 1).to_f64() * sy
             let src_r = (r.to_f64() + 0.5) * sy
             for c in 0u64..new_w {
+                let c0 = c.to_f64() * sx
+                let c1 = (c + 1).to_f64() * sx
                 let src_c = (c.to_f64() + 0.5) * sx
-                out_data[b * out_plane + r * new_w + c] = sample_pixel(buf, b, src_c, src_r, method)
+                out_data[b * out_plane + r * new_w + c] = if use_box {
+                    sample_box_average(buf, b, c0, c1, r0, r1)
+                } else {
+                    sample_pixel(buf, b, src_c, src_r, method)
+                }
             }
         }
     }
@@ -216,8 +345,26 @@ pub fn resample_raster(buf: RasterBuffer, new_w: u64, new_h: u64, method: Resamp
         transform: new_gt
         crs_spec: buf.crs_spec.clone()
         nodata: buf.nodata
+        mask: .None
         data: out_data
     }
+}
+
+/// Build downsampled overview pyramid buffers at the given positive decimation `factors` (e.g. `[2, 4, 8]`).
+pub fn build_overviews(buf: RasterBuffer, factors: Vec<u64>, method: Resampling) -> Vec<RasterBuffer> fails { TerrioError } {
+    let out: Vec<RasterBuffer> = []
+    for f in factors {
+        if f < 2 {
+            fail TerrioError.InvalidArgument { message: "overview decimation factor must be >= 2, got $f" }
+        }
+        let ow = (buf.width + f - 1) / f
+        let oh = (buf.height + f - 1) / f
+        if ow == 0 || oh == 0 {
+            continue
+        }
+        out.push(resample_raster(buf, ow, oh, method)?)
+    }
+    out
 }
 
 /// Reproject (warp) a `RasterBuffer` into `dst_crs` using `terrio_crs` inverse pixel mapping.
@@ -275,6 +422,122 @@ pub fn warp_raster(
         transform: dst_gt
         crs_spec: .Some(dst_crs.clone())
         nodata: buf.nodata
+        mask: .None
+        data: out_data
+    }
+}
+
+/// Mosaic multiple `RasterBuffer`s onto a unified north-up grid covering their union extent.
+/// Inputs with different CRSs are automatically warped into `dst_crs_opt` (or the first input's CRS).
+/// Overlapping valid pixels use last-valid-input-wins compositing, preserving nodata where uncovered.
+pub fn mosaic_rasters(
+    inputs: Vec<RasterBuffer>,
+    dst_crs_opt: Option<str>,
+    method: Resampling,
+) -> RasterBuffer fails { TerrioError } {
+    if inputs.len() == 0 {
+        fail TerrioError.InvalidArgument { message: "mosaic requires at least one input raster" }
+    }
+    let first = inputs[0]
+    let target_crs: Option<str> = match dst_crs_opt {
+        .Some(c) => .Some(c.clone())
+        .None => first.crs_spec.clone()
+    }
+    let bands = first.band_count
+    let ptype = first.pixel_type
+    let nodata = first.nodata
+
+    // Align all inputs into the target CRS and validate band counts.
+    let aligned: Vec<RasterBuffer> = Vec.with_capacity(inputs.len())
+    for inp in inputs {
+        if inp.band_count != bands {
+            fail TerrioError.InvalidArgument {
+                message: "mosaic band count mismatch: expected $bands, got ${inp.band_count}"
+            }
+        }
+        match (target_crs, inp.crs_spec) {
+            (.Some(tc), .Some(ic)) if tc != ic => aligned.push(warp_raster(inp, tc, 0, 0, method)?)
+            (.Some(_), .None) => fail TerrioError.Crs { message: "mosaic input is missing CRS for target reprojection" }
+            _ => aligned.push(inp.clone())
+        }
+    }
+
+    // Compute union bounding box and finest pixel spacing.
+    let u_bounds = RasterBuffer.bounds(aligned[0])
+    let px_w = std.f64.abs(aligned[0].transform.a)
+    let px_h = std.f64.abs(aligned[0].transform.e)
+    for i in 1u64..aligned.len() {
+        let ab = RasterBuffer.bounds(aligned[i])
+        u_bounds = Bounds2.union(u_bounds, ab)
+        let aw = std.f64.abs(aligned[i].transform.a)
+        let ah = std.f64.abs(aligned[i].transform.e)
+        if aw > 0.0 && aw < px_w { px_w = aw }
+        if ah > 0.0 && ah < px_h { px_h = ah }
+    }
+    if px_w <= 0.0 || px_h <= 0.0 {
+        fail TerrioError.InvalidArgument { message: "mosaic inputs have non-positive pixel resolution" }
+    }
+    let out_w = std.f64.ceil(Bounds2.width(u_bounds) / px_w).to_u64()
+    let out_h = std.f64.ceil(Bounds2.height(u_bounds) / px_h).to_u64()
+    if out_w == 0 || out_h == 0 {
+        fail TerrioError.InvalidArgument { message: "mosaic output dimensions are zero" }
+    }
+    if out_w > 65536 || out_h > 65536 || bands > 4096 || out_w * out_h * bands > 67_108_864 {
+        fail TerrioError.InvalidArgument { message: "mosaic output (${out_w}x${out_h}x$bands) exceeds in-memory pixel limit" }
+    }
+    let dst_gt = GeoTransform.north_up(u_bounds.min_x, u_bounds.max_y, px_w, px_h)?
+    let fill = nodata ?? 0.0
+    let out_plane = out_w * out_h
+    let out_data: Vec<f64> = Vec.filled(out_plane * bands, fill)
+
+    for src in aligned {
+        let sb = RasterBuffer.bounds(src)
+        let p0 = GeoTransform.world_to_pixel(dst_gt, sb.min_x, sb.max_y)?
+        let p1 = GeoTransform.world_to_pixel(dst_gt, sb.max_x, sb.min_y)?
+        let c0 = std.f64.clamp(std.f64.floor(std.f64.min(p0.x, p1.x)), 0.0, out_w.to_f64()).to_u64()
+        let c1 = std.f64.clamp(std.f64.ceil(std.f64.max(p0.x, p1.x)), 0.0, out_w.to_f64()).to_u64()
+        let r0 = std.f64.clamp(std.f64.floor(std.f64.min(p0.y, p1.y)), 0.0, out_h.to_f64()).to_u64()
+        let r1 = std.f64.clamp(std.f64.ceil(std.f64.max(p0.y, p1.y)), 0.0, out_h.to_f64()).to_u64()
+        for r in r0..r1 {
+            for c in c0..c1 {
+                let wpt = GeoTransform.pixel_to_world(dst_gt, c.to_f64() + 0.5, r.to_f64() + 0.5)
+                if (try GeoTransform.world_to_pixel(src.transform, wpt.x, wpt.y)) is .Ok(spx) {
+                    if spx.x >= 0.0 && spx.y >= 0.0 && spx.x < src.width.to_f64() && spx.y < src.height.to_f64() {
+                        let any_valid = false
+                        let tmp: Vec<f64> = Vec.with_capacity(bands)
+                        for b in 0u64..bands {
+                            let v = sample_pixel(src, b, spx.x, spx.y, method)
+                            if !is_nodata(v, src.nodata) {
+                                any_valid = true
+                            }
+                            tmp.push(v)
+                        }
+                        if any_valid {
+                            for b in 0u64..bands {
+                                out_data[b * out_plane + r * out_w + c] = tmp[b]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    RasterBuffer {
+        width: out_w
+        height: out_h
+        band_count: bands
+        pixel_type: ptype
+        compression: first.compression
+        is_tiled: first.is_tiled
+        tile_width: first.tile_width
+        tile_length: first.tile_length
+        is_bigtiff: false
+        overview_count: 0
+        transform: dst_gt
+        crs_spec: target_crs
+        nodata
+        mask: .None
         data: out_data
     }
 }

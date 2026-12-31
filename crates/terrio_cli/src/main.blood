@@ -12,7 +12,8 @@ priv fn usage_text() -> str {
       terrio stats <PATH>         Compute per-band raster statistics
       terrio convert <SRC> <DST>  Convert raster (GeoTIFF/COG) or vector (GeoJSON/Shapefile/CSV)
       terrio clip <SRC> <DST>     Clip raster or bbox-filter vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
-      terrio warp <SRC> <DST>     Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`)
+      terrio warp <SRC> <DST>     Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`, `--cog`)
+      terrio mosaic <IN...> -o D  Mosaic multiple GeoTIFFs (`--to <CRS>`, `--resampling`, `--cog`)
       terrio reproject <S> <D>    Reproject vector layer (`--to <CRS>`)
       terrio filter <SRC> <DST>   Filter vector features (`--where KEY=VALUE`)
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
@@ -98,6 +99,9 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     if cmd == "warp" {
         return run_warp_cmd(sub_args)
+    }
+    if cmd == "mosaic" {
+        return run_mosaic_cmd(sub_args)
     }
     if cmd == "reproject" {
         return run_reproject_cmd(sub_args)

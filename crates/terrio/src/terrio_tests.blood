@@ -157,11 +157,12 @@ test "GeoTIFF/COG write and read round-trip (DEFLATE, ZSTD, tiled COG, stats, cl
         transform: gt
         crs_spec: .Some("EPSG:4326")
         nodata: .Some(-9999.0)
+        mask: .None
         data: vals
     }
 
     // Write tiled DEFLATE COG and validate COG layout + round-trip values/CRS/nodata
-    let cog_opts = GeoTiffWriteOptions { compression: .Deflate, tiled: true, tile_size: 16, cog: true }
+    let cog_opts = GeoTiffWriteOptions { tile_size: 16, ..GeoTiffWriteOptions.cog_deflate() }
     let cog_bytes = write_geotiff_bytes(src, cog_opts)?
     let rep = validate_cog_bytes(cog_bytes.view_of())?
     assert rep.is_valid
@@ -177,7 +178,7 @@ test "GeoTIFF/COG write and read round-trip (DEFLATE, ZSTD, tiled COG, stats, cl
     // Verify ZSTD stripped round-trip via MemFs
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/rasters")?
-        let zopts = GeoTiffWriteOptions { compression: .Zstd, tiled: false, tile_size: 256, cog: false }
+        let zopts = GeoTiffWriteOptions { compression: .Zstd, ..GeoTiffWriteOptions.default() }
         write_geotiff_file("/rasters/dem.tif", src, zopts)?
         let rt_z = read_geotiff_file("/rasters/dem.tif")?
         assert rt_z.compression == 50000
@@ -217,12 +218,56 @@ test "GeoTIFF/COG write and read round-trip (DEFLATE, ZSTD, tiled COG, stats, cl
         width: 2, height: 2, band_count: 1, pixel_type: .I64,
         compression: 1, is_tiled: false, tile_width: 0, tile_length: 0,
         is_bigtiff: false, overview_count: 0, transform: gt,
-        crs_spec: .Some("EPSG:4326"), nodata: .None, data: i64_vals,
+        crs_spec: .Some("EPSG:4326"), nodata: .None, mask: .None, data: i64_vals,
     }
     let i64_bytes = write_geotiff_bytes(i64_buf, GeoTiffWriteOptions.default())?
     let i64_rt = read_geotiff_bytes(i64_bytes.view_of())?
     assert_near(i64_rt.data[0], -42.0, 1e-6)
     assert_near(i64_rt.data[3], -999999.0, 1e-6)
+
+    // Cubic & Average resampling, multi-IFD COG overviews, internal mask band, and mosaicking.
+    let avg4 = resample_raster(rt, 4, 4, .Average)?
+    assert avg4.width == 4 && avg4.height == 4
+    let cub4 = resample_raster(rt, 4, 4, .Cubic)?
+    assert cub4.width == 4 && cub4.height == 4
+
+    let ovr_opts = GeoTiffWriteOptions { overview_levels: 2, tile_size: 16, ..GeoTiffWriteOptions.cog_deflate() }
+    let mask_vec: Vec<u8> = Vec.filled(64, 255)
+    mask_vec[0] = 0
+    let masked_src = RasterBuffer { mask: .Some(mask_vec), ..rt }
+    let ovr_bytes = write_geotiff_bytes(masked_src, ovr_opts)?
+    let ovr_cog = validate_cog_bytes(ovr_bytes.view_of())?
+    assert ovr_cog.is_valid && ovr_cog.overview_count == 2
+    let ovr_rt = read_geotiff_bytes(ovr_bytes.view_of())?
+    assert ovr_rt.overview_count == 2
+    let .Some(rt_mask) = ovr_rt.mask else { assert false; return }
+    assert rt_mask[0] == 0 && rt_mask[1] == 255
+    let ovr0 = read_geotiff_overview_bytes(ovr_bytes.view_of(), 0)?
+    assert ovr0.width == 4 && ovr0.height == 4
+    let ovr1 = read_geotiff_overview_bytes(ovr_bytes.view_of(), 1)?
+    assert ovr1.width == 2 && ovr1.height == 2
+
+    // Mosaic two adjacent tiles side-by-side
+    let gt_left = GeoTransform.north_up(0.0, 4.0, 1.0, 1.0)?
+    let gt_right = GeoTransform.north_up(4.0, 4.0, 1.0, 1.0)?
+    let left = RasterBuffer {
+        width: 4, height: 4, band_count: 1, pixel_type: .F32,
+        compression: 1, is_tiled: false, tile_width: 0, tile_length: 0,
+        is_bigtiff: false, overview_count: 0, transform: gt_left,
+        crs_spec: .Some("EPSG:4326"), nodata: .Some(-9999.0), mask: .None,
+        data: Vec.filled(16, 10.0),
+    }
+    let right = RasterBuffer {
+        width: 4, height: 4, band_count: 1, pixel_type: .F32,
+        compression: 1, is_tiled: false, tile_width: 0, tile_length: 0,
+        is_bigtiff: false, overview_count: 0, transform: gt_right,
+        crs_spec: .Some("EPSG:4326"), nodata: .Some(-9999.0), mask: .None,
+        data: Vec.filled(16, 20.0),
+    }
+    let mosaicked = mosaic_rasters([left, right], .None, .Nearest)?
+    assert mosaicked.width == 8 && mosaicked.height == 4
+    assert_near(mosaicked.data[0], 10.0, 1e-6)
+    assert_near(mosaicked.data[7], 20.0, 1e-6)
 }
 
 test "WKT, WKB, planar geometry ops, GeoJSON, Shapefile, and CSV round-trips" {

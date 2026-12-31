@@ -18,10 +18,10 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 
 ## Phase 2: Raster Core (GeoTIFF & COG) (Done)
 
-- [x] Classic TIFF and BigTIFF reader/writer (stripped and tiled, Uncompressed, DEFLATE, LZW, ZSTD, PackBits, horizontal and floating-point predictors, nodata)
+- [x] Classic TIFF and BigTIFF reader/writer (stripped and tiled, Uncompressed, DEFLATE, LZW, ZSTD, PackBits, horizontal and floating-point predictors, nodata, overview pyramids, internal mask bands)
 - [x] GeoTIFF GeoKeys (`34735`/`34736`/`34737`), `ModelPixelScale`, `ModelTiepoint`, and `ModelTransformation` integration with `terrio-crs-blood`
-- [x] Cloud-Optimized GeoTIFF (COG) layout validation, windowed/bounds clipping, resampling (`nearest`, `bilinear`), and COG writing
-- [x] `terrio info`, `terrio stats`, `terrio convert`, `terrio clip`, `terrio warp`, and `terrio cog validate` cross-verified against `terrio` v0.16.1
+- [x] Cloud-Optimized GeoTIFF (COG) layout validation, windowed/bounds clipping, resampling (`nearest`, `bilinear`, `cubic`, `average`), multi-IFD COG writing, and mosaicking
+- [x] `terrio info`, `terrio stats`, `terrio convert`, `terrio clip`, `terrio warp`, `terrio mosaic`, and `terrio cog validate` cross-verified against `terrio` v0.16.1
 
 ## Phase 3: Vector Drivers & Geometry Ops (In Progress)
 

@@ -28,6 +28,10 @@ pub struct GeoTiffWriteOptions {
     pub tiled: bool
     pub tile_size: u64
     pub cog: bool
+    /// Number of 2x overview pyramid levels to generate (`0` = none).
+    pub overview_levels: u8
+    /// Resampling kernel used for overview downsampling.
+    pub overview_resampling: Resampling
 }
 
 pub fn GeoTiffWriteOptions.default() -> GeoTiffWriteOptions {
@@ -36,6 +40,8 @@ pub fn GeoTiffWriteOptions.default() -> GeoTiffWriteOptions {
         tiled: false
         tile_size: 256
         cog: false
+        overview_levels: 0
+        overview_resampling: .Average
     }
 }
 
@@ -45,6 +51,8 @@ pub fn GeoTiffWriteOptions.cog_deflate() -> GeoTiffWriteOptions {
         tiled: true
         tile_size: 256
         cog: true
+        overview_levels: 0
+        overview_resampling: .Average
     }
 }
 
@@ -99,6 +107,8 @@ pub struct RasterBuffer {
     pub transform: GeoTransform
     pub crs_spec: Option<str>
     pub nodata: Option<f64>
+    /// Optional internal validity mask band (`0` = masked/nodata, `255` = valid, length `width * height`).
+    pub mask: Option<Vec<u8>>
     /// Band-interleaved-by-band (`band * width * height + row * width + col`) pixel values.
     pub data: Vec<f64>
 }
@@ -449,20 +459,29 @@ pub fn validate_cog_bytes(b: [u8]) -> CogReport fails { TerrioError } {
     if min_data_off < std.u64.MAX && max_ifd_off > min_data_off {
         warnings.push("IFD headers appear after image tile/strip data")
     }
+    let prev_w = main_ifd.width
+    let prev_h = main_ifd.height
+    let ovr_count: u64 = 0
     for i in 1u64..ifds.len() {
-        let prev = ifds[i - 1]
         let cur = ifds[i]
-        if cur.width > prev.width || cur.height > prev.height {
+        let is_mask = ((cur.subfile_type & 4) != 0) || cur.photometric == 4
+        if is_mask {
+            continue
+        }
+        ovr_count += 1
+        if cur.width > prev_w || cur.height > prev_h {
             warnings.push("overview IFDs are not ordered from highest to lowest resolution")
         }
         if !cur.is_tiled && cur.width > 512 && cur.height > 512 {
             warnings.push("large overview IFD is not tiled")
         }
+        prev_w = cur.width
+        prev_h = cur.height
     }
     CogReport {
         is_valid: warnings.len() == 0
         is_tiled: main_ifd.is_tiled
-        overview_count: if ifds.len() > 0 { ifds.len() - 1 } else { 0 }
+        overview_count: ovr_count
         warnings
     }
 }
@@ -800,6 +819,20 @@ priv fn extract_crs_spec(ifd: TiffIfd) -> Option<str> {
     .None
 }
 
+priv fn is_mask_ifd(ifd: TiffIfd) -> bool {
+    ((ifd.subfile_type & 4) != 0) || ifd.photometric == 4
+}
+
+priv fn count_non_mask_overviews(ifds: Vec<TiffIfd>) -> u64 {
+    let cnt: u64 = 0
+    for i in 1u64..ifds.len() {
+        if !is_mask_ifd(ifds[i]) {
+            cnt += 1
+        }
+    }
+    cnt
+}
+
 /// Parse GeoTIFF / BigTIFF header and IFD metadata only (no pixel decoding).
 /// Returns a `RasterBuffer` with empty `data` suitable for `info` and metadata probes.
 pub fn read_geotiff_meta_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
@@ -819,22 +852,19 @@ pub fn read_geotiff_meta_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
         tile_width: ifd.tile_width
         tile_length: ifd.tile_length
         is_bigtiff: bigtiff
-        overview_count: if ifds.len() > 0 { ifds.len() - 1 } else { 0 }
+        overview_count: count_non_mask_overviews(ifds)
         transform: extract_geotransform(ifd)
         crs_spec: extract_crs_spec(ifd)
         nodata: ifd.nodata
+        mask: .None
         data: []
     }
 }
 
-/// Decode a Classic TIFF or BigTIFF GeoTIFF byte buffer into a multi-band `RasterBuffer`.
-pub fn read_geotiff_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
-    let (le, bigtiff, ifds) = parse_tiff_ifds(b)?
-    let ifd = ifds[0]
+priv fn decode_ifd_pixels(b: [u8], ifd: TiffIfd, le: bool, pt: PixelType) -> Vec<f64> fails { TerrioError } {
     if ifd.width == 0 || ifd.height == 0 || ifd.samples_per_pixel == 0 {
         fail TerrioError.Format { message: "GeoTIFF has zero dimensions or bands" }
     }
-    let pt = pixel_type_of(ifd.bits_per_sample, ifd.sample_format)?
     let sb = PixelType.byte_size(pt)
     let w = ifd.width
     let h = ifd.height
@@ -912,22 +942,7 @@ pub fn read_geotiff_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
                 }
             }
         }
-        return RasterBuffer {
-            width: w
-            height: h
-            band_count: bands
-            pixel_type: pt
-            compression: ifd.compression
-            is_tiled: ifd.is_tiled
-            tile_width: ifd.tile_width
-            tile_length: ifd.tile_length
-            is_bigtiff: bigtiff
-            overview_count: if ifds.len() > 0 { ifds.len() - 1 } else { 0 }
-            transform: extract_geotransform(ifd)
-            crs_spec: extract_crs_spec(ifd)
-            nodata: ifd.nodata
-            data
-        }
+        return data
     }
     if ifd.rows_per_strip == 0 {
         fail TerrioError.Format { message: "GeoTIFF rows_per_strip cannot be zero" }
@@ -984,23 +999,98 @@ pub fn read_geotiff_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
             }
         }
     }
+    data
+}
+
+/// Decode a Classic TIFF or BigTIFF GeoTIFF byte buffer into a multi-band `RasterBuffer`
+/// (including any internal full-resolution mask IFD).
+pub fn read_geotiff_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
+    let (le, bigtiff, ifds) = parse_tiff_ifds(b)?
+    let ifd = ifds[0]
+    let pt = pixel_type_of(ifd.bits_per_sample, ifd.sample_format)?
+    let data = decode_ifd_pixels(b, ifd, le, pt)?
+
+    // Decode internal full-resolution mask IFD if present (`NewSubfileType & 4` or `Photometric == 4`).
+    let mask_opt: Option<Vec<u8>> = .None
+    for i in 1u64..ifds.len() {
+        let cur = ifds[i]
+        if is_mask_ifd(cur) && cur.width == ifd.width && cur.height == ifd.height && cur.samples_per_pixel == 1 {
+            if (try pixel_type_of(cur.bits_per_sample, cur.sample_format)) is .Ok(mpt) {
+                if (try decode_ifd_pixels(b, cur, le, mpt)) is .Ok(mvals) {
+                    let mb: Vec<u8> = Vec.with_capacity(mvals.len())
+                    for v in mvals {
+                        mb.push(if v > 0.0 { 255u8 } else { 0u8 })
+                    }
+                    mask_opt = .Some(mb)
+                    break
+                }
+            }
+        }
+    }
 
     RasterBuffer {
-        width: w
-        height: h
-        band_count: bands
+        width: ifd.width
+        height: ifd.height
+        band_count: ifd.samples_per_pixel
         pixel_type: pt
         compression: ifd.compression
         is_tiled: ifd.is_tiled
         tile_width: ifd.tile_width
         tile_length: ifd.tile_length
         is_bigtiff: bigtiff
-        overview_count: if ifds.len() > 0 { ifds.len() - 1 } else { 0 }
+        overview_count: count_non_mask_overviews(ifds)
         transform: extract_geotransform(ifd)
         crs_spec: extract_crs_spec(ifd)
         nodata: ifd.nodata
+        mask: mask_opt
         data
     }
+}
+
+/// Decode a specific 0-based overview IFD from a GeoTIFF / COG byte buffer.
+pub fn read_geotiff_overview_bytes(b: [u8], ovr_idx: u64) -> RasterBuffer fails { TerrioError } {
+    let (le, bigtiff, ifds) = parse_tiff_ifds(b)?
+    let main_ifd = ifds[0]
+    let main_gt = extract_geotransform(main_ifd)
+    let main_crs = extract_crs_spec(main_ifd)
+    let seen: u64 = 0
+    for i in 1u64..ifds.len() {
+        let cur = ifds[i]
+        if is_mask_ifd(cur) { continue }
+        if seen == ovr_idx {
+            let pt = pixel_type_of(cur.bits_per_sample, cur.sample_format)?
+            let data = decode_ifd_pixels(b, cur, le, pt)?
+            let sx = main_ifd.width.to_f64() / cur.width.to_f64()
+            let sy = main_ifd.height.to_f64() / cur.height.to_f64()
+            let ovr_gt = GeoTransform {
+                c: main_gt.c
+                a: main_gt.a * sx
+                b: main_gt.b * sy
+                f: main_gt.f
+                d: main_gt.d * sx
+                e: main_gt.e * sy
+            }
+            return RasterBuffer {
+                width: cur.width
+                height: cur.height
+                band_count: cur.samples_per_pixel
+                pixel_type: pt
+                compression: cur.compression
+                is_tiled: cur.is_tiled
+                tile_width: cur.tile_width
+                tile_length: cur.tile_length
+                is_bigtiff: bigtiff
+                overview_count: 0
+                transform: ovr_gt
+                crs_spec: main_crs
+                nodata: if cur.nodata.is_some() { cur.nodata } else { main_ifd.nodata }
+                mask: .None
+                data
+            }
+        }
+        seen += 1
+    }
+    fail TerrioError.InvalidArgument { message: "overview index $ovr_idx out of range ($seen overviews)" }
 }
 
 /// Read a GeoTIFF file from disk (or `std.sys.MemFs`).
@@ -1162,19 +1252,24 @@ priv fn build_raster_blocks(buf: RasterBuffer, opts: GeoTiffWriteOptions) -> (Ve
     }
 }
 
-/// Encode a `RasterBuffer` as a Classic GeoTIFF or Cloud-Optimized GeoTIFF (COG) byte buffer.
-/// Places all IFD headers and metadata before image blocks so COG layout validation passes.
-pub fn write_geotiff_bytes(buf: RasterBuffer, opts: GeoTiffWriteOptions) -> Vec<u8> fails { TerrioError } {
-    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
-        fail TerrioError.InvalidArgument { message: "cannot write GeoTIFF with zero dimensions or bands" }
-    }
+priv struct IfdWriteSpec {
+    entries: Vec<TagEntry>
+    blocks: Vec<Vec<u8>>
+}
+
+priv fn build_ifd_spec(
+    buf: RasterBuffer,
+    opts: GeoTiffWriteOptions,
+    subfile_type: u32,
+    is_main: bool,
+    is_mask: bool,
+) -> IfdWriteSpec fails { TerrioError } {
     let is_tiled = opts.tiled || opts.cog
     let (blocks, tw, tl) = build_raster_blocks(buf, opts)
-
     let bps_val = (PixelType.byte_size(buf.pixel_type) * 8).to_u16()
     let bps_vec: Vec<u16> = Vec.filled(buf.band_count, bps_val)
     let sf_vec: Vec<u16> = Vec.filled(buf.band_count, sample_format_code(buf.pixel_type))
-    let photo: u16 = if buf.band_count >= 3 { 2 } else { 1 }
+    let photo: u16 = if is_mask { 4 } else if buf.band_count >= 3 { 2 } else { 1 }
 
     let counts: Vec<u32> = Vec.with_capacity(blocks.len())
     for blk in blocks {
@@ -1183,6 +1278,9 @@ pub fn write_geotiff_bytes(buf: RasterBuffer, opts: GeoTiffWriteOptions) -> Vec<
     let placeholder_offs: Vec<u32> = Vec.filled(blocks.len(), 0)
 
     let entries: Vec<TagEntry> = []
+    if subfile_type != 0 {
+        entries.push(tag_u32(254, subfile_type))
+    }
     entries.push(tag_u32(256, buf.width.to_u32()))
     entries.push(tag_u32(257, buf.height.to_u32()))
     entries.push(tag_u16_array(258, bps_vec))
@@ -1205,107 +1303,210 @@ pub fn write_geotiff_bytes(buf: RasterBuffer, opts: GeoTiffWriteOptions) -> Vec<
     }
     entries.push(tag_u16_array(339, sf_vec))
 
-    // Georeferencing tags: ModelPixelScale (33550) + ModelTiepoint (33922) or ModelTransformation (34264)
-    let gt = buf.transform
-    if std.f64.abs(gt.b) < 1e-12 && std.f64.abs(gt.d) < 1e-12 && gt.a > 0.0 && gt.e < 0.0 {
-        entries.push(tag_f64_array(33550, [gt.a, -gt.e, 0.0]))
-        entries.push(tag_f64_array(33922, [0.0, 0.0, 0.0, gt.c, gt.f, 0.0]))
-    } else {
-        entries.push(tag_f64_array(34264, [
-            gt.a, gt.b, 0.0, gt.c,
-            gt.d, gt.e, 0.0, gt.f,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
-        ]))
-    }
-
-    // GeoKeys from terrio_crs
-    if buf.crs_spec is .Some(cspec) {
-        let crs = parse_crs(cspec)?
-        let gk = terrio_crs.geokeys.to_geokeys(crs) catch {
-            e => fail TerrioError.Crs { message: e.message.clone() }
-        }
-        entries.push(tag_u16_array(34735, gk.directory))
-        if gk.doubles.len() > 0 {
-            entries.push(tag_f64_array(34736, gk.doubles))
-        }
-        if !gk.ascii.is_empty() {
-            entries.push(tag_ascii(34737, gk.ascii))
-        }
-    }
-
-    if buf.nodata is .Some(nd) {
-        let nd_str = if std.f64.is_nan(nd) {
-            "nan"
+    if is_main {
+        // Georeferencing tags: ModelPixelScale (33550) + ModelTiepoint (33922) or ModelTransformation (34264)
+        let gt = buf.transform
+        if std.f64.abs(gt.b) < 1e-12 && std.f64.abs(gt.d) < 1e-12 && gt.a > 0.0 && gt.e < 0.0 {
+            entries.push(tag_f64_array(33550, [gt.a, -gt.e, 0.0]))
+            entries.push(tag_f64_array(33922, [0.0, 0.0, 0.0, gt.c, gt.f, 0.0]))
         } else {
-            let s = ""
-            std.text.push_f64_trimmed(mut s, nd, 15)
-            s
+            entries.push(tag_f64_array(34264, [
+                gt.a, gt.b, 0.0, gt.c,
+                gt.d, gt.e, 0.0, gt.f,
+                0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ]))
         }
-        entries.push(tag_ascii(42113, nd_str))
+
+        // GeoKeys from terrio_crs
+        if buf.crs_spec is .Some(cspec) {
+            let crs = parse_crs(cspec)?
+            let gk = terrio_crs.geokeys.to_geokeys(crs) catch {
+                e => fail TerrioError.Crs { message: e.message.clone() }
+            }
+            entries.push(tag_u16_array(34735, gk.directory))
+            if gk.doubles.len() > 0 {
+                entries.push(tag_f64_array(34736, gk.doubles))
+            }
+            if !gk.ascii.is_empty() {
+                entries.push(tag_ascii(34737, gk.ascii))
+            }
+        }
+
+        if buf.nodata is .Some(nd) {
+            let nd_str = if std.f64.is_nan(nd) {
+                "nan"
+            } else {
+                let s = ""
+                std.text.push_f64_trimmed(mut s, nd, 15)
+                s
+            }
+            entries.push(tag_ascii(42113, nd_str))
+        }
+    }
+    IfdWriteSpec { entries, blocks }
+}
+
+/// Encode a `RasterBuffer` as a Classic GeoTIFF or Cloud-Optimized GeoTIFF (COG) byte buffer,
+/// optionally embedding downsampled overview IFDs (`opts.overview_levels > 0`) and an internal
+/// validity mask IFD when `buf.mask` is `.Some(...)`.
+/// Places all IFD headers and tag payloads before image blocks in COG layout order.
+pub fn write_geotiff_bytes(buf: RasterBuffer, opts: GeoTiffWriteOptions) -> Vec<u8> fails { TerrioError } {
+    if buf.width == 0 || buf.height == 0 || buf.band_count == 0 {
+        fail TerrioError.InvalidArgument { message: "cannot write GeoTIFF with zero dimensions or bands" }
+    }
+    if (opts.tiled || opts.cog) && (opts.tile_size < 16 || opts.tile_size % 16 != 0 || opts.tile_size > 4096) {
+        fail TerrioError.InvalidArgument { message: "tile_size must be a multiple of 16 between 16 and 4096" }
     }
 
-    // Layout: 8-byte header | IFD (2 + 12*N + 4) | tag extras | image blocks (COG-friendly order!)
-    let ifd_size = 2 + entries.len() * 12 + 4
-    let extra_cursor: u64 = 8 + ifd_size
-    let extra_offsets: Vec<u32> = Vec.filled(entries.len(), 0)
-    let offs_entry_idx: u64 = entries.len()
-    for i in 0u64..entries.len() {
-        if entries[i].tag == 273 || entries[i].tag == 324 {
-            offs_entry_idx = i
+    let specs: Vec<IfdWriteSpec> = []
+    specs.push(build_ifd_spec(buf, opts, 0, true, false)?)
+
+    // Generate 2x overview pyramid IFDs (ordered highest to lowest resolution).
+    if opts.overview_levels > 0 {
+        let factors: Vec<u64> = []
+        let f: u64 = 2
+        for _ in 0u8..opts.overview_levels {
+            if buf.width / f < 1 && buf.height / f < 1 {
+                break
+            }
+            factors.push(f)
+            f *= 2
         }
-        if entries[i].extra.len() > 0 {
-            extra_offsets[i] = extra_cursor.to_u32()
-            extra_cursor += entries[i].extra.len()
-            if extra_cursor % 2 == 1 {
-                extra_cursor += 1
+        if factors.len() > 0 {
+            let ovrs = build_overviews(buf, factors, opts.overview_resampling)?
+            for ovr in ovrs {
+                specs.push(build_ifd_spec(ovr, opts, 1, false, false)?)
             }
         }
     }
 
-    // Compute exact block offsets right after all IFD tag extras
-    let block_cursor = extra_cursor
-    let real_offs: Vec<u32> = Vec.with_capacity(blocks.len())
-    for blk in blocks {
-        real_offs.push(block_cursor.to_u32())
-        block_cursor += blk.len()
-    }
-    if offs_entry_idx < entries.len() {
-        entries[offs_entry_idx] = tag_u32_array(entries[offs_entry_idx].tag, real_offs)
+    // Optional internal full-resolution mask IFD (NewSubfileType=4, Photometric=4, 1-band U8).
+    if buf.mask is .Some(m) {
+        if m.len() != buf.width * buf.height {
+            fail TerrioError.InvalidArgument { message: "GeoTIFF mask length mismatch" }
+        }
+        let mf: Vec<f64> = Vec.with_capacity(m.len())
+        for bval in m {
+            mf.push(if bval > 0 { 255.0 } else { 0.0 })
+        }
+        let mask_buf = RasterBuffer {
+            width: buf.width
+            height: buf.height
+            band_count: 1
+            pixel_type: .U8
+            compression: buf.compression
+            is_tiled: buf.is_tiled
+            tile_width: buf.tile_width
+            tile_length: buf.tile_length
+            is_bigtiff: false
+            overview_count: 0
+            transform: buf.transform
+            crs_spec: .None
+            nodata: .None
+            mask: .None
+            data: mf
+        }
+        specs.push(build_ifd_spec(mask_buf, opts, 4, false, true)?)
     }
 
-    let out = std.bytes.Bytes.with_capacity(block_cursor)
-    // Classic TIFF LE header
+    // Pass 1: assign offsets for all IFDs and their tag extra payloads BEFORE any image blocks.
+    let n_ifds = specs.len()
+    let ifd_offsets: Vec<u64> = Vec.filled(n_ifds, 0)
+    let all_extra_offs: Vec<Vec<u32>> = []
+    let cursor: u64 = 8
+    for si in 0u64..n_ifds {
+        ifd_offsets[si] = cursor
+        let entries = specs[si].entries
+        let ifd_size = 2 + entries.len() * 12 + 4
+        cursor += ifd_size
+        let e_offs: Vec<u32> = Vec.filled(entries.len(), 0)
+        for ei in 0u64..entries.len() {
+            if entries[ei].extra.len() > 0 {
+                if cursor > 4_294_967_295 {
+                    fail TerrioError.InvalidArgument { message: "Classic GeoTIFF exceeds 4 GiB offset limit" }
+                }
+                e_offs[ei] = cursor.to_u32()
+                cursor += entries[ei].extra.len()
+                if cursor % 2 == 1 {
+                    cursor += 1
+                }
+            }
+        }
+        all_extra_offs.push(e_offs)
+    }
+
+    // Pass 2: assign image block offsets (in COG order, smallest overview first then main, or IFD order).
+    let block_order: Vec<u64> = []
+    if opts.cog && n_ifds > 1 {
+        let k = n_ifds
+        while k > 0 {
+            k -= 1
+            block_order.push(k)
+        }
+    } else {
+        for si in 0u64..n_ifds {
+            block_order.push(si)
+        }
+    }
+
+    for si in block_order {
+        let real_offs: Vec<u32> = Vec.with_capacity(specs[si].blocks.len())
+        for blk in specs[si].blocks {
+            if cursor > 4_294_967_295 {
+                fail TerrioError.InvalidArgument { message: "Classic GeoTIFF exceeds 4 GiB offset limit" }
+            }
+            real_offs.push(cursor.to_u32())
+            cursor += blk.len()
+        }
+        for ei in 0u64..specs[si].entries.len() {
+            let tg = specs[si].entries[ei].tag
+            if tg == 273 || tg == 324 {
+                specs[si].entries[ei] = tag_u32_array(tg, real_offs)
+                break
+            }
+        }
+    }
+    if cursor > 4_294_967_295 {
+        fail TerrioError.InvalidArgument { message: "Classic GeoTIFF exceeds 4 GiB offset limit" }
+    }
+
+    // Pass 3: serialize header, chained IFDs + extras, then image blocks.
+    let out = std.bytes.Bytes.with_capacity(cursor)
     out.push_byte('I')
     out.push_byte('I')
     out.push_u16_le(42)
     out.push_u32_le(8)
-    // IFD
-    out.push_u16_le(entries.len().to_u16())
-    for i in 0u64..entries.len() {
-        let e = entries[i]
-        out.push_u16_le(e.tag)
-        out.push_u16_le(e.ttype)
-        out.push_u32_le(e.count)
-        if e.extra.len() > 0 {
-            out.push_u32_le(extra_offsets[i])
-        } else {
-            out.push_u32_le(e.inline_val)
+    for si in 0u64..n_ifds {
+        let entries = specs[si].entries
+        let e_offs = all_extra_offs[si]
+        out.push_u16_le(entries.len().to_u16())
+        for ei in 0u64..entries.len() {
+            let e = entries[ei]
+            out.push_u16_le(e.tag)
+            out.push_u16_le(e.ttype)
+            out.push_u32_le(e.count)
+            if e.extra.len() > 0 {
+                out.push_u32_le(e_offs[ei])
+            } else {
+                out.push_u32_le(e.inline_val)
+            }
         }
-    }
-    out.push_u32_le(0)
-    // Tag extra payloads (2-byte aligned)
-    for e in entries {
-        if e.extra.len() > 0 {
-            out.push_bytes(e.extra.view_of())
-            if out.len() % 2 == 1 {
-                out.push_byte(0)
+        let next_off: u32 = if si + 1 < n_ifds { ifd_offsets[si + 1].to_u32() } else { 0u32 }
+        out.push_u32_le(next_off)
+        for e in entries {
+            if e.extra.len() > 0 {
+                out.push_bytes(e.extra.view_of())
+                if out.len() % 2 == 1 {
+                    out.push_byte(0)
+                }
             }
         }
     }
-    // Image blocks
-    for blk in blocks {
-        out.push_bytes(blk.view_of())
+    for si in block_order {
+        for blk in specs[si].blocks {
+            out.push_bytes(blk.view_of())
+        }
     }
     std.bytes.Bytes.into_vec(move out)
 }

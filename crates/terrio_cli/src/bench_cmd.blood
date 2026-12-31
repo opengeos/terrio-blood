@@ -69,6 +69,7 @@ pub fn run_benchmarks(scale: u64) -> Vec<BenchRow> needs { std.sys.Clock } fails
         transform: terrio.GeoTransform.north_up(-122.5, 38.0, 0.001, 0.001)?
         crs_spec: .Some("EPSG:4326")
         nodata: .None
+        mask: .None
         data: vals
     }
     let t2 = std.sys.Clock.now()
