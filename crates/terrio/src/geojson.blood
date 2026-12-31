@@ -151,24 +151,63 @@ pub fn parse_geojson(text: str, layer_name: str) -> VectorLayer fails { TerrioEr
     VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features }
 }
 
+priv fn hex_nibble(n: u8) -> str {
+    match n & 0xF {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
 priv fn push_json_escaped(mut out: str, s: str) {
     out.push("\"")
-    for i in 0u64..s.len() {
+    let run_start: u64 = 0
+    let n = s.len()
+    for i in 0u64..n {
         let ch = s.byte(i)
-        if ch == '"' {
-            out.push("\\\"")
-        } else if ch == '\\' {
-            out.push("\\\\")
-        } else if ch == '\n' {
-            out.push("\\n")
-        } else if ch == '\r' {
-            out.push("\\r")
-        } else if ch == '\t' {
-            out.push("\\t")
-        } else {
-            let v: view str = s[i..(i + 1)]
-            out.push(v.to_owned())
+        if ch == '"' || ch == '\\' || ch < 0x20 {
+            if i > run_start {
+                let v: view str = s[run_start..i]
+                out.push(v.to_owned())
+            }
+            if ch == '"' {
+                out.push("\\\"")
+            } else if ch == '\\' {
+                out.push("\\\\")
+            } else if ch == '\n' {
+                out.push("\\n")
+            } else if ch == '\r' {
+                out.push("\\r")
+            } else if ch == '\t' {
+                out.push("\\t")
+            } else if ch == 8 {
+                out.push("\\b")
+            } else if ch == 12 {
+                out.push("\\f")
+            } else {
+                out.push("\\u00")
+                out.push(hex_nibble(ch >> 4))
+                out.push(hex_nibble(ch))
+            }
+            run_start = i + 1
         }
+    }
+    if run_start < n {
+        let v: view str = s[run_start..n]
+        out.push(v.to_owned())
     }
     out.push("\"")
 }

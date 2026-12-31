@@ -314,7 +314,10 @@ priv fn wkb_parse_at(b: [u8], start: u64, depth: u64) -> (Geometry, u64) fails {
         3 => {
             let n_rings = wkb_u32(b, pos, le)?.to_u64()
             pos += 4
-            let rings: Vec<Vec<Point2>> = Vec.with_capacity(n_rings)
+            if n_rings > 10_000_000 || n_rings > (b.len() - pos) / 4 {
+                fail TerrioError.Format { message: "WKB polygon ring count out of bounds" }
+            }
+            let rings: Vec<Vec<Point2>> = []
             for _ in 0u64..n_rings {
                 let (pts, next) = wkb_read_pts(b, mut pos, le, dims)?
                 rings.push(pts)
@@ -325,7 +328,10 @@ priv fn wkb_parse_at(b: [u8], start: u64, depth: u64) -> (Geometry, u64) fails {
         4 => {
             let n = wkb_u32(b, pos, le)?.to_u64()
             pos += 4
-            let pts: Vec<Point2> = Vec.with_capacity(n)
+            if n > 10_000_000 || n > (b.len() - pos) / 5 {
+                fail TerrioError.Format { message: "WKB multipoint count out of bounds" }
+            }
+            let pts: Vec<Point2> = []
             for _ in 0u64..n {
                 let (sub, next) = wkb_parse_at(b, pos, depth + 1)?
                 if sub is .Point(p) { pts.push(p) }
@@ -336,7 +342,10 @@ priv fn wkb_parse_at(b: [u8], start: u64, depth: u64) -> (Geometry, u64) fails {
         5 => {
             let n = wkb_u32(b, pos, le)?.to_u64()
             pos += 4
-            let lines: Vec<Vec<Point2>> = Vec.with_capacity(n)
+            if n > 10_000_000 || n > (b.len() - pos) / 5 {
+                fail TerrioError.Format { message: "WKB multilinestring count out of bounds" }
+            }
+            let lines: Vec<Vec<Point2>> = []
             for _ in 0u64..n {
                 let (sub, next) = wkb_parse_at(b, pos, depth + 1)?
                 if sub is .LineString(pts) { lines.push(pts) }
@@ -347,7 +356,10 @@ priv fn wkb_parse_at(b: [u8], start: u64, depth: u64) -> (Geometry, u64) fails {
         6 => {
             let n = wkb_u32(b, pos, le)?.to_u64()
             pos += 4
-            let polys: Vec<Vec<Vec<Point2>>> = Vec.with_capacity(n)
+            if n > 10_000_000 || n > (b.len() - pos) / 5 {
+                fail TerrioError.Format { message: "WKB multipolygon count out of bounds" }
+            }
+            let polys: Vec<Vec<Vec<Point2>>> = []
             for _ in 0u64..n {
                 let (sub, next) = wkb_parse_at(b, pos, depth + 1)?
                 if sub is .Polygon(rings) { polys.push(rings) }

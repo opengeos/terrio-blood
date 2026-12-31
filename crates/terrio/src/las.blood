@@ -91,6 +91,9 @@ pub fn parse_las_header(b: [u8]) -> LasHeader fails { TerrioError } {
     let sys_id = las_ascii(b, 26, 32)
     let gen_sw = las_ascii(b, 58, 32)
     let header_size = las_u16(b, 94)
+    if header_size < 227 {
+        fail TerrioError.Format { message: "LAS header size $header_size is below the 227-byte minimum" }
+    }
     let offset_to_points = las_u32(b, 96)
     let num_vlrs = las_u32(b, 100)
     let raw_fmt = b[104]
@@ -247,7 +250,7 @@ priv fn push_fixed_ascii(mut b: std.bytes.Bytes, s: str, width: u64) {
     }
 }
 
-/// Encode points into an uncompressed LAS 1.2 (Point Format 0) byte buffer with optional WKT CRS VLR.
+/// Encode points into an uncompressed LAS 1.2 (Point Format 0) byte buffer with optional GeoTIFF CRS VLRs.
 pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fails { TerrioError } {
     let min_x = std.f64.INFINITY
     let max_x = std.f64.NEG_INFINITY
@@ -256,6 +259,14 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
     let min_z = std.f64.INFINITY
     let max_z = std.f64.NEG_INFINITY
     for p in pts {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) {
+            fail TerrioError.InvalidArgument { message: "LAS point coordinates must be finite" }
+        }
+        if p.return_number > 7 || p.num_returns > 7 || p.classification > 31 {
+            fail TerrioError.InvalidArgument {
+                message: "LAS Point Format 0 requires return_number <= 7, num_returns <= 7, classification <= 31"
+            }
+        }
         if p.x < min_x { min_x = p.x }
         if p.x > max_x { max_x = p.x }
         if p.y < min_y { min_y = p.y }
@@ -267,25 +278,72 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
         min_x = 0.0; max_x = 0.0; min_y = 0.0; max_y = 0.0; min_z = 0.0; max_z = 0.0
     }
     let scale = 0.001
+    let max_span = 2_147_483.0
+    if (max_x - min_x) > max_span || (max_y - min_y) > max_span || (max_z - min_z) > max_span {
+        fail TerrioError.InvalidArgument { message: "LAS point cloud extent exceeds signed 32-bit range at 0.001 scale" }
+    }
     let ox = min_x
     let oy = min_y
     let oz = min_z
 
-    // Optional GeoTIFF GeoKeyDirectory VLR when CRS is given
+    // Quantize bounds to match actual encoded integer coordinates (prevents decoded points exceeding header max).
+    let qmax_x = ox
+    let qmax_y = oy
+    let qmax_z = oz
+    if pts.len() > 0 {
+        let qx_i = std.f64.round((max_x - ox) / scale).to_i64()
+        let qy_i = std.f64.round((max_y - oy) / scale).to_i64()
+        let qz_i = std.f64.round((max_z - oz) / scale).to_i64()
+        qmax_x = ox + qx_i.to_f64() * scale
+        qmax_y = oy + qy_i.to_f64() * scale
+        qmax_z = oz + qz_i.to_f64() * scale
+    }
+
+    // LAS 1.2 compliant GeoTIFF CRS VLRs (tags 34735 / 34736 / 34737)
     let vlrs = std.bytes.Bytes.new()
     let n_vlrs: u32 = 0
     if crs_spec is .Some(cspec) {
         let crs = parse_crs(cspec)?
-        let wkt = terrio_crs.Crs.to_wkt1(crs)
-        let wb = std.bytes.of_str(wkt)
-        wb.push(0)
+        let gk = terrio_crs.geokeys.to_geokeys(crs) catch {
+            e => fail TerrioError.Crs { message: e.message.clone() }
+        }
+        let dir_bytes = std.bytes.Bytes.with_capacity(gk.directory.len() * 2)
+        for v in gk.directory {
+            dir_bytes.push_u16_le(v)
+        }
+        let dir_vec = std.bytes.Bytes.into_vec(move dir_bytes)
         vlrs.push_u16_le(0)
         push_fixed_ascii(mut vlrs, "LASF_Projection", 16)
-        vlrs.push_u16_le(2112)
-        vlrs.push_u16_le(wb.len().to_u16())
-        push_fixed_ascii(mut vlrs, "OGC WKT CRS", 32)
-        vlrs.push_bytes(wb.view_of())
-        n_vlrs = 1
+        vlrs.push_u16_le(34735)
+        vlrs.push_u16_le(dir_vec.len().to_u16())
+        push_fixed_ascii(mut vlrs, "GeoKeyDirectoryTag", 32)
+        vlrs.push_bytes(dir_vec.view_of())
+        n_vlrs += 1
+
+        if gk.doubles.len() > 0 {
+            let dbl_bytes = std.bytes.Bytes.with_capacity(gk.doubles.len() * 8)
+            for d in gk.doubles {
+                dbl_bytes.push_u64_le(std.f64.to_bits(d))
+            }
+            let dbl_vec = std.bytes.Bytes.into_vec(move dbl_bytes)
+            vlrs.push_u16_le(0)
+            push_fixed_ascii(mut vlrs, "LASF_Projection", 16)
+            vlrs.push_u16_le(34736)
+            vlrs.push_u16_le(dbl_vec.len().to_u16())
+            push_fixed_ascii(mut vlrs, "GeoDoubleParamsTag", 32)
+            vlrs.push_bytes(dbl_vec.view_of())
+            n_vlrs += 1
+        }
+        if !gk.ascii.is_empty() {
+            let asc_vec = std.bytes.of_str(gk.ascii)
+            vlrs.push_u16_le(0)
+            push_fixed_ascii(mut vlrs, "LASF_Projection", 16)
+            vlrs.push_u16_le(34737)
+            vlrs.push_u16_le(asc_vec.len().to_u16())
+            push_fixed_ascii(mut vlrs, "GeoAsciiParamsTag", 32)
+            vlrs.push_bytes(asc_vec.view_of())
+            n_vlrs += 1
+        }
     }
     let vlr_vec = std.bytes.Bytes.into_vec(move vlrs)
     let hdr_size: u16 = 227
@@ -294,7 +352,7 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
     let out = std.bytes.Bytes.with_capacity(pts_off.to_u64() + pts.len() * 20)
     out.push_str("LASF")
     out.push_u16_le(0) // File Source ID
-    out.push_u16_le(if n_vlrs > 0 { 16 } else { 0 }) // Global Encoding (bit 4 = WKT)
+    out.push_u16_le(0) // Global Encoding (0 for LAS 1.2 GeoTIFF CRS)
     for _ in 0..16 { out.push_byte(0) } // Project ID GUID
     out.push_byte(1) // Version major
     out.push_byte(2) // Version minor
@@ -307,21 +365,29 @@ pub fn write_las_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>) -> Vec<u8> fai
     out.push_u32_le(n_vlrs)
     out.push_byte(0) // Point format 0
     out.push_u16_le(20) // Record length
+    let ret_counts: Vec<u32> = [0, 0, 0, 0, 0]
+    for p in pts {
+        if p.return_number >= 1 && p.return_number <= 5 {
+            let ridx = (p.return_number - 1).to_u64()
+            ret_counts[ridx] += 1
+        }
+    }
     out.push_u32_le(pts.len().to_u32())
-    out.push_u32_le(pts.len().to_u32()) // Return 1 count
-    for _ in 0..4 { out.push_u32_le(0) } // Returns 2..5
+    for rc in ret_counts {
+        out.push_u32_le(rc)
+    }
     out.push_u64_le(std.f64.to_bits(scale))
     out.push_u64_le(std.f64.to_bits(scale))
     out.push_u64_le(std.f64.to_bits(scale))
     out.push_u64_le(std.f64.to_bits(ox))
     out.push_u64_le(std.f64.to_bits(oy))
     out.push_u64_le(std.f64.to_bits(oz))
-    out.push_u64_le(std.f64.to_bits(max_x))
-    out.push_u64_le(std.f64.to_bits(min_x))
-    out.push_u64_le(std.f64.to_bits(max_y))
-    out.push_u64_le(std.f64.to_bits(min_y))
-    out.push_u64_le(std.f64.to_bits(max_z))
-    out.push_u64_le(std.f64.to_bits(min_z))
+    out.push_u64_le(std.f64.to_bits(qmax_x))
+    out.push_u64_le(std.f64.to_bits(ox))
+    out.push_u64_le(std.f64.to_bits(qmax_y))
+    out.push_u64_le(std.f64.to_bits(oy))
+    out.push_u64_le(std.f64.to_bits(qmax_z))
+    out.push_u64_le(std.f64.to_bits(oz))
     out.push_bytes(vlr_vec.view_of())
 
     for p in pts {

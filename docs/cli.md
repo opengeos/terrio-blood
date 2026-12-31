@@ -12,7 +12,7 @@ Commands:
   info <PATH>                 Inspect raster, vector, LAS, or Zarr metadata, CRS, bounds, and COG status
   stats <PATH>                Compute per-band raster statistics
   convert <SRC> <DST>         Convert raster (GeoTIFF/COG) or vector (GeoJSON/Shapefile/CSV)
-  clip <SRC> <DST>            Clip raster or vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
+  clip <SRC> <DST>            Clip raster or bbox-filter vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
   warp <SRC> <DST>            Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`)
   reproject <SRC> <DST>       Reproject vector layer (`--to <CRS>`)
   filter <SRC> <DST>          Filter vector features (`--where KEY=VALUE`)
@@ -42,7 +42,7 @@ terrio info dem.tif
 terrio stats dem.tif
 terrio convert dem.tif dem_cog.tif --cog --compress zstd --tile-size 256
 terrio clip dem.tif sub.tif --bounds -122.5 37.5 -122.0 38.0
-terrio warp dem.tif dem_3857.tif --to EPSG:3857 --resampling bilinear --cog
+terrio warp dem.tif dem_3857.tif --to EPSG:3857 --resampling bilinear
 terrio cog validate dem_cog.tif
 ```
 

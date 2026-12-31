@@ -5,14 +5,16 @@ namespace terrio_cli
 /// Format LAS / LAZ header metadata for `terrio info`.
 pub fn format_las_info(path: str, byte_size: u64, hdr: terrio.LasHeader) -> str {
     let fmt = if hdr.is_laz { "LAZ" } else { "LAS" }
-    let crs_str = hdr.crs_spec ?? "(none)"
+    let crs_str = sanitize_terminal_str(hdr.crs_spec ?? "(none)")
+    let sw = sanitize_terminal_str(hdr.generating_software)
+    let p_clean = sanitize_terminal_str(path)
     let x0 = fmt_f64_trim(hdr.min_x, 4)
     let y0 = fmt_f64_trim(hdr.min_y, 4)
     let z0 = fmt_f64_trim(hdr.min_z, 4)
     let x1 = fmt_f64_trim(hdr.max_x, 4)
     let y1 = fmt_f64_trim(hdr.max_y, 4)
     let z1 = fmt_f64_trim(hdr.max_z, 4)
-    "Path:      $path\nFormat:    $fmt ${hdr.version_major}.${hdr.version_minor}\nKind:      PointCloud\nBytes:     $byte_size\nPoints:    ${hdr.point_count} (format ${hdr.point_format}, ${hdr.point_record_len} B/pt)\nSoftware:  ${hdr.generating_software}\nCRS:       $crs_str\nBounds 3D: [$x0, $y0, $z0] - [$x1, $y1, $z1]\n"
+    "Path:      $p_clean\nFormat:    $fmt ${hdr.version_major}.${hdr.version_minor}\nKind:      PointCloud\nBytes:     $byte_size\nPoints:    ${hdr.point_count} (format ${hdr.point_format}, ${hdr.point_record_len} B/pt)\nSoftware:  $sw\nCRS:       $crs_str\nBounds 3D: [$x0, $y0, $z0] - [$x1, $y1, $z1]\n"
 }
 
 /// Format Zarr v2/v3 metadata for `terrio info`.
@@ -27,7 +29,44 @@ pub fn format_zarr_info(path: str, meta: terrio.ZarrMeta) -> str {
         if i > 0 { ch.push(" x ") }
         std.text.push_u64(mut ch, meta.chunks[i])
     }
-    "Path:   $path\nFormat: Zarr v${meta.zarr_format}\nKind:   Multidim\nShape:  $sh\nChunks: $ch\nDType:  ${meta.data_type}\nCodec:  ${meta.codec}\n"
+    let p_clean = sanitize_terminal_str(path)
+    let dt = sanitize_terminal_str(meta.data_type)
+    let codec = sanitize_terminal_str(meta.codec)
+    "Path:   $p_clean\nFormat: Zarr v${meta.zarr_format}\nKind:   Multidim\nShape:  $sh\nChunks: $ch\nDType:  $dt\nCodec:  $codec\n"
+}
+
+pub fn sanitize_terminal_str(s: str) -> str {
+    let out = ""
+    let run_start: u64 = 0
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch < 0x20 || ch == 0x7F {
+            if i > run_start {
+                let v: view str = s[run_start..i]
+                out.push(v.to_owned())
+            }
+            out.push(" ")
+            i += 1
+            run_start = i
+        } else if ch == 0xC2 && i + 1 < n && s.byte(i + 1) >= 0x80 && s.byte(i + 1) <= 0x9F {
+            if i > run_start {
+                let v: view str = s[run_start..i]
+                out.push(v.to_owned())
+            }
+            out.push(" ")
+            i += 2
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+    if run_start < n {
+        let v: view str = s[run_start..n]
+        out.push(v.to_owned())
+    }
+    out
 }
 
 pub fn run_stac_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
@@ -37,26 +76,32 @@ pub fn run_stac_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
     let txt = std.sys.Fs.read_text(args[1]) catch {
         std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("error reading ${args[1]}: $kind")
+            std.sys.Stdio.eprintln(sanitize_terminal_str("error reading ${args[1]}: $kind"))
             return 1
         }
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("error: ${args[1]} is not valid UTF-8")
+            std.sys.Stdio.eprintln(sanitize_terminal_str("error: ${args[1]} is not valid UTF-8"))
             return 1
         }
     }
     let items = terrio.parse_stac_items(txt) catch {
         e => {
-            std.sys.Stdio.eprintln("error: $e")
+            std.sys.Stdio.eprintln("error: ${sanitize_terminal_str("$e")}")
             return 1
         }
     }
     let out = "STAC Items: ${items.len()}\n"
     for it in items {
-        let crs = it.crs_spec ?? "(none)"
-        out.push("Item: ${it.id} (collection=${it.collection}, datetime=${it.datetime}, crs=$crs, assets=${it.assets.len()})\n")
+        let crs = sanitize_terminal_str(it.crs_spec ?? "(none)")
+        let id = sanitize_terminal_str(it.id)
+        let col = sanitize_terminal_str(it.collection)
+        let dt = sanitize_terminal_str(it.datetime)
+        out.push("Item: $id (collection=$col, datetime=$dt, crs=$crs, assets=${it.assets.len()})\n")
         for a in it.assets {
-            out.push("  - ${a.key}: ${a.href} (${a.media_type})\n")
+            let k = sanitize_terminal_str(a.key)
+            let href = sanitize_terminal_str(a.href)
+            let mt = sanitize_terminal_str(a.media_type)
+            out.push("  - $k: $href ($mt)\n")
         }
     }
     write_out(out)

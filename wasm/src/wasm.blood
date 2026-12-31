@@ -32,16 +32,24 @@ pub fn detect_magic4(magic_le: u32) -> i32 {
     format_code(terrio.detect_format_bytes(buf))
 }
 
-/// Reproject a 3D point `(x, y, z)` between two EPSG integer codes.
-/// Writes `[x, y]` (or `[x, y, z]` when `out.len() >= 3`). Returns `0` on success.
+/// Reproject a 3D point `(x, y, z)` between two EPSG integer codes (GIS `(x/lon, y/lat)` order).
+/// Writes `[x, y]` (or `[x, y, z]` when `out.len() >= 3`).
+/// Returns `0` on success, `-1` if `out.len() < 2`, `-2` on invalid CRS or out-of-domain coordinate,
+/// or `-3` if any input coordinate is NaN or infinite. Leaves `out` unchanged on error.
 @export("terrio_transform_epsg")
 pub fn transform_epsg(src_epsg: u32, dst_epsg: u32, x: f64, y: f64, z: f64, mut out: [f64]) -> i32 {
     if out.len() < 2 {
         return -1
     }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return -3
+    }
     let pt = try {
         let (src, dst) = terrio_crs.Crs.from_epsg_pair(src_epsg, dst_epsg)?
         let tf = terrio_crs.Transform.new(src, dst)
+        terrio.validate_crs_coord(tf, x, y) catch {
+            terrio.TerrioError.Io { .. } | terrio.TerrioError.Format { .. } | terrio.TerrioError.Unsupported { .. } | terrio.TerrioError.InvalidArgument { .. } | terrio.TerrioError.Crs { .. } => return -2
+        }
         terrio_crs.Transform.transform_3d(tf, x, y, z)?
     } catch {
         terrio_crs.proj.CrsError { .. } => return -2
@@ -55,7 +63,9 @@ pub fn transform_epsg(src_epsg: u32, dst_epsg: u32, x: f64, y: f64, z: f64, mut 
 }
 
 /// Reproject a 2D bounding box `(min_x, min_y, max_x, max_y)` between two EPSG integer codes.
-/// Writes `[min_x, min_y, max_x, max_y]` into `out` (length >= 4). Returns `0` on success.
+/// Writes `[min_x, min_y, max_x, max_y]` into `out` (length >= 4).
+/// Returns `0` on success, `-1` if `out.len() < 4`, `-2` on CRS/transform error,
+/// or `-3` if any bound is NaN or infinite. Leaves `out` unchanged on error.
 @export("terrio_transform_bounds_epsg")
 pub fn transform_bounds_epsg(
     src_epsg: u32,
@@ -69,9 +79,21 @@ pub fn transform_bounds_epsg(
     if out.len() < 4 {
         return -1
     }
+    if !std.f64.is_finite(min_x) || !std.f64.is_finite(min_y) || !std.f64.is_finite(max_x) || !std.f64.is_finite(max_y) {
+        return -3
+    }
+    if min_x > max_x || min_y > max_y {
+        return -2
+    }
     let b = try {
         let (src, dst) = terrio_crs.Crs.from_epsg_pair(src_epsg, dst_epsg)?
         let tf = terrio_crs.Transform.new(src, dst)
+        terrio.validate_crs_coord(tf, min_x, min_y) catch {
+            terrio.TerrioError.Io { .. } | terrio.TerrioError.Format { .. } | terrio.TerrioError.Unsupported { .. } | terrio.TerrioError.InvalidArgument { .. } | terrio.TerrioError.Crs { .. } => return -2
+        }
+        terrio.validate_crs_coord(tf, max_x, max_y) catch {
+            terrio.TerrioError.Io { .. } | terrio.TerrioError.Format { .. } | terrio.TerrioError.Unsupported { .. } | terrio.TerrioError.InvalidArgument { .. } | terrio.TerrioError.Crs { .. } => return -2
+        }
         terrio_crs.Transform.transform_bounds(tf, terrio_crs.proj.Bounds2 { min_x, min_y, max_x, max_y })?
     } catch {
         terrio_crs.proj.CrsError { .. } => return -2
@@ -114,7 +136,7 @@ pub fn wkt_metrics(wkt_utf8: [u8], mut out: [f64]) -> i32 {
     0
 }
 
-/// Inspect an in-memory GeoTIFF / BigTIFF buffer and write
+/// Inspect an in-memory GeoTIFF / BigTIFF buffer (header/IFD metadata only, no pixel decoding) and write
 /// `[width, height, bands, epsg_or_0, min_x, min_y, max_x, max_y, is_cog_flag]` into `out` (length >= 9).
 /// Returns `0` on success, `-1` if `out.len() < 9`, `-2` on parse failure.
 @export("terrio_geotiff_probe")
@@ -122,7 +144,7 @@ pub fn geotiff_probe(data: [u8], mut out: [f64]) -> i32 {
     if out.len() < 9 {
         return -1
     }
-    let buf = terrio.read_geotiff_bytes(data) catch {
+    let buf = terrio.read_geotiff_meta_bytes(data) catch {
         terrio.TerrioError.Io { .. } | terrio.TerrioError.Format { .. } | terrio.TerrioError.Unsupported { .. } | terrio.TerrioError.InvalidArgument { .. } | terrio.TerrioError.Crs { .. } => return -2
     }
     out[0] = buf.width.to_f64()
@@ -193,11 +215,26 @@ test "detect_magic4, EPSG transform, WKT, GeoTIFF, and GeoJSON WASM exports" {
     assert std.f64.abs(pt[1] - 4547675.354340558) < 1e-4
     assert std.f64.abs(pt[2] - 12.5) < 1e-6
 
+    // Valid latitude 80 deg succeeds; out-of-domain latitude 100 deg fails with -2 and preserves `out`.
+    assert transform_epsg(4326, 3857, 0.0, 80.0, 0.0, mut pt.view_of_mut()) == 0
+    let saved_x = pt[0]
+    let saved_y = pt[1]
+    assert transform_epsg(4326, 3857, 0.0, 100.0, 0.0, mut pt.view_of_mut()) == -2
+    assert pt[0] == saved_x && pt[1] == saved_y
+
+    // Non-finite inputs fail with -3 and preserve `out`.
+    assert transform_epsg(4326, 3857, std.f64.NAN, 0.0, 0.0, mut pt.view_of_mut()) == -3
+    assert transform_epsg(4326, 3857, 0.0, std.f64.INFINITY, 0.0, mut pt.view_of_mut()) == -3
+    assert pt[0] == saved_x && pt[1] == saved_y
+
     let bb: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
     assert transform_bounds_epsg(3031, 4326, -1_000_000.0, -1_000_000.0, 1_000_000.0, 1_000_000.0, mut bb.view_of_mut()) == 0
     assert std.f64.abs(bb[0] - (-180.0)) < 1e-6
     assert std.f64.abs(bb[1] - (-90.0)) < 1e-6
     assert std.f64.abs(bb[2] - 180.0) < 1e-6
+    assert transform_bounds_epsg(4326, 3857, std.f64.NAN, 0.0, 1.0, 1.0, mut bb.view_of_mut()) == -3
+    assert transform_bounds_epsg(4326, 3857, 10.0, 0.0, 0.0, 1.0, mut bb.view_of_mut()) == -2
+    assert transform_bounds_epsg(4326, 3857, 0.0, -10.0, 10.0, 100.0, mut bb.view_of_mut()) == -2
 
     let wkt_bytes = std.bytes.of_str("POLYGON ((0 0, 10 0, 10 5, 0 5, 0 0))")
     let wout: Vec<f64> = Vec.filled(7, 0.0)

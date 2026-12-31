@@ -167,7 +167,7 @@ pub fn parse_shapefile_bytes(
                         if stype == 3 || stype == 13 || stype == 23 {
                             if rings.len() == 1 { .Some(.LineString(rings[0].clone())) } else { .Some(.MultiLineString(rings)) }
                         } else {
-                            .Some(.Polygon(rings))
+                            .Some(classify_shp_polygon_parts(rings))
                         }
                     }
                 }
@@ -271,9 +271,91 @@ priv fn encode_poly_record(shape_type: u32, rings: Vec<Vec<Point2>>) -> Vec<u8> 
     std.bytes.Bytes.into_vec(move rec)
 }
 
+priv fn shp_ring_signed_area(pts: Vec<Point2>) -> f64 {
+    if pts.len() < 3 { return 0.0 }
+    let sum = 0.0
+    for i in 0u64..(pts.len() - 1) {
+        sum += pts[i].x * pts[i + 1].y - pts[i + 1].x * pts[i].y
+    }
+    0.5 * sum
+}
+
+priv fn reverse_ring(pts: Vec<Point2>) -> Vec<Point2> {
+    let out: Vec<Point2> = Vec.with_capacity(pts.len())
+    let i = pts.len()
+    while i > 0 {
+        i -= 1
+        out.push(pts[i])
+    }
+    out
+}
+
+/// Orient a ring clockwise (`want_cw = true`, signed area < 0) or counter-clockwise (`want_cw = false`, signed area > 0).
+priv fn orient_ring(pts: Vec<Point2>, want_cw: bool) -> Vec<Point2> {
+    let sa = shp_ring_signed_area(pts)
+    if (want_cw && sa > 0.0) || (!want_cw && sa < 0.0) {
+        reverse_ring(pts)
+    } else {
+        pts.clone()
+    }
+}
+
+/// Classify ESRI Shapefile polygon rings into `Polygon` or `MultiPolygon` by winding order
+/// (clockwise = outer ring, counter-clockwise = hole per ESRI Shapefile spec).
+priv fn classify_shp_polygon_parts(rings: Vec<Vec<Point2>>) -> Geometry {
+    if rings.len() <= 1 {
+        return .Polygon(rings.clone())
+    }
+    let polys: Vec<Vec<Vec<Point2>>> = []
+    for r in rings {
+        let sa = shp_ring_signed_area(r)
+        if sa <= 0.0 || polys.len() == 0 {
+            // Clockwise outer ring (or first ring fallback) starts a new polygon
+            polys.push([r.clone()])
+        } else {
+            // Counter-clockwise hole attaches to the most recent outer ring
+            let idx = polys.len() - 1
+            polys[idx].push(r.clone())
+        }
+    }
+    if polys.len() == 1 {
+        .Polygon(polys[0].clone())
+    } else {
+        .MultiPolygon(polys)
+    }
+}
+
+priv fn encode_multipoint_record(pts: Vec<Point2>) -> Vec<u8> {
+    let rec = std.bytes.Bytes.new()
+    rec.push_u32_le(8)
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    for p in pts {
+        min_x = std.f64.min(min_x, p.x)
+        min_y = std.f64.min(min_y, p.y)
+        max_x = std.f64.max(max_x, p.x)
+        max_y = std.f64.max(max_y, p.y)
+    }
+    if !std.f64.is_finite(min_x) {
+        min_x = 0.0; min_y = 0.0; max_x = 0.0; max_y = 0.0
+    }
+    rec.push_u64_le(std.f64.to_bits(min_x))
+    rec.push_u64_le(std.f64.to_bits(min_y))
+    rec.push_u64_le(std.f64.to_bits(max_x))
+    rec.push_u64_le(std.f64.to_bits(max_y))
+    rec.push_u32_le(pts.len().to_u32())
+    for p in pts {
+        rec.push_u64_le(std.f64.to_bits(p.x))
+        rec.push_u64_le(std.f64.to_bits(p.y))
+    }
+    std.bytes.Bytes.into_vec(move rec)
+}
+
 /// Write a `VectorLayer` as ESRI Shapefile (`.shp`, `.shx`, `.dbf`, and `.prj` if CRS present).
 pub fn write_shapefile(path: str, layer: VectorLayer) needs { std.sys.Fs } fails { TerrioError } {
-    // Infer primary shape type from first non-null geometry (1=Point, 3=PolyLine, 5=Polygon)
+    // Infer primary shape type from first non-null geometry (1=Point, 3=PolyLine, 5=Polygon, 8=MultiPoint)
     let stype: u32 = 1
     for feat in layer.features {
         if feat.geometry is .Some(g) {
@@ -290,6 +372,11 @@ pub fn write_shapefile(path: str, layer: VectorLayer) needs { std.sys.Fs } fails
     let recs: Vec<Vec<u8>> = []
     for feat in layer.features {
         let content: Vec<u8> = match feat.geometry {
+            .None => {
+                let b = std.bytes.Bytes.new()
+                b.push_u32_le(0)
+                std.bytes.Bytes.into_vec(move b)
+            }
             .Some(.Point(p)) if stype == 1 => {
                 let b = std.bytes.Bytes.new()
                 b.push_u32_le(1)
@@ -299,18 +386,27 @@ pub fn write_shapefile(path: str, layer: VectorLayer) needs { std.sys.Fs } fails
             }
             .Some(.LineString(pts)) if stype == 3 => encode_poly_record(3, [pts.clone()])
             .Some(.MultiLineString(lines)) if stype == 3 => encode_poly_record(3, lines)
-            .Some(.Polygon(rings)) if stype == 5 => encode_poly_record(5, rings)
+            .Some(.Polygon(rings)) if stype == 5 => {
+                let oriented: Vec<Vec<Point2>> = []
+                for ri in 0u64..rings.len() {
+                    oriented.push(orient_ring(rings[ri], ri == 0))
+                }
+                encode_poly_record(5, oriented)
+            }
             .Some(.MultiPolygon(polys)) if stype == 5 => {
                 let all_rings: Vec<Vec<Point2>> = []
                 for rings in polys {
-                    for r in rings { all_rings.push(r.clone()) }
+                    for ri in 0u64..rings.len() {
+                        all_rings.push(orient_ring(rings[ri], ri == 0))
+                    }
                 }
                 encode_poly_record(5, all_rings)
             }
-            _ => {
-                let b = std.bytes.Bytes.new()
-                b.push_u32_le(0)
-                std.bytes.Bytes.into_vec(move b)
+            .Some(.MultiPoint(pts)) if stype == 8 => encode_multipoint_record(pts)
+            .Some(other) => {
+                fail TerrioError.Unsupported {
+                    feature: "mixed Shapefile geometry type ${Geometry.type_name(other)} in shape type $stype layer"
+                }
             }
         }
         recs.push(move content)
@@ -336,12 +432,17 @@ pub fn write_shapefile(path: str, layer: VectorLayer) needs { std.sys.Fs } fails
         cur_word += 4 + clen
     }
 
-    // Build dBASE III (.dbf) table with string fields (max 80 chars each)
+    // Build dBASE III (.dbf) table with validated field names (<= 11 bytes), dynamic widths (<= 254), and N/C types.
     let field_names: Vec<str> = []
     let seen: Set<str> = Set.new()
     for feat in layer.features {
         for k in feat.properties.keys_view() {
             if seen.insert(k.clone()) {
+                if k.len() > 11 {
+                    fail TerrioError.InvalidArgument {
+                        message: "Shapefile DBF field name `$k` exceeds 11-byte limit"
+                    }
+                }
                 field_names.push(k.clone())
             }
         }
@@ -349,9 +450,50 @@ pub fn write_shapefile(path: str, layer: VectorLayer) needs { std.sys.Fs } fails
     if field_names.len() == 0 {
         field_names.push("FID")
     }
-    let flen: u64 = 64
+    let col_widths: Vec<u64> = []
+    let col_types: Vec<u8> = []
+    let col_decs: Vec<u8> = []
+    let total_rec_len: u64 = 1
+    for fname in field_names {
+        let all_int = true
+        let all_num = true
+        let saw_val = false
+        let max_len: u64 = 1
+        for i in 0u64..layer.features.len() {
+            let feat = layer.features[i]
+            if feat.properties.get_view(fname) is .Some(vv) {
+                let fv = vv.to_owned()
+                let txt = FieldValue.to_text(fv)
+                if txt.len() > max_len { max_len = txt.len() }
+                match fv {
+                    .Null => {}
+                    .Int(_) => { saw_val = true }
+                    .Float(_) => { saw_val = true; all_int = false }
+                    _ => { saw_val = true; all_int = false; all_num = false }
+                }
+            } else if fname == "FID" {
+                saw_val = true
+                let s = ""
+                std.text.push_u64(mut s, i + 1)
+                if s.len() > max_len { max_len = s.len() }
+            }
+        }
+        if max_len > 254 {
+            fail TerrioError.InvalidArgument {
+                message: "Shapefile DBF value in field `$fname` exceeds 254-byte limit"
+            }
+        }
+        let use_num = saw_val && all_num && max_len <= 18
+        let ftype: u8 = if use_num { 'N' } else { 'C' }
+        let fdec: u8 = if use_num && !all_int { 6 } else { 0 }
+        let fwidth = if use_num && max_len < 10 { 10u64 } else { max_len }
+        col_widths.push(fwidth)
+        col_types.push(ftype)
+        col_decs.push(fdec)
+        total_rec_len += fwidth
+    }
     let hdr_len = (32 + field_names.len() * 32 + 1).to_u16()
-    let rec_len = (1 + field_names.len() * flen).to_u16()
+    let rec_len = total_rec_len.to_u16()
     let dbf = std.bytes.Bytes.new()
     dbf.push_byte(3) // dBASE III
     dbf.push_byte(126); dbf.push_byte(1); dbf.push_byte(1)
@@ -359,21 +501,24 @@ pub fn write_shapefile(path: str, layer: VectorLayer) needs { std.sys.Fs } fails
     dbf.push_u16_le(hdr_len)
     dbf.push_u16_le(rec_len)
     for _ in 0..20 { dbf.push_byte(0) }
-    for fname in field_names {
-        let nb = std.bytes.of_str(fname)
+    for fi in 0u64..field_names.len() {
+        let nb = std.bytes.of_str(field_names[fi])
         for bi in 0u64..11 {
             dbf.push_byte(if bi < nb.len() { nb[bi] } else { 0 })
         }
-        dbf.push_byte('C')
+        dbf.push_byte(col_types[fi])
         for _ in 0..4 { dbf.push_byte(0) }
-        dbf.push_byte(flen.to_u8())
-        for _ in 0..15 { dbf.push_byte(0) }
+        dbf.push_byte(col_widths[fi].to_u8())
+        dbf.push_byte(col_decs[fi])
+        for _ in 0..14 { dbf.push_byte(0) }
     }
     dbf.push_byte(0x0D)
     for i in 0u64..layer.features.len() {
         let feat = layer.features[i]
         dbf.push_byte(' ')
-        for fname in field_names {
+        for fi in 0u64..field_names.len() {
+            let fname = field_names[fi]
+            let fwidth = col_widths[fi]
             let txt = if feat.properties.get_view(fname) is .Some(vv) {
                 FieldValue.to_text(vv.to_owned())
             } else if fname == "FID" {
@@ -384,7 +529,7 @@ pub fn write_shapefile(path: str, layer: VectorLayer) needs { std.sys.Fs } fails
                 ""
             }
             let tb = std.bytes.of_str(txt)
-            for bi in 0u64..flen {
+            for bi in 0u64..fwidth {
                 dbf.push_byte(if bi < tb.len() { tb[bi] } else { ' ' })
             }
         }

@@ -52,21 +52,29 @@
         status.textContent = "Loaded terrio.wasm (zero host imports).";
 
         const runCrs = () => {
-          const r = terrio.transformEpsg(
-            Number(document.getElementById("srcEpsg").value),
-            Number(document.getElementById("dstEpsg").value),
-            Number(document.getElementById("ptX").value),
-            Number(document.getElementById("ptY").value),
-            0
-          );
-          document.getElementById("outCrs").textContent = JSON.stringify(r, null, 2);
+          try {
+            const r = terrio.transformEpsg(
+              Number(document.getElementById("srcEpsg").value),
+              Number(document.getElementById("dstEpsg").value),
+              Number(document.getElementById("ptX").value),
+              Number(document.getElementById("ptY").value),
+              0
+            );
+            document.getElementById("outCrs").textContent = JSON.stringify(r, null, 2);
+          } catch (err) {
+            document.getElementById("outCrs").textContent = `Error: ${err.message}`;
+          }
         };
         document.getElementById("btnCrs").addEventListener("click", runCrs);
         runCrs();
 
         const runWkt = () => {
-          const r = terrio.wktMetrics(document.getElementById("wktInput").value);
-          document.getElementById("outWkt").textContent = JSON.stringify(r, null, 2);
+          try {
+            const r = terrio.wktMetrics(document.getElementById("wktInput").value);
+            document.getElementById("outWkt").textContent = JSON.stringify(r, null, 2);
+          } catch (err) {
+            document.getElementById("outWkt").textContent = `Error: ${err.message}`;
+          }
         };
         document.getElementById("btnWkt").addEventListener("click", runWkt);
         runWkt();
@@ -74,15 +82,21 @@
         document.getElementById("fileInput").addEventListener("change", async (ev) => {
           const file = ev.target.files?.[0];
           if (!file) return;
-          const buf = new Uint8Array(await file.arrayBuffer());
-          const fmt = terrio.detectMagic4(buf);
-          let summary;
-          if (fmt === "GeoTIFF" || fmt === "BigTIFF") {
-            summary = { format: fmt, ...terrio.probeGeoTiff(buf) };
-          } else {
-            summary = { format: fmt, ...terrio.summarizeGeoJson(buf) };
+          try {
+            const buf = new Uint8Array(await file.arrayBuffer());
+            const fmt = terrio.detectMagic4(buf);
+            let summary;
+            if (fmt === "GeoTIFF" || fmt === "BigTIFF") {
+              summary = { format: fmt, ...terrio.probeGeoTiff(buf) };
+            } else if (fmt === "GeoJSON") {
+              summary = { format: fmt, ...terrio.summarizeGeoJson(buf) };
+            } else {
+              summary = { format: fmt, note: "Supported browser inspection formats: GeoTIFF, BigTIFF, GeoJSON" };
+            }
+            document.getElementById("outFile").textContent = JSON.stringify(summary, null, 2);
+          } catch (err) {
+            document.getElementById("outFile").textContent = `Error: ${err.message}`;
           }
-          document.getElementById("outFile").textContent = JSON.stringify(summary, null, 2);
         });
       } catch (err) {
         status.textContent = `Could not load ./terrio.wasm: ${err.message}`;

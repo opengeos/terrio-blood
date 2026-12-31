@@ -11,7 +11,7 @@ priv fn usage_text() -> str {
       terrio info <PATH>          Inspect raster or vector metadata, CRS, bounds, and COG status
       terrio stats <PATH>         Compute per-band raster statistics
       terrio convert <SRC> <DST>  Convert raster (GeoTIFF/COG) or vector (GeoJSON/Shapefile/CSV)
-      terrio clip <SRC> <DST>     Clip raster or vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
+      terrio clip <SRC> <DST>     Clip raster or bbox-filter vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
       terrio warp <SRC> <DST>     Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`)
       terrio reproject <S> <D>    Reproject vector layer (`--to <CRS>`)
       terrio filter <SRC> <DST>   Filter vector features (`--where KEY=VALUE`)

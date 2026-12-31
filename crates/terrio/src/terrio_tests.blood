@@ -128,6 +128,10 @@ test "CRS point, bounds, raster bounds, and VectorLayer reprojection via terrio_
     let .Some(b) = VectorLayer.bounds(l93) else { assert false; return }
     assert_near(b.min_x, 652469.0227091359, 1e-3)
     assert_near(b.min_y, 6862035.259420079, 1e-3)
+    // Geographic latitude domain check: 80 deg succeeds, 100 deg fails.
+    let lat80 = reproject_point("EPSG:4326", "EPSG:3857", Point2 { x: 0.0, y: 80.0 })?
+    assert std.f64.is_finite(lat80.y) && lat80.y > 0.0
+    assert (try reproject_point("EPSG:4326", "EPSG:3857", Point2 { x: 0.0, y: 100.0 })).is_err()
 }
 
 test "GeoTIFF/COG write and read round-trip (DEFLATE, ZSTD, tiled COG, stats, clip, resample, warp)" {
@@ -202,18 +206,35 @@ test "GeoTIFF/COG write and read round-trip (DEFLATE, ZSTD, tiled COG, stats, cl
     let wb = RasterBuffer.bounds(warped)
     assert wb.min_x < -13_600_000.0 && wb.max_x > -13_500_000.0
     assert_near(warped.data[4 * 8 + 4], 44.0, 4.0)
+    // Metadata-only reader avoids pixel allocation while matching dimensions and CRS.
+    let meta = read_geotiff_meta_bytes(cog_bytes.view_of())?
+    assert meta.width == 8 && meta.height == 8 && meta.data.len() == 0
+    assert meta.crs_spec == .Some("EPSG:4326")
+
+    // Signed I64 GeoTIFF round-trip preserves negative pixel values.
+    let i64_vals: Vec<f64> = [-42.0, 0.0, 123456.0, -999999.0]
+    let i64_buf = RasterBuffer {
+        width: 2, height: 2, band_count: 1, pixel_type: .I64,
+        compression: 1, is_tiled: false, tile_width: 0, tile_length: 0,
+        is_bigtiff: false, overview_count: 0, transform: gt,
+        crs_spec: .Some("EPSG:4326"), nodata: .None, data: i64_vals,
+    }
+    let i64_bytes = write_geotiff_bytes(i64_buf, GeoTiffWriteOptions.default())?
+    let i64_rt = read_geotiff_bytes(i64_bytes.view_of())?
+    assert_near(i64_rt.data[0], -42.0, 1e-6)
+    assert_near(i64_rt.data[3], -999999.0, 1e-6)
 }
 
 test "WKT, WKB, planar geometry ops, GeoJSON, Shapefile, and CSV round-trips" {
     let poly_wkt = "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 4 2, 4 4, 2 4, 2 2))"
     let g = parse_wkt_geom(poly_wkt)?
     assert Geometry.is_valid(g)
-    // 10x10 outer square minus 2x2 hole = 96.0
+    // 10x10 outer square minus 2x2 hole centered at (3,3) -> area 96, centroid (488/96, 488/96)
     assert_near(Geometry.area(g), 96.0, 1e-9)
     assert_near(Geometry.length(g), 48.0, 1e-9)
     let .Some(cent) = Geometry.centroid(g) else { assert false; return }
-    assert_near(cent.x, 5.0, 1e-9)
-    assert_near(cent.y, 5.0, 1e-9)
+    assert_near(cent.x, 488.0 / 96.0, 1e-9)
+    assert_near(cent.y, 488.0 / 96.0, 1e-9)
 
     // WKB encode/decode round-trip
     let wkb = to_wkb_geom(g)
@@ -259,6 +280,40 @@ test "WKT, WKB, planar geometry ops, GeoJSON, Shapefile, and CSV round-trips" {
         write_vector_file("/vec/cities.geojsonl", from_csv)?
         let from_seq = read_vector_file("/vec/cities.geojsonl")?
         assert from_seq.features.len() == 2
+        // Multi-byte UTF-8 and quoted newlines round-trip cleanly in GeoJSON and CSV.
+        let utf8_props: Map<str, FieldValue> = Map.new()
+        utf8_props.insert("name", .Text("São Paulo\nLine 2"))
+        let utf8_layer = VectorLayer {
+            name: "utf8"
+            crs_spec: .Some("EPSG:4326")
+            features: [Feature { id: .Some(1), geometry: .Some(.Point(Point2 { x: -46.63, y: -23.55 })), properties: utf8_props }]
+        }
+        let utf8_gj = to_geojson(utf8_layer)
+        let utf8_gj_rt = parse_geojson(utf8_gj, "utf8")?
+        assert utf8_gj_rt.features.len() == 1
+        let utf8_csv = to_csv_layer(utf8_layer)
+        let utf8_csv_rt = parse_csv_layer(utf8_csv, "utf8")?
+        assert utf8_csv_rt.features.len() == 1
+
+        // MultiPolygon and MultiPoint round-trip cleanly in Shapefile.
+        let mp = parse_wkt_geom("MULTIPOLYGON (((0 0, 4 0, 4 4, 0 4, 0 0)), ((10 10, 12 10, 12 12, 10 12, 10 10)))")?
+        let mp_layer = VectorLayer {
+            name: "islands"
+            crs_spec: .Some("EPSG:4326")
+            features: [Feature { id: .Some(1), geometry: .Some(mp), properties: Map.new() }]
+        }
+        write_vector_file("/vec/islands.shp", mp_layer)?
+        let islands_rt = read_vector_file("/vec/islands.shp")?
+        assert islands_rt.features.len() == 1
+        if islands_rt.features[0].geometry is .Some(ig) {
+            assert_near(Geometry.area(ig), 20.0, 1e-9)
+        } else {
+            assert false
+        }
+
+        // Non-WGS84 layer rejected for GeoJSON output.
+        let merc_layer = VectorLayer.reproject(layer, "EPSG:3857")?
+        assert (try write_vector_file("/vec/bad_merc.geojson", merc_layer)).is_err()
     }
 }
 
@@ -287,12 +342,22 @@ test "LAS 1.2 point cloud write/read, Zarr v3 ZSTD round-trip, and STAC Item par
         assert_near(vals[3], 4.5, 1e-5)
     }
 
-    // STAC Item parsing
-    let stac_json = "{\"type\":\"Feature\",\"id\":\"S2A_TILE\",\"collection\":\"sentinel-2\",\"bbox\":[-122.5,37.5,-122.0,38.0],\"properties\":{\"datetime\":\"2026-06-01T18:00:00Z\",\"proj:epsg\":32610},\"assets\":{\"visual\":{\"href\":\"https://example.org/tci.tif\",\"type\":\"image/tiff; application=geotiff; profile=cloud-optimized\",\"title\":\"True color\"}}}"
+    // STAC Item parsing with 6-element 3D bbox [minx, miny, minz, maxx, maxy, maxz] and antimeridian bbox
+    let stac_json = "{\"type\":\"Feature\",\"id\":\"S2A_TILE\",\"collection\":\"sentinel-2\",\"bbox\":[-122.5,37.5,10.0,-122.0,38.0,500.0],\"properties\":{\"datetime\":\"2026-06-01T18:00:00Z\",\"proj:epsg\":32610},\"assets\":{\"\\u0076isual\":{\"href\":\"https://example.org/tci.tif\",\"type\":\"image/tiff; application=geotiff; profile=cloud-optimized\",\"title\":\"True color\"}}}"
     let items = parse_stac_items(stac_json)?
     assert items.len() == 1
     assert items[0].id == "S2A_TILE"
     assert items[0].crs_spec == .Some("EPSG:32610")
     assert items[0].assets.len() == 1
     assert items[0].assets[0].key == "visual"
+    let .Some(sb) = items[0].bbox else { assert false; return }
+    assert_near(sb.min_x, -122.5, 1e-9)
+    assert_near(sb.max_x, -122.0, 1e-9)
+    assert_near(sb.max_y, 38.0, 1e-9)
+
+    let anti_json = "{\"type\":\"Feature\",\"id\":\"FIJI\",\"bbox\":[177.0,-20.0,-178.0,-16.0],\"properties\":{},\"assets\":{}}"
+    let anti = parse_stac_items(anti_json)?
+    let .Some(ab) = anti[0].bbox else { assert false; return }
+    assert_near(ab.min_x, 177.0, 1e-9)
+    assert_near(ab.max_x, -178.0, 1e-9)
 }

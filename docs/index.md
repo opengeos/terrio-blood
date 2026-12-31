@@ -18,7 +18,7 @@ blood lint
 blood test
 
 blood run terrio_cli.main -- info sample.tif
-blood run terrio_cli.main -- warp sample.tif out_3857.tif --to EPSG:3857 --cog
+blood run terrio_cli.main -- warp sample.tif out_3857.tif --to EPSG:3857
 blood run terrio_cli.main -- convert parcel.geojson parcel.shp
 blood run terrio_cli.main -- bench
 ```
