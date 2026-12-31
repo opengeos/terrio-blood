@@ -80,7 +80,7 @@ terrio bench
 
 ### MCP Server Configuration
 
-`terrio mcp` speaks newline-delimited JSON-RPC 2.0 (MCP `2024-11-05`) over stdio and exposes `terrio_formats`, `terrio_crs_info`, `terrio_crs_transform`, `terrio_wkt_metrics`, `terrio_info`, and `terrio_convert`:
+`terrio mcp` speaks newline-delimited JSON-RPC 2.0 (MCP `2024-11-05`) over stdio and exposes `terrio_formats`, `terrio_crs_info`, `terrio_crs_transform`, `terrio_wkt_metrics`, `terrio_info`, and `terrio_convert`. `terrio_convert` refuses in-place writes (`dst == src`) and refuses to overwrite existing files unless `overwrite: true` is passed. Because `terrio_info` and `terrio_convert` operate with the host process's filesystem and network privileges, run `terrio mcp` only with trusted MCP clients.
 
 ```json
 {

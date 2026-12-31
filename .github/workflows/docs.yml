@@ -49,9 +49,9 @@ jobs:
             https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
           echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood.tar.gz" | sha256sum -c -
           mkdir -p "$HOME/.blood"
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood" --strip-components=1
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+          "$HOME/.blood/blood" --version
       - name: Check, lint, and test Blood workspace
         run: |
           blood check

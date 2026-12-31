@@ -201,6 +201,11 @@ test "MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and st
             assert false; return
         }
         assert conv_r.contains("Converted 1 features")
+        // Second write without overwrite=true is refused
+        let .Some(dup_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_convert\",\"arguments\":{\"src\":\"/mcp/in.geojson\",\"dst\":\"/mcp/out.fgb\"}}}") else {
+            assert false; return
+        }
+        assert dup_r.contains("\"isError\":true") && dup_r.contains("refusing to overwrite")
         let .Some(info_r) = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_info\",\"arguments\":{\"path\":\"/mcp/out.fgb\"}}}") else {
             assert false; return
         }
