@@ -168,6 +168,20 @@ pub fn DriverKind.name(kind: DriverKind) -> str {
 pub enum FormatId {
     GeoTiff
     BigTiff
+    Png
+    Jpeg
+    Webp
+    Jp2
+    AaiGrid
+    SrtmHgt
+    Dted
+    Envi
+    Ehdr
+    Hfa
+    Saga
+    PcRaster
+    Xyz
+    Vrt
     GeoJson
     GeoPackage
     GeoParquet
@@ -188,6 +202,20 @@ pub fn FormatId.name(fmt: FormatId) -> str {
     match fmt {
         .GeoTiff => "GeoTIFF"
         .BigTiff => "BigTIFF"
+        .Png => "PNG"
+        .Jpeg => "JPEG"
+        .Webp => "WebP"
+        .Jp2 => "JPEG2000"
+        .AaiGrid => "AAIGrid"
+        .SrtmHgt => "SRTMHGT"
+        .Dted => "DTED"
+        .Envi => "ENVI"
+        .Ehdr => "EHdr"
+        .Hfa => "HFA"
+        .Saga => "SAGA"
+        .PcRaster => "PCRaster"
+        .Xyz => "XYZ"
+        .Vrt => "VRT"
         .GeoJson => "GeoJSON"
         .GeoPackage => "GeoPackage"
         .GeoParquet => "GeoParquet"
@@ -207,7 +235,7 @@ pub fn FormatId.name(fmt: FormatId) -> str {
 
 pub fn FormatId.driver_kind(fmt: FormatId) -> DriverKind {
     match fmt {
-        .GeoTiff | .BigTiff | .MbTiles => .Raster
+        .GeoTiff | .BigTiff | .MbTiles | .Png | .Jpeg | .Webp | .Jp2 | .AaiGrid | .SrtmHgt | .Dted | .Envi | .Ehdr | .Hfa | .Saga | .PcRaster | .Xyz | .Vrt => .Raster
         .GeoJson | .GeoPackage | .GeoParquet | .Shapefile | .FlatGeobuf | .Kml | .Gml | .Csv => .Vector
         .Las | .Laz => .PointCloud
         .Zarr | .NetCdf => .Multidim

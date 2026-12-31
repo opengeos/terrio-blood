@@ -1,0 +1,398 @@
+// Pure-Blood Baseline JPEG (SOF0) encoder for standalone JPEG rasters and lossy GeoTIFF (compression=7).
+// Implements 4:4:4 YCbCr color conversion, 8x8 2D FDCT, quality-scaled Annex K quantization,
+// and standard Annex K DC/AC Huffman VLC coding.
+
+namespace terrio
+
+priv const JPEG_ZIGZAG: [u8; 64] = [
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+priv const BASE_Y_QUANT: [u8; 64] = [
+    16, 11, 10, 16, 24,  40,  51,  61,
+    12, 12, 14, 19, 26,  58,  60,  55,
+    14, 13, 16, 24, 40,  57,  69,  56,
+    14, 17, 22, 29, 51,  87,  80,  62,
+    18, 22, 37, 56, 68, 109, 103,  77,
+    24, 35, 55, 64, 81, 104, 113,  92,
+    49, 64, 78, 87,103, 121, 120, 101,
+    72, 92, 95, 98,112, 100, 103,  99,
+]
+
+priv const BASE_C_QUANT: [u8; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99,
+    18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99,
+    47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+]
+
+priv const STD_DC_Y_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+priv const STD_DC_Y_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+priv const STD_DC_C_BITS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+priv const STD_DC_C_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+priv const STD_AC_Y_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125]
+priv const STD_AC_Y_VALS: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
+    0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+    0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+    0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+    0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+    0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+    0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+    0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+]
+
+priv const STD_AC_C_BITS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119]
+priv const STD_AC_C_VALS: [u8; 162] = [
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
+    0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
+    0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
+    0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38,
+    0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
+    0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+    0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2,
+    0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
+    0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+]
+
+priv struct JpegHuffEnc {
+    codes: Vec<u16>
+    lens: Vec<u8>
+}
+
+priv fn build_huff_enc(bits: [u8], vals: [u8]) -> JpegHuffEnc {
+    let codes: Vec<u16> = Vec.filled(256, 0)
+    let lens: Vec<u8> = Vec.filled(256, 0)
+    let code: u32 = 0
+    let idx: u64 = 0
+    for len in 1u64..=16 {
+        let count = bits[len - 1].to_u64()
+        for _k in 0u64..count {
+            let sym = vals[idx].to_u64()
+            codes[sym] = code.to_u16()
+            lens[sym] = len.to_u8()
+            code += 1
+            idx += 1
+        }
+        code = code << 1
+    }
+    JpegHuffEnc { codes, lens }
+}
+
+priv struct JpegBitWriter {
+    out: std.bytes.Bytes
+    buf: u32
+    nbits: u8
+}
+
+priv fn JpegBitWriter.put_bits(mut w: JpegBitWriter, val: u32, n: u8) {
+    if n == 0 { return }
+    let mask = (1u32 << n.to_u32()) - 1
+    w.buf = (w.buf << n.to_u32()) | (val & mask)
+    w.nbits += n
+    while w.nbits >= 8 {
+        w.nbits -= 8
+        let b = ((w.buf >> w.nbits.to_u32()) & 0xFF).to_u8()
+        w.out.push_byte(b)
+        if b == 0xFF {
+            w.out.push_byte(0x00)
+        }
+    }
+}
+
+priv fn JpegBitWriter.flush(mut w: JpegBitWriter) {
+    if w.nbits > 0 {
+        let pad = 8u8 - w.nbits
+        w.put_bits((1u32 << pad.to_u32()) - 1, pad)
+    }
+}
+
+priv fn jpeg_bit_size(v: i32) -> (u8, u32) {
+    if v == 0 { return (0, 0) }
+    let av = if v < 0 { -v } else { v }
+    let n: u8 = 0
+    let t = av
+    while t > 0 {
+        n += 1
+        t = t >> 1
+    }
+    let bits = if v > 0 { av.to_u32() } else { ((1i32 << n.to_i32()) - 1 + v).to_u32() }
+    (n, bits)
+}
+
+priv fn scale_quant_table(base: [u8; 64], quality: u8) -> Vec<u8> {
+    let q = if quality < 1 { 1u32 } else if quality > 100 { 100u32 } else { quality.to_u32() }
+    let scale = if q < 50 { 5000 / q } else { 200 - q * 2 }
+    let out: Vec<u8> = Vec.with_capacity(64)
+    for i in 0u64..64 {
+        let v = (base[i].to_u32() * scale + 50) / 100
+        let clamped = if v < 1 { 1u32 } else if v > 255 { 255u32 } else { v }
+        out.push(clamped.to_u8())
+    }
+    out
+}
+
+/// Precompute 8x8 DCT cosine matrix `cos((2*x + 1) * u * pi / 16)`.
+priv fn build_dct_cos() -> Vec<f64> {
+    let tab: Vec<f64> = Vec.with_capacity(64)
+    for u in 0u64..8 {
+        for x in 0u64..8 {
+            tab.push(std.f64.cos((2.0 * x.to_f64() + 1.0) * u.to_f64() * std.f64.PI / 16.0))
+        }
+    }
+    tab
+}
+
+/// Separable 8x8 2D FDCT followed by quantization and zigzag ordering.
+priv fn fdct_quant_block(block: Vec<f64>, cos_tab: Vec<f64>, q_nat: Vec<u8>) -> Vec<i32> {
+    let tmp: Vec<f64> = Vec.filled(64, 0.0)
+    let inv_sqrt2 = 0.7071067811865475
+    // 1D DCT on rows
+    for y in 0u64..8 {
+        for u in 0u64..8 {
+            let s = 0.0
+            for x in 0u64..8 {
+                s += block[y * 8 + x] * cos_tab[u * 8 + x]
+            }
+            let cu = if u == 0 { inv_sqrt2 } else { 1.0 }
+            tmp[y * 8 + u] = 0.5 * cu * s
+        }
+    }
+    // 1D DCT on cols
+    let nat: Vec<f64> = Vec.filled(64, 0.0)
+    for u in 0u64..8 {
+        for v in 0u64..8 {
+            let s = 0.0
+            for y in 0u64..8 {
+                s += tmp[y * 8 + u] * cos_tab[v * 8 + y]
+            }
+            let cv = if v == 0 { inv_sqrt2 } else { 1.0 }
+            nat[v * 8 + u] = 0.5 * cv * s
+        }
+    }
+    let zz: Vec<i32> = Vec.with_capacity(64)
+    for k in 0u64..64 {
+        let idx = JPEG_ZIGZAG[k].to_u64()
+        let qv = q_nat[idx].to_f64()
+        zz.push(std.f64.round(nat[idx] / qv).to_i32())
+    }
+    zz
+}
+
+priv fn encode_du(mut bw: JpegBitWriter, zz: Vec<i32>, prev_dc: i32, dc_h: JpegHuffEnc, ac_h: JpegHuffEnc) -> i32 {
+    let dc = zz[0]
+    let diff = dc - prev_dc
+    let (dc_cat, dc_bits) = jpeg_bit_size(diff)
+    bw.put_bits(dc_h.codes[dc_cat.to_u64()].to_u32(), dc_h.lens[dc_cat.to_u64()])
+    bw.put_bits(dc_bits, dc_cat)
+
+    let end_nz: u64 = 63
+    while end_nz > 0 && zz[end_nz] == 0 {
+        end_nz -= 1
+    }
+    if end_nz == 0 {
+        bw.put_bits(ac_h.codes[0].to_u32(), ac_h.lens[0])
+        return dc
+    }
+    let k: u64 = 1
+    while k <= end_nz {
+        let zeros: u64 = 0
+        while k <= end_nz && zz[k] == 0 {
+            zeros += 1
+            k += 1
+        }
+        while zeros >= 16 {
+            bw.put_bits(ac_h.codes[0xF0].to_u32(), ac_h.lens[0xF0])
+            zeros -= 16
+        }
+        let (cat, bits) = jpeg_bit_size(zz[k])
+        let sym = ((zeros << 4) | cat.to_u64()) & 0xFF
+        bw.put_bits(ac_h.codes[sym].to_u32(), ac_h.lens[sym])
+        bw.put_bits(bits, cat)
+        k += 1
+    }
+    if end_nz < 63 {
+        bw.put_bits(ac_h.codes[0].to_u32(), ac_h.lens[0])
+    }
+    dc
+}
+
+priv fn push_dht(mut b: std.bytes.Bytes, tc_th: u8, bits: [u8], vals: [u8]) {
+    b.push_byte(0xFF)
+    b.push_byte(0xC4)
+    let len = (2 + 1 + 16 + vals.len()).to_u16()
+    b.push_u16_be(len)
+    b.push_byte(tc_th)
+    b.push_bytes(bits)
+    b.push_bytes(vals)
+}
+
+/// Encode tightly packed RGB8 (3 bytes/px) or Gray8 (1 byte/px) image into Baseline JPEG bytes.
+pub fn encode_jpeg_bytes(width: u64, height: u64, channels: u64, pixels: [u8], quality: u8 = 85) -> Vec<u8> fails { TerrioError } {
+    if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        fail TerrioError.InvalidArgument { message: "JPEG dimensions must be in 1..=65535" }
+    }
+    if channels != 1 && channels != 3 {
+        fail TerrioError.InvalidArgument { message: "JPEG encoder supports 1 (grayscale) or 3 (RGB) channels" }
+    }
+    if pixels.len() < width * height * channels {
+        fail TerrioError.InvalidArgument { message: "JPEG pixel buffer too short" }
+    }
+
+    let q_y = scale_quant_table(BASE_Y_QUANT, quality)
+    let q_c = scale_quant_table(BASE_C_QUANT, quality)
+    let dc_y = build_huff_enc(STD_DC_Y_BITS, STD_DC_Y_VALS)
+    let ac_y = build_huff_enc(STD_AC_Y_BITS, STD_AC_Y_VALS)
+    let dc_c = build_huff_enc(STD_DC_C_BITS, STD_DC_C_VALS)
+    let ac_c = build_huff_enc(STD_AC_C_BITS, STD_AC_C_VALS)
+    let cos_tab = build_dct_cos()
+
+    let out = std.bytes.Bytes.with_capacity(width * height + 1024)
+    // SOI
+    out.push_byte(0xFF)
+    out.push_byte(0xD8)
+    // APP0 JFIF
+    out.push_byte(0xFF)
+    out.push_byte(0xE0)
+    out.push_u16_be(16)
+    out.push_bytes(['J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+
+    // DQT 0 (Y) in zigzag order
+    out.push_byte(0xFF)
+    out.push_byte(0xDB)
+    out.push_u16_be(67)
+    out.push_byte(0)
+    for k in 0u64..64 {
+        out.push_byte(q_y[JPEG_ZIGZAG[k].to_u64()])
+    }
+    if channels == 3 {
+        // DQT 1 (C)
+        out.push_byte(0xFF)
+        out.push_byte(0xDB)
+        out.push_u16_be(67)
+        out.push_byte(1)
+        for k in 0u64..64 {
+            out.push_byte(q_c[JPEG_ZIGZAG[k].to_u64()])
+        }
+    }
+
+    // SOF0 Baseline DCT (4:4:4)
+    out.push_byte(0xFF)
+    out.push_byte(0xC0)
+    out.push_u16_be((8 + 3 * channels).to_u16())
+    out.push_byte(8)
+    out.push_u16_be(height.to_u16())
+    out.push_u16_be(width.to_u16())
+    out.push_byte(channels.to_u8())
+    if channels == 1 {
+        out.push_bytes([1, 0x11, 0])
+    } else {
+        out.push_bytes([1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1])
+    }
+
+    // DHT tables
+    push_dht(mut out, 0x00, STD_DC_Y_BITS, STD_DC_Y_VALS)
+    push_dht(mut out, 0x10, STD_AC_Y_BITS, STD_AC_Y_VALS)
+    if channels == 3 {
+        push_dht(mut out, 0x01, STD_DC_C_BITS, STD_DC_C_VALS)
+        push_dht(mut out, 0x11, STD_AC_C_BITS, STD_AC_C_VALS)
+    }
+
+    // SOS
+    out.push_byte(0xFF)
+    out.push_byte(0xDA)
+    out.push_u16_be((6 + 2 * channels).to_u16())
+    out.push_byte(channels.to_u8())
+    if channels == 1 {
+        out.push_bytes([1, 0x00])
+    } else {
+        out.push_bytes([1, 0x00, 2, 0x11, 3, 0x11])
+    }
+    out.push_bytes([0, 63, 0])
+
+    let bw = JpegBitWriter { out, buf: 0, nbits: 0 }
+    let prev_y: i32 = 0
+    let prev_cb: i32 = 0
+    let prev_cr: i32 = 0
+    let blk_y: Vec<f64> = Vec.filled(64, 0.0)
+    let blk_cb: Vec<f64> = Vec.filled(64, 0.0)
+    let blk_cr: Vec<f64> = Vec.filled(64, 0.0)
+
+    let by: u64 = 0
+    while by < height {
+        let bx: u64 = 0
+        while bx < width {
+            for dy in 0u64..8 {
+                let py = if by + dy < height { by + dy } else { height - 1 }
+                for dx in 0u64..8 {
+                    let px = if bx + dx < width { bx + dx } else { width - 1 }
+                    if channels == 1 {
+                        blk_y[dy * 8 + dx] = pixels[py * width + px].to_f64() - 128.0
+                    } else {
+                        let off = (py * width + px) * 3
+                        let r = pixels[off].to_f64()
+                        let g = pixels[off + 1].to_f64()
+                        let b = pixels[off + 2].to_f64()
+                        blk_y[dy * 8 + dx] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0
+                        blk_cb[dy * 8 + dx] = -0.168736 * r - 0.331264 * g + 0.5 * b
+                        blk_cr[dy * 8 + dx] = 0.5 * r - 0.418688 * g - 0.081312 * b
+                    }
+                }
+            }
+            let zzy = fdct_quant_block(blk_y, cos_tab, q_y)
+            prev_y = encode_du(mut bw, zzy, prev_y, dc_y, ac_y)
+            if channels == 3 {
+                let zzcb = fdct_quant_block(blk_cb, cos_tab, q_c)
+                prev_cb = encode_du(mut bw, zzcb, prev_cb, dc_c, ac_c)
+                let zzcr = fdct_quant_block(blk_cr, cos_tab, q_c)
+                prev_cr = encode_du(mut bw, zzcr, prev_cr, dc_c, ac_c)
+            }
+            bx += 8
+        }
+        by += 8
+    }
+
+    bw.flush()
+    // EOI
+    bw.out.push_byte(0xFF)
+    bw.out.push_byte(0xD9)
+    std.bytes.Bytes.into_vec(move bw.out)
+}

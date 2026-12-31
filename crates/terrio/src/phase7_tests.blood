@@ -1,0 +1,300 @@
+// Phase 7 tests: 14 raster drivers (PNG, JPEG, WebP, JP2, AAIGrid, SRTM HGT, DTED,
+// ENVI, EHdr, HFA, SAGA, PCRaster, XYZ, VRT), lossy GeoTIFF codecs (JPEG & WebP),
+// ColorMap / RAT / Histogram preservation, and bounded-memory streaming GeoTIFF ops.
+
+namespace terrio
+
+priv fn make_p7_rgb(w: u64, h: u64) -> RasterBuffer {
+    let n = w * h
+    let data: Vec<f64> = Vec.filled(n * 3, 0.0)
+    for r in 0u64..h {
+        for c in 0u64..w {
+            let i = r * w + c
+            data[i] = (c * 16).to_f64()
+            data[n + i] = (r * 16).to_f64()
+            data[2 * n + i] = 128.0
+        }
+    }
+    RasterBuffer {
+        width: w
+        height: h
+        band_count: 3
+        pixel_type: .U8
+        compression: 1
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: GeoTransform { c: -10.0, a: 1.0, b: 0.0, f: 20.0, d: 0.0, e: -1.0 }
+        crs_spec: .Some("EPSG:4326")
+        nodata: .None
+        mask: .None
+        data
+    }
+}
+
+priv fn make_p7_dem(w: u64, h: u64) -> RasterBuffer {
+    let data: Vec<f64> = Vec.with_capacity(w * h)
+    for r in 0u64..h {
+        for c in 0u64..w {
+            data.push(100.0 + (r * 10 + c).to_f64())
+        }
+    }
+    RasterBuffer {
+        width: w
+        height: h
+        band_count: 1
+        pixel_type: .F32
+        compression: 8
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: GeoTransform { c: 500_000.0, a: 10.0, b: 0.0, f: 4_000_000.0, d: 0.0, e: -10.0 }
+        crs_spec: .Some("EPSG:32616")
+        nodata: .Some(-9999.0)
+        mask: .None
+        data
+    }
+}
+
+test "Phase 7: PNG, JPEG, WebP, and JP2 drivers + world files round-trip" {
+    let rgb = make_p7_rgb(16, 16)
+
+    // World file round-trip
+    let wf = format_world_file(rgb.transform)
+    let gt2 = parse_world_file(wf)?
+    assert std.f64.abs(gt2.c - rgb.transform.c) < 1e-9
+    assert std.f64.abs(gt2.f - rgb.transform.f) < 1e-9
+
+    // PNG exact round-trip
+    let png = to_png_bytes(rgb)?
+    assert detect_format_bytes(png.view_of()) == .Png
+    let rgb_png = parse_png_bytes(png.view_of())?
+    assert rgb_png.width == 16 && rgb_png.height == 16 && rgb_png.band_count == 3
+    assert rgb_png.data[5] == 80.0
+
+    // JPEG encode (pure-Blood FDCT+Huffman) + decode via `image`
+    let jpg = to_jpeg_bytes(rgb, 95)?
+    assert detect_format_bytes(jpg.view_of()) == .Jpeg
+    let rgb_jpg = parse_jpeg_bytes(jpg.view_of())?
+    assert rgb_jpg.width == 16 && rgb_jpg.height == 16
+    assert std.f64.abs(rgb_jpg.data[2 * 256 + 10] - 128.0) < 15.0
+
+    // WebP round-trip
+    let webp = to_webp_bytes(rgb)?
+    assert detect_format_bytes(webp.view_of()) == .Webp
+    let rgb_webp = parse_webp_bytes(webp.view_of())?
+    assert rgb_webp.width == 16 && rgb_webp.height == 16
+
+    // JP2 with GeoJP2 UUID georeferencing round-trip
+    let jp2 = to_jp2_bytes(rgb)?
+    assert detect_format_bytes(jp2.view_of()) == .Jp2
+    let rgb_jp2 = parse_jp2_bytes(jp2.view_of())?
+    assert rgb_jp2.width == 16 && rgb_jp2.height == 16
+    assert rgb_jp2.crs_spec == .Some("EPSG:4326")
+    assert std.f64.abs(rgb_jp2.transform.c - (-10.0)) < 1e-6
+}
+
+test "Phase 7: elevation & binary grid drivers (AAIGrid, HGT, DTED, ENVI, EHdr, HFA, SAGA, PCRaster, XYZ, VRT)" {
+    let dem = make_p7_dem(4, 4)
+
+    // AAIGrid
+    let asc = to_aaigrid(dem)?
+    assert detect_format_bytes(std.bytes.of_str(asc).view_of()) == .AaiGrid
+    let dem_asc = parse_aaigrid(asc)?
+    assert dem_asc.width == 4 && dem_asc.height == 4
+    assert std.f64.abs(dem_asc.data[5] - 111.0) < 1e-5
+
+    // SRTM HGT
+    let hgt = to_hgt_bytes(dem)?
+    let dem_hgt = parse_hgt_bytes(hgt.view_of(), "N35W084.hgt")?
+    assert dem_hgt.width == 4 && dem_hgt.height == 4
+    assert std.f64.abs(dem_hgt.data[5] - 111.0) < 1e-5
+    assert dem_hgt.crs_spec == .Some("EPSG:4326")
+
+    // DTED
+    let dted = to_dted_bytes(dem)?
+    assert detect_format_bytes(dted.view_of()) == .Dted
+    let dem_dted = parse_dted_bytes(dted.view_of())?
+    assert dem_dted.width == 4 && dem_dted.height == 4
+    assert std.f64.abs(dem_dted.data[5] - 111.0) < 1e-5
+
+    // ENVI
+    let (ehdr_txt, eraw) = to_envi_pair(dem)?
+    let dem_envi = parse_envi_bytes(ehdr_txt, eraw.view_of())?
+    assert dem_envi.width == 4 && std.f64.abs(dem_envi.data[5] - 111.0) < 1e-5
+
+    // EHdr
+    let (es_hdr, es_raw) = to_ehdr_pair(dem)?
+    let dem_ehdr = parse_ehdr_bytes(es_hdr, es_raw.view_of())?
+    assert dem_ehdr.width == 4 && std.f64.abs(dem_ehdr.data[5] - 111.0) < 1e-5
+
+    // HFA (.img)
+    let hfa = to_hfa_bytes(dem)?
+    assert detect_format_bytes(hfa.view_of()) == .Hfa
+    let dem_hfa = parse_hfa_bytes(hfa.view_of())?
+    assert dem_hfa.width == 4 && std.f64.abs(dem_hfa.data[5] - 111.0) < 1e-5
+
+    // SAGA (.sgrd + .sdat)
+    let (sgrd, sdat) = to_saga_pair(dem)?
+    let dem_saga = parse_saga_bytes(sgrd, sdat.view_of())?
+    assert dem_saga.width == 4 && std.f64.abs(dem_saga.data[5] - 111.0) < 1e-5
+
+    // PCRaster (.map)
+    let pcr = to_pcraster_bytes(dem)?
+    assert detect_format_bytes(pcr.view_of()) == .PcRaster
+    let dem_pcr = parse_pcraster_bytes(pcr.view_of())?
+    assert dem_pcr.width == 4 && std.f64.abs(dem_pcr.data[5] - 111.0) < 1e-5
+
+    // XYZ
+    let xyz = to_xyz_text(dem)?
+    let dem_xyz = parse_xyz_text(xyz)?
+    assert dem_xyz.width == 4 && dem_xyz.height == 4
+    assert std.f64.abs(dem_xyz.data[5] - 111.0) < 1e-5
+
+    // VRT round-trip via MemFs
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p7")?
+        write_raster_file("/p7/src.asc", dem)?
+        let vrt_ds = VrtDataset {
+            width: 4
+            height: 4
+            transform: dem.transform
+            crs_spec: dem.crs_spec.clone()
+            bands: [
+                VrtBand {
+                    band_index: 1
+                    pixel_type: .F32
+                    nodata: .Some(-9999.0)
+                    sources: [
+                        VrtSource {
+                            filename: "src.asc"
+                            relative_to_vrt: true
+                            source_band: 1
+                            src_rect: Window { col_off: 0, row_off: 0, width: 4, height: 4 }
+                            dst_rect: Window { col_off: 0, row_off: 0, width: 4, height: 4 }
+                        }
+                    ]
+                }
+            ]
+        }
+        let vrt_xml = to_vrt_xml(vrt_ds)
+        std.sys.Fs.write("/p7/mosaic.vrt", std.bytes.of_str(vrt_xml))?
+        let dem_vrt = read_raster_file("/p7/mosaic.vrt")?
+        assert dem_vrt.width == 4 && dem_vrt.height == 4
+        assert std.f64.abs(dem_vrt.data[5] - 111.0) < 1e-5
+    }
+}
+
+test "Phase 7: lossy GeoTIFF (JPEG & WebP) + ColorMap, RAT, and Histogram preservation" {
+    let rgb = make_p7_rgb(16, 16)
+
+    // Lossy JPEG-compressed tiled GeoTIFF
+    let jpg_opts = GeoTiffWriteOptions { compression: .Jpeg, tiled: true, tile_size: 16, jpeg_quality: 90, ..GeoTiffWriteOptions.default() }
+    let jpg_tif = write_geotiff_bytes(rgb, jpg_opts)?
+    let dec_jpg = read_geotiff_bytes(jpg_tif.view_of())?
+    assert dec_jpg.compression == 7
+    assert dec_jpg.width == 16 && dec_jpg.height == 16 && dec_jpg.band_count == 3
+
+    // Lossy/lossless WebP-compressed tiled GeoTIFF
+    let webp_opts = GeoTiffWriteOptions { compression: .Webp, tiled: true, tile_size: 16, ..GeoTiffWriteOptions.default() }
+    let webp_tif = write_geotiff_bytes(rgb, webp_opts)?
+    let dec_webp = read_geotiff_bytes(webp_tif.view_of())?
+    assert dec_webp.compression == 50001
+    assert dec_webp.width == 16 && dec_webp.height == 16
+
+    // ColorMap + RAT + Histogram preservation
+    let ct: Vec<(u8, u8, u8, u8)> = [(0, 0, 255, 255), (0, 255, 0, 255), (255, 0, 0, 255)]
+    let rat = RasterAttributeTable {
+        columns: [
+            RatColumn { name: "Class", col_type: "int", usage: "generic" },
+            RatColumn { name: "Label", col_type: "string", usage: "name" },
+        ]
+        rows: [["0", "Water"], ["1", "Forest"], ["2", "Urban"]]
+    }
+    let hist = BandHistogram { band: 0, min: 0.0, max: 2.0, buckets: [5, 6, 5], include_out_of_range: false }
+    let pal = RasterBuffer {
+        width: 4
+        height: 4
+        band_count: 1
+        pixel_type: .U8
+        compression: 8
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: GeoTransform.north_up(0.0, 4.0, 1.0, 1.0)?
+        crs_spec: .Some("EPSG:4326")
+        nodata: .None
+        mask: .None
+        data: [0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 1.0]
+        color_table: .Some(ct)
+        rat: .Some(rat)
+        histograms: [hist]
+    }
+    let pal_bytes = write_geotiff_bytes(pal, GeoTiffWriteOptions.default())?
+    let pal_dec = read_geotiff_bytes(pal_bytes.view_of())?
+    assert pal_dec.color_table is .Some(ct2) && ct2.len() == 256 && ct2[0].2 == 255 && ct2[1].1 == 255 && ct2[2].0 == 255
+    assert pal_dec.rat is .Some(r2) && r2.columns.len() == 2 && r2.rows.len() == 3 && r2.rows[1][1] == "Forest"
+    assert pal_dec.histograms.len() == 1 && pal_dec.histograms[0].buckets.len() == 3 && pal_dec.histograms[0].buckets[1] == 6
+}
+
+test "Phase 7: bounded-memory streaming GeoTIFF stats, clip, convert, and warp" {
+    let w: u64 = 32
+    let h: u64 = 32
+    let data: Vec<f64> = Vec.with_capacity(w * h)
+    for r in 0u64..h {
+        for c in 0u64..w {
+            data.push((r * w + c).to_f64())
+        }
+    }
+    let src = RasterBuffer {
+        width: w
+        height: h
+        band_count: 1
+        pixel_type: .F32
+        compression: 8
+        is_tiled: true
+        tile_width: 16
+        tile_length: 16
+        is_bigtiff: false
+        overview_count: 0
+        transform: GeoTransform.north_up(-10.0, 40.0, 0.1, 0.1)?
+        crs_spec: .Some("EPSG:4326")
+        nodata: .Some(-9999.0)
+        mask: .None
+        data
+    }
+    let src_bytes = write_geotiff_bytes(src, GeoTiffWriteOptions { tiled: true, tile_size: 16, ..GeoTiffWriteOptions.default() })?
+
+    // Streaming Welford stats must match full in-memory compute_band_stats
+    let full_st = compute_band_stats(src, 0)?
+    let st_list = stream_geotiff_stats_bytes(src_bytes.view_of(), 16)?
+    assert st_list.len() == 1
+    assert std.f64.abs(st_list[0].min - full_st.min) < 1e-6
+    assert std.f64.abs(st_list[0].max - full_st.max) < 1e-6
+    assert std.f64.abs(st_list[0].mean - full_st.mean) < 1e-5
+    assert std.f64.abs(st_list[0].std_dev - full_st.std_dev) < 1e-5
+
+    // Streaming convert (tile-by-tile)
+    let conv_bytes = stream_geotiff_convert_bytes(src_bytes.view_of(), GeoTiffWriteOptions { tiled: true, tile_size: 16, compression: .Zstd, ..GeoTiffWriteOptions.default() })?
+    let conv_dec = read_geotiff_bytes(conv_bytes.view_of())?
+    assert conv_dec.width == 32 && conv_dec.height == 32 && conv_dec.compression == 50000
+    assert std.f64.abs(conv_dec.data[500] - 500.0) < 1e-4
+
+    // Streaming clip
+    let clip_b = Bounds2.new(-9.5, 38.0, -8.0, 39.5)?
+    let clip_bytes = stream_geotiff_clip_bytes(src_bytes.view_of(), clip_b, GeoTiffWriteOptions.default())?
+    let clip_dec = read_geotiff_bytes(clip_bytes.view_of())?
+    assert clip_dec.width > 0 && clip_dec.width < 32 && clip_dec.height > 0 && clip_dec.height < 32
+
+    // Streaming tiled warp to EPSG:3857
+    let warp_bytes = stream_geotiff_warp_bytes(src_bytes.view_of(), "EPSG:3857", .Some(32), .Some(32), .Bilinear, GeoTiffWriteOptions { tiled: true, tile_size: 16, ..GeoTiffWriteOptions.default() })?
+    let warp_dec = read_geotiff_bytes(warp_bytes.view_of())?
+    assert warp_dec.width == 32 && warp_dec.height == 32
+    assert warp_dec.crs_spec == .Some("EPSG:3857")
+}

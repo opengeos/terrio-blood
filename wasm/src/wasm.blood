@@ -20,6 +20,20 @@ pub fn format_code(fmt: terrio.FormatId) -> i32 {
         .Kml => 13
         .Gml => 14
         .MbTiles => 15
+        .Png => 16
+        .Jpeg => 17
+        .Webp => 18
+        .Jp2 => 19
+        .AaiGrid => 20
+        .SrtmHgt => 21
+        .Dted => 22
+        .Envi => 23
+        .Ehdr => 24
+        .Hfa => 25
+        .Saga => 26
+        .PcRaster => 27
+        .Xyz => 28
+        .Vrt => 29
         .Unknown => 0
     }
 }

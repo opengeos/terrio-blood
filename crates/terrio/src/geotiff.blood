@@ -11,6 +11,8 @@ pub enum TiffCompression {
     None
     Deflate
     Zstd
+    Jpeg
+    Webp
 }
 
 pub fn TiffCompression.code(c: TiffCompression) -> u16 {
@@ -18,6 +20,8 @@ pub fn TiffCompression.code(c: TiffCompression) -> u16 {
         .None => 1
         .Deflate => 8
         .Zstd => 50000
+        .Jpeg => 7
+        .Webp => 50001
     }
 }
 
@@ -32,6 +36,8 @@ pub struct GeoTiffWriteOptions {
     pub overview_levels: u8
     /// Resampling kernel used for overview downsampling.
     pub overview_resampling: Resampling
+    /// Quality parameter (1..=100) for lossy JPEG GeoTIFF compression.
+    pub jpeg_quality: u8 = 85
 }
 
 pub fn GeoTiffWriteOptions.default() -> GeoTiffWriteOptions {
@@ -42,6 +48,7 @@ pub fn GeoTiffWriteOptions.default() -> GeoTiffWriteOptions {
         cog: false
         overview_levels: 0
         overview_resampling: .Average
+        jpeg_quality: 85
     }
 }
 
@@ -53,7 +60,32 @@ pub fn GeoTiffWriteOptions.cog_deflate() -> GeoTiffWriteOptions {
         cog: true
         overview_levels: 0
         overview_resampling: .Average
+        jpeg_quality: 85
     }
+}
+
+/// Single column descriptor in a Raster Attribute Table (RAT).
+pub struct RatColumn {
+    pub name: str
+    /// `"int"`, `"real"`, or `"string"`.
+    pub col_type: str
+    /// GDAL usage hint (`"generic"`, `"pixel_count"`, `"name"`, `"red"`, `"green"`, `"blue"`, `"alpha"`).
+    pub usage: str
+}
+
+/// Raster Attribute Table (RAT) attached to a raster band.
+pub struct RasterAttributeTable {
+    pub columns: Vec<RatColumn>
+    pub rows: Vec<Vec<str>>
+}
+
+/// Precomputed band histogram preserved in GeoTIFF GDAL_METADATA (tag 42112).
+pub struct BandHistogram {
+    pub band: u64
+    pub min: f64
+    pub max: f64
+    pub buckets: Vec<u64>
+    pub include_out_of_range: bool
 }
 
 /// Parsed metadata of one TIFF IFD (main image or overview).
@@ -82,6 +114,8 @@ pub struct TiffIfd {
     pub geo_doubles: Vec<f64>
     pub geo_ascii: str
     pub nodata: Option<f64>
+    pub color_map: Vec<u16> = []
+    pub gdal_metadata: str = ""
 }
 
 /// Result of Cloud-Optimized GeoTIFF (COG) layout validation.
@@ -111,6 +145,12 @@ pub struct RasterBuffer {
     pub mask: Option<Vec<u8>>
     /// Band-interleaved-by-band (`band * width * height + row * width + col`) pixel values.
     pub data: Vec<f64>
+    /// Optional RGBA palette (TIFF ColorMap tag 320, up to 256 or 65536 entries).
+    pub color_table: Option<Vec<(u8, u8, u8, u8)>> = .None
+    /// Optional Raster Attribute Table (preserved via GDAL_METADATA tag 42112).
+    pub rat: Option<RasterAttributeTable> = .None
+    /// Optional per-band histograms (preserved via GDAL_METADATA tag 42112).
+    pub histograms: Vec<BandHistogram> = []
 }
 
 /// Maximum bytes allowed when decoding one TIFF strip or tile (128 MiB).
@@ -266,6 +306,8 @@ priv fn parse_one_ifd(b: [u8], off: u64, le: bool, bigtiff: bool) -> (TiffIfd, u
     let geo_doubles: Vec<f64> = []
     let geo_ascii = ""
     let nodata: Option<f64> = .None
+    let color_map: Vec<u16> = []
+    let gdal_metadata = ""
     let seen_tags: Set<u16> = Set.new()
 
     for i in 0u64..n_entries {
@@ -320,6 +362,7 @@ priv fn parse_one_ifd(b: [u8], off: u64, le: bool, bigtiff: bool) -> (TiffIfd, u
                 let v = read_u64_vec(b, ttype, cnt, vpos, le, bigtiff)?
                 if v.len() > 0 { predictor = v[0] }
             }
+            320 => color_map = read_u16_vec(b, ttype, cnt, vpos, le, bigtiff)?
             322 => {
                 let v = read_u64_vec(b, ttype, cnt, vpos, le, bigtiff)?
                 if v.len() > 0 { tile_w = v[0] }
@@ -340,6 +383,7 @@ priv fn parse_one_ifd(b: [u8], off: u64, le: bool, bigtiff: bool) -> (TiffIfd, u
             34735 => geo_key_dir = read_u16_vec(b, ttype, cnt, vpos, le, bigtiff)?
             34736 => geo_doubles = read_f64_vec(b, ttype, cnt, vpos, le, bigtiff)?
             34737 => geo_ascii = read_ascii_tag(b, ttype, cnt, vpos, le, bigtiff)?
+            42112 => gdal_metadata = read_ascii_tag(b, ttype, cnt, vpos, le, bigtiff)?
             42113 => {
                 let s = read_ascii_tag(b, ttype, cnt, vpos, le, bigtiff)?.trim()
                 if !s.is_empty() {
@@ -387,6 +431,8 @@ priv fn parse_one_ifd(b: [u8], off: u64, le: bool, bigtiff: bool) -> (TiffIfd, u
             geo_doubles
             geo_ascii
             nodata
+            color_map
+            gdal_metadata
         },
         next_ifd,
     )
@@ -602,13 +648,29 @@ priv fn decode_lzw_tiff(src: [u8], expected: u64) -> Vec<u8> fails { TerrioError
     out
 }
 
-priv fn decompress_block(src: [u8], compression: u64, expected: u64) -> Vec<u8> fails { TerrioError } {
+priv fn decompress_block(src: [u8], compression: u64, expected: u64, samples: u64 = 1) -> Vec<u8> fails { TerrioError } {
     if expected > MAX_BLOCK_BYTES {
         fail TerrioError.Format { message: "TIFF block exceeds 128 MiB safety limit" }
     }
     match compression {
         1 => src.to_vec()
         5 => decode_lzw_tiff(src, expected)?
+        7 | 50001 => {
+            let img = image.decode(src, image.Caps.default()) catch {
+                e => fail TerrioError.Format { message: "TIFF lossy codec ($compression) decode failed: $e" }
+            }
+            let npix = img.w.to_u64() * img.h.to_u64()
+            let ch = if samples == 0 { 4u64 } else { samples }
+            let out: Vec<u8> = Vec.with_capacity(npix * ch)
+            for p in 0u64..npix {
+                let base = p * 4
+                for c in 0u64..ch {
+                    let sidx = if c < 4 { base + c } else { base }
+                    out.push(if sidx < img.pixels.len() { img.pixels[sidx] } else { 255u8 })
+                }
+            }
+            out
+        }
         8 | 32946 => {
             let opts = std.compress.deflate.Options { max_out: expected + 1024, ..std.compress.deflate.Options.default() }
             std.compress.deflate.inflate_zlib(src, opts) catch {
@@ -833,6 +895,124 @@ priv fn count_non_mask_overviews(ifds: Vec<TiffIfd>) -> u64 {
     cnt
 }
 
+priv fn extract_color_table(ifd: TiffIfd) -> Option<Vec<(u8, u8, u8, u8)>> {
+    let n3 = ifd.color_map.len()
+    if n3 < 3 || n3 % 3 != 0 {
+        return .None
+    }
+    let n = n3 / 3
+    let out: Vec<(u8, u8, u8, u8)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let r = (ifd.color_map[i] >> 8).to_u8()
+        let g = (ifd.color_map[n + i] >> 8).to_u8()
+        let b = (ifd.color_map[2 * n + i] >> 8).to_u8()
+        out.push((r, g, b, 255u8))
+    }
+    .Some(out)
+}
+
+priv fn parse_gdal_metadata_extras(xml_txt: str) -> (Option<RasterAttributeTable>, Vec<BandHistogram>) {
+    let rat: Option<RasterAttributeTable> = .None
+    let hists: Vec<BandHistogram> = []
+    if xml_txt.is_empty() {
+        return (rat, hists)
+    }
+    // Extract TERRIO_RAT_JSON and TERRIO_HIST_JSON items inside <GDALMetadata>
+    for line in xml_txt.lines() {
+        let t = line.trim()
+        if t.contains("name=\"TERRIO_HIST\"") {
+            let gt_opt: Option<u64> = try t.find(">")
+            let lt_opt: Option<u64> = try t.find("</Item>")
+            if gt_opt is .Some(gt) && lt_opt is .Some(lt) && lt > gt + 1 {
+                let body_v: view str = t[(gt + 1)..lt]
+                let parts = body_v.to_owned().split("|")
+                if parts.len() >= 5 {
+                    let b_opt: Option<u64> = try std.num.parse_u64(parts[0])
+                    let mn_opt: Option<f64> = try std.num.parse_f64(parts[1])
+                    let mx_opt: Option<f64> = try std.num.parse_f64(parts[2])
+                    if b_opt is .Some(bi) && mn_opt is .Some(mn) && mx_opt is .Some(mx) {
+                        let inc = parts[3] == "1"
+                        let bkts: Vec<u64> = []
+                        for tok in parts[4].split(",") {
+                            let v_opt: Option<u64> = try std.num.parse_u64(tok.trim())
+                            if v_opt is .Some(cnt) { bkts.push(cnt) }
+                        }
+                        hists.push(BandHistogram { band: bi, min: mn, max: mx, buckets: bkts, include_out_of_range: inc })
+                    }
+                }
+            }
+        } else if t.contains("name=\"TERRIO_RAT\"") {
+            let gt_opt: Option<u64> = try t.find(">")
+            let lt_opt: Option<u64> = try t.find("</Item>")
+            if gt_opt is .Some(gt) && lt_opt is .Some(lt) && lt > gt + 1 {
+                let body_v: view str = t[(gt + 1)..lt]
+                let sections = body_v.to_owned().split(";")
+                let cols: Vec<RatColumn> = []
+                let rows: Vec<Vec<str>> = []
+                if sections.len() >= 1 {
+                    for cdef in sections[0].split(",") {
+                        let cp = cdef.split(":")
+                        if cp.len() >= 3 {
+                            cols.push(RatColumn { name: cp[0].clone(), col_type: cp[1].clone(), usage: cp[2].clone() })
+                        }
+                    }
+                    for ridx in 1u64..sections.len() {
+                        if !sections[ridx].is_empty() {
+                            let cells: Vec<str> = []
+                            for cell in sections[ridx].split(",") {
+                                cells.push(cell.clone())
+                            }
+                            rows.push(cells)
+                        }
+                    }
+                    if cols.len() > 0 {
+                        rat = .Some(RasterAttributeTable { columns: cols, rows })
+                    }
+                }
+            }
+        }
+    }
+    (rat, hists)
+}
+
+priv fn format_gdal_metadata_extras(rat: Option<RasterAttributeTable>, hists: Vec<BandHistogram>) -> Option<str> {
+    if rat.is_none() && hists.len() == 0 {
+        return .None
+    }
+    let out = "<GDALMetadata>\n"
+    if rat is .Some(r) {
+        out.push("  <Item name=\"TERRIO_RAT\">")
+        for i in 0u64..r.columns.len() {
+            if i > 0 { out.push(",") }
+            let col = r.columns[i]
+            out.push("${col.name}:${col.col_type}:${col.usage}")
+        }
+        for row in r.rows {
+            out.push(";")
+            for j in 0u64..row.len() {
+                if j > 0 { out.push(",") }
+                out.push(row[j])
+            }
+        }
+        out.push("</Item>\n")
+    }
+    for h in hists {
+        let mn = ""
+        std.text.push_f64_trimmed(mut mn, h.min, 12)
+        let mx = ""
+        std.text.push_f64_trimmed(mut mx, h.max, 12)
+        let inc = if h.include_out_of_range { "1" } else { "0" }
+        out.push("  <Item name=\"TERRIO_HIST\">${h.band}|$mn|$mx|$inc|")
+        for k in 0u64..h.buckets.len() {
+            if k > 0 { out.push(",") }
+            out.push("${h.buckets[k]}")
+        }
+        out.push("</Item>\n")
+    }
+    out.push("</GDALMetadata>")
+    .Some(out)
+}
+
 /// Parse GeoTIFF / BigTIFF header and IFD metadata only (no pixel decoding).
 /// Returns a `RasterBuffer` with empty `data` suitable for `info` and metadata probes.
 pub fn read_geotiff_meta_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
@@ -842,6 +1022,7 @@ pub fn read_geotiff_meta_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
         fail TerrioError.Format { message: "GeoTIFF has zero dimensions or bands" }
     }
     let pt = pixel_type_of(ifd.bits_per_sample, ifd.sample_format)?
+    let (rat, hists) = parse_gdal_metadata_extras(ifd.gdal_metadata)
     RasterBuffer {
         width: ifd.width
         height: ifd.height
@@ -858,6 +1039,9 @@ pub fn read_geotiff_meta_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
         nodata: ifd.nodata
         mask: .None
         data: []
+        color_table: extract_color_table(ifd)
+        rat
+        histograms: hists
     }
 }
 
@@ -938,7 +1122,7 @@ priv fn decode_ifd_window_pixels(
                     if off > b.len() || cnt > b.len() - off {
                         fail TerrioError.Format { message: "GeoTIFF tile out of bounds" }
                     }
-                    let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected)?
+                    let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected, block_samples)?
                     if ifd.predictor == 2 {
                         undo_horizontal_predictor(mut block, tw, th, block_samples, ifd.bits_per_sample, le)
                     } else if ifd.predictor == 3 {
@@ -1005,7 +1189,7 @@ priv fn decode_ifd_window_pixels(
                 fail TerrioError.Format { message: "GeoTIFF strip byte size exceeds limit" }
             }
             let expected = w * strip_rows * block_samples * sb
-            let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected)?
+            let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected, block_samples)?
             if ifd.predictor == 2 {
                 undo_horizontal_predictor(mut block, w, strip_rows, block_samples, ifd.bits_per_sample, le)
             } else if ifd.predictor == 3 {
@@ -1108,7 +1292,7 @@ priv fn decode_mask_ifd_window_bytes(
                 if off > b.len() || cnt > b.len() - off {
                     fail TerrioError.Format { message: "GeoTIFF mask tile out of bounds" }
                 }
-                let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected)?
+                let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected, 1)?
                 let bv = block.view_of()
                 let r_start = if row_off > y0 { row_off - y0 } else { 0u64 }
                 let r_stop = std.num.min(th, row_end - y0)
@@ -1153,7 +1337,7 @@ priv fn decode_mask_ifd_window_bytes(
                 fail TerrioError.Format { message: "GeoTIFF mask strip byte size exceeds limit" }
             }
             let expected = row_bytes * strip_rows
-            let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected)?
+            let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected, 1)?
             let bv = block.view_of()
             let r_start = if row_off > y0 { row_off - y0 } else { 0u64 }
             let r_stop = std.num.min(strip_rows, row_end - y0)
@@ -1207,6 +1391,7 @@ pub fn read_geotiff_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
     let pt = pixel_type_of(ifd.bits_per_sample, ifd.sample_format)?
     let data = decode_ifd_pixels(b, ifd, le, pt)?
     let mask_opt = find_matching_mask(b, ifds, le, ifd.width, ifd.height)
+    let (rat, hists) = parse_gdal_metadata_extras(ifd.gdal_metadata)
 
     RasterBuffer {
         width: ifd.width
@@ -1224,6 +1409,9 @@ pub fn read_geotiff_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
         nodata: ifd.nodata
         mask: mask_opt
         data
+        color_table: extract_color_table(ifd)
+        rat
+        histograms: hists
     }
 }
 
@@ -1415,6 +1603,51 @@ priv fn compress_block(raw: [u8], comp: TiffCompression) -> Vec<u8> {
         .None => raw.to_vec()
         .Deflate => std.compress.deflate.deflate_zlib(raw)
         .Zstd => std.compress.zstd.compress(raw)
+        .Jpeg | .Webp => std.compress.deflate.deflate_zlib(raw)
+    }
+}
+
+priv fn compress_raster_block(
+    raw: [u8],
+    bw: u64,
+    bh: u64,
+    bands: u64,
+    pt: PixelType,
+    opts: GeoTiffWriteOptions,
+) -> Vec<u8> fails { TerrioError } {
+    match opts.compression {
+        .None => raw.to_vec()
+        .Deflate => std.compress.deflate.deflate_zlib(raw)
+        .Zstd => std.compress.zstd.compress(raw)
+        .Jpeg => {
+            if !(pt is .U8) || (bands != 1 && bands != 3) {
+                fail TerrioError.InvalidArgument { message: "GeoTIFF JPEG compression requires U8 with 1 or 3 bands" }
+            }
+            encode_jpeg_bytes(bw, bh, bands, raw, opts.jpeg_quality)?
+        }
+        .Webp => {
+            if !(pt is .U8) || (bands != 1 && bands != 3 && bands != 4) {
+                fail TerrioError.InvalidArgument { message: "GeoTIFF WebP compression requires U8 with 1, 3, or 4 bands" }
+            }
+            let npix = bw * bh
+            let rgba: Vec<u8> = Vec.with_capacity(npix * 4)
+            for p in 0u64..npix {
+                if bands == 1 {
+                    let g = raw[p]
+                    rgba.push(g); rgba.push(g); rgba.push(g); rgba.push(255u8)
+                } else if bands == 3 {
+                    let base = p * 3
+                    rgba.push(raw[base]); rgba.push(raw[base + 1]); rgba.push(raw[base + 2]); rgba.push(255u8)
+                } else {
+                    let base = p * 4
+                    rgba.push(raw[base]); rgba.push(raw[base + 1]); rgba.push(raw[base + 2]); rgba.push(raw[base + 3])
+                }
+            }
+            let img = image.Image { w: bw.to_u32(), h: bh.to_u32(), pixels: move rgba }
+            image.webp_encode(img) catch {
+                e => fail TerrioError.Format { message: "GeoTIFF WebP encode failed: $e" }
+            }
+        }
     }
 }
 
@@ -1481,7 +1714,7 @@ priv fn tag_ascii(tag: u16, s: str) -> TagEntry {
     TagEntry { tag, ttype: 2, count: bytes.len().to_u32(), inline_val: 0, extra: bytes }
 }
 
-priv fn build_raster_blocks(buf: RasterBuffer, opts: GeoTiffWriteOptions) -> (Vec<Vec<u8>>, u64, u64) {
+priv fn build_raster_blocks(buf: RasterBuffer, opts: GeoTiffWriteOptions) -> (Vec<Vec<u8>>, u64, u64) fails { TerrioError } {
     let w = buf.width
     let h = buf.height
     let bands = buf.band_count
@@ -1506,7 +1739,7 @@ priv fn build_raster_blocks(buf: RasterBuffer, opts: GeoTiffWriteOptions) -> (Ve
                     }
                 }
                 let rv = std.bytes.Bytes.into_vec(move raw)
-                blocks.push(compress_block(rv.view_of(), opts.compression))
+                blocks.push(compress_raster_block(rv.view_of(), ts, ts, bands, buf.pixel_type, opts)?)
             }
         }
         (blocks, ts, ts)
@@ -1520,7 +1753,7 @@ priv fn build_raster_blocks(buf: RasterBuffer, opts: GeoTiffWriteOptions) -> (Ve
             }
         }
         let rv = std.bytes.Bytes.into_vec(move raw)
-        blocks.push(compress_block(rv.view_of(), opts.compression))
+        blocks.push(compress_raster_block(rv.view_of(), w, h, bands, buf.pixel_type, opts)?)
         (blocks, 0, h)
     }
 }
@@ -1583,7 +1816,11 @@ priv fn build_mask_ifd_spec(w: u64, h: u64, mask: Vec<u8>, opts: GeoTiffWriteOpt
     entries.push(tag_u32(256, w.to_u32()))
     entries.push(tag_u32(257, h.to_u32()))
     entries.push(tag_u16(258, 1)) // TIFF 6.0 transparency mask requires 1-bit samples
-    entries.push(tag_u16(259, TiffCompression.code(opts.compression)))
+    let mask_comp: TiffCompression = match opts.compression {
+        .Jpeg | .Webp => .Deflate
+        c => c
+    }
+    entries.push(tag_u16(259, TiffCompression.code(mask_comp)))
     entries.push(tag_u16(262, 4)) // PhotometricInterpretation = Transparency Mask
     if !is_tiled {
         entries.push(tag_u32_array(273, placeholder_offs))
@@ -1610,11 +1847,17 @@ priv fn build_ifd_spec(
     is_main: bool,
 ) -> IfdWriteSpec fails { TerrioError } {
     let is_tiled = opts.tiled || opts.cog
-    let (blocks, tw, tl) = build_raster_blocks(buf, opts)
+    let (blocks, tw, tl) = build_raster_blocks(buf, opts)?
     let bps_val = (PixelType.byte_size(buf.pixel_type) * 8).to_u16()
     let bps_vec: Vec<u16> = Vec.filled(buf.band_count, bps_val)
     let sf_vec: Vec<u16> = Vec.filled(buf.band_count, sample_format_code(buf.pixel_type))
-    let photo: u16 = if buf.band_count >= 3 { 2 } else { 1 }
+    let photo: u16 = if is_main && buf.color_table.is_some() && buf.band_count == 1 {
+        3
+    } else if buf.band_count >= 3 {
+        2
+    } else {
+        1
+    }
 
     let counts: Vec<u32> = Vec.with_capacity(blocks.len())
     for blk in blocks {
@@ -1640,6 +1883,19 @@ priv fn build_ifd_spec(
         entries.push(tag_u32_array(279, counts))
     }
     entries.push(tag_u16(284, 1))
+    if is_main {
+        if buf.color_table is .Some(ct) && ct.len() > 0 {
+            let n_pal: u64 = if buf.pixel_type is .U8 { 256 } else { ct.len() }
+            let cm: Vec<u16> = Vec.filled(n_pal * 3, 0)
+            for i in 0u64..std.num.min(ct.len(), n_pal) {
+                let (r, g, b, _) = ct[i]
+                cm[i] = r.to_u16() * 257
+                cm[n_pal + i] = g.to_u16() * 257
+                cm[2 * n_pal + i] = b.to_u16() * 257
+            }
+            entries.push(tag_u16_array(320, cm))
+        }
+    }
     if is_tiled {
         entries.push(tag_u32(322, tw.to_u32()))
         entries.push(tag_u32(323, tl.to_u32()))
@@ -1679,6 +1935,11 @@ priv fn build_ifd_spec(
         }
     }
 
+    if is_main {
+        if format_gdal_metadata_extras(buf.rat, buf.histograms) is .Some(meta_xml) {
+            entries.push(tag_ascii(42112, meta_xml))
+        }
+    }
     // Emit GDAL_NODATA (42113) on both main and overview IFDs for external COG reader compatibility.
     if buf.nodata is .Some(nd) {
         let nd_str = if std.f64.is_nan(nd) {

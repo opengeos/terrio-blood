@@ -47,6 +47,40 @@ pub fn detect_format_bytes(buf: [u8]) -> FormatId {
         {
             return .NetCdf
         }
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if buf.len() >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G' && buf[4] == 0x0D && buf[5] == 0x0A && buf[6] == 0x1A && buf[7] == 0x0A {
+            return .Png
+        }
+        // JPEG: FF D8 FF
+        if buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF {
+            return .Jpeg
+        }
+        // WebP: RIFF....WEBP
+        if buf.len() >= 12 && buf[0] == 'R' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == 'F' && buf[8] == 'W' && buf[9] == 'E' && buf[10] == 'B' && buf[11] == 'P' {
+            return .Webp
+        }
+        // JPEG2000 JP2 box signature or raw J2K SOC/SIZ codestream
+        if (buf.len() >= 12 && buf[0] == 0x00 && buf[1] == 0x00 && buf[2] == 0x00 && buf[3] == 0x0C && buf[4] == 'j' && buf[5] == 'P' && buf[6] == ' ' && buf[7] == ' ')
+            || (buf[0] == 0xFF && buf[1] == 0x4F && buf[2] == 0xFF && buf[3] == 0x51)
+        {
+            return .Jp2
+        }
+        // DTED: "UHL1"
+        if buf[0] == 'U' && buf[1] == 'H' && buf[2] == 'L' && buf[3] == '1' {
+            return .Dted
+        }
+        // HFA (Erdas Imagine): "EHFA_HEADER_TAG"
+        if buf.len() >= 15 && buf[0] == 'E' && buf[1] == 'H' && buf[2] == 'F' && buf[3] == 'A' && buf[4] == '_' {
+            return .Hfa
+        }
+        // PCRaster: "CSF2.0"
+        if buf.len() >= 6 && buf[0] == 'C' && buf[1] == 'S' && buf[2] == 'F' && buf[3] == '2' && buf[4] == '.' && buf[5] == '0' {
+            return .PcRaster
+        }
+        // ENVI header text
+        if buf[0] == 'E' && buf[1] == 'N' && buf[2] == 'V' && buf[3] == 'I' {
+            return .Envi
+        }
     }
     // FlatGeobuf: "fgb\x03fgb\x00" (or version byte)
     let fgb_sig: [u8; 3] = ['f', 'g', 'b']
@@ -87,6 +121,21 @@ pub fn detect_format_bytes(buf: [u8]) -> FormatId {
             if lo.contains("opengis.net/gml") || lo.contains("<gml:") || lo.contains("<wfs:featurecollection") {
                 return .Gml
             }
+            if lo.contains("<vrtdataset") {
+                return .Vrt
+            }
+        }
+    }
+    // AAIGrid text heuristic ("ncols")
+    if idx + 5 <= buf.len() {
+        let c0 = buf[idx]
+        let c1 = buf[idx + 1]
+        let c2 = buf[idx + 2]
+        let c3 = buf[idx + 3]
+        let c4 = buf[idx + 4]
+        let is_ncols = (c0 == 'n' || c0 == 'N') && (c1 == 'c' || c1 == 'C') && (c2 == 'o' || c2 == 'O') && (c3 == 'l' || c3 == 'L') && (c4 == 's' || c4 == 'S')
+        if is_ncols {
+            return .AaiGrid
         }
     }
     .Unknown
@@ -97,6 +146,34 @@ pub fn detect_format_path(path: str) -> FormatId {
     let lower = std.text.ascii_lower_str(path)
     if lower.ends_with(".tif") || lower.ends_with(".tiff") || lower.ends_with(".cog") {
         .GeoTiff
+    } else if lower.ends_with(".png") {
+        .Png
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        .Jpeg
+    } else if lower.ends_with(".webp") {
+        .Webp
+    } else if lower.ends_with(".jp2") || lower.ends_with(".j2k") || lower.ends_with(".j2c") {
+        .Jp2
+    } else if lower.ends_with(".asc") || lower.ends_with(".aai") {
+        .AaiGrid
+    } else if lower.ends_with(".hgt") {
+        .SrtmHgt
+    } else if lower.ends_with(".dt0") || lower.ends_with(".dt1") || lower.ends_with(".dt2") {
+        .Dted
+    } else if lower.ends_with(".envi") || lower.ends_with(".bsq") {
+        .Envi
+    } else if lower.ends_with(".bil") || lower.ends_with(".bip") {
+        .Ehdr
+    } else if lower.ends_with(".img") {
+        .Hfa
+    } else if lower.ends_with(".sgrd") || lower.ends_with(".sdat") {
+        .Saga
+    } else if lower.ends_with(".map") {
+        .PcRaster
+    } else if lower.ends_with(".xyz") {
+        .Xyz
+    } else if lower.ends_with(".vrt") {
+        .Vrt
     } else if lower.ends_with(".geojson") || lower.ends_with(".geojsonl") || lower.ends_with(".json") {
         .GeoJson
     } else if lower.ends_with(".gpkg") {
@@ -163,6 +240,20 @@ pub fn known_formats() -> Vec<FormatId> {
     [
         .GeoTiff,
         .BigTiff,
+        .Png,
+        .Jpeg,
+        .Webp,
+        .Jp2,
+        .AaiGrid,
+        .SrtmHgt,
+        .Dted,
+        .Envi,
+        .Ehdr,
+        .Hfa,
+        .Saga,
+        .PcRaster,
+        .Xyz,
+        .Vrt,
         .GeoJson,
         .GeoPackage,
         .GeoParquet,
