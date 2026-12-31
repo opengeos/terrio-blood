@@ -1,0 +1,366 @@
+// OGC Well-Known Text (WKT) and Well-Known Binary (WKB) 2D geometry codecs.
+
+namespace terrio
+
+priv fn push_num(mut out: str, v: f64) {
+    std.text.push_f64_trimmed(mut out, v, 12)
+}
+
+priv fn push_pt_wkt(mut out: str, p: Point2) {
+    push_num(mut out, p.x)
+    out.push(" ")
+    push_num(mut out, p.y)
+}
+
+priv fn push_ring_wkt(mut out: str, pts: Vec<Point2>) {
+    out.push("(")
+    for i in 0u64..pts.len() {
+        if i > 0 { out.push(", ") }
+        push_pt_wkt(mut out, pts[i])
+    }
+    out.push(")")
+}
+
+/// Format a 2D `Geometry` as OGC Well-Known Text (WKT).
+pub fn to_wkt_geom(g: Geometry) -> str {
+    let out = ""
+    match g {
+        .Point(p) => {
+            out.push("POINT (")
+            push_pt_wkt(mut out, p)
+            out.push(")")
+        }
+        .LineString(pts) => {
+            out.push("LINESTRING ")
+            push_ring_wkt(mut out, pts)
+        }
+        .MultiPoint(pts) => {
+            out.push("MULTIPOINT ")
+            push_ring_wkt(mut out, pts)
+        }
+        .Polygon(rings) => {
+            out.push("POLYGON (")
+            for i in 0u64..rings.len() {
+                if i > 0 { out.push(", ") }
+                push_ring_wkt(mut out, rings[i])
+            }
+            out.push(")")
+        }
+        .MultiLineString(lines) => {
+            out.push("MULTILINESTRING (")
+            for i in 0u64..lines.len() {
+                if i > 0 { out.push(", ") }
+                push_ring_wkt(mut out, lines[i])
+            }
+            out.push(")")
+        }
+        .MultiPolygon(polys) => {
+            out.push("MULTIPOLYGON (")
+            for i in 0u64..polys.len() {
+                if i > 0 { out.push(", ") }
+                out.push("(")
+                let rings = polys[i]
+                for j in 0u64..rings.len() {
+                    if j > 0 { out.push(", ") }
+                    push_ring_wkt(mut out, rings[j])
+                }
+                out.push(")")
+            }
+            out.push(")")
+        }
+    }
+    out
+}
+
+priv fn parse_coord_pair(tok: str) -> Point2 fails { TerrioError } {
+    let parts: Vec<str> = []
+    for raw in tok.trim().split(" ") {
+        let t = raw.trim()
+        if !t.is_empty() { parts.push(t) }
+    }
+    if parts.len() < 2 {
+        fail TerrioError.Format { message: "WKT coordinate pair needs x y: `$tok`" }
+    }
+    let x = std.num.parse_f64(parts[0]) catch { std.Malformed { .. } => fail TerrioError.Format { message: "invalid WKT x: `${parts[0]}`" } }
+    let y = std.num.parse_f64(parts[1]) catch { std.Malformed { .. } => fail TerrioError.Format { message: "invalid WKT y: `${parts[1]}`" } }
+    Point2 { x, y }
+}
+
+priv fn strip_outer_parens(s: str) -> str fails { TerrioError } {
+    let t = s.trim()
+    if !t.starts_with("(") || !t.ends_with(")") || t.len() < 2 {
+        fail TerrioError.Format { message: "expected parenthesized WKT group: `$t`" }
+    }
+    let inner: view str = t[1..(t.len() - 1)]
+    inner.to_owned().trim()
+}
+
+priv fn split_top_level(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let start: u64 = 0
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == '(' {
+            depth += 1
+        } else if ch == ')' && depth > 0 {
+            depth -= 1
+        } else if ch == ',' && depth == 0 {
+            let v: view str = s[start..i]
+            out.push(v.to_owned().trim())
+            start = i + 1
+        }
+    }
+    if start <= s.len() {
+        let v: view str = s[start..]
+        let t = v.to_owned().trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn parse_pt_list(inner: str) -> Vec<Point2> fails { TerrioError } {
+    let pts: Vec<Point2> = []
+    for item in split_top_level(inner) {
+        let cleaned = if item.starts_with("(") && item.ends_with(")") {
+            strip_outer_parens(item)?
+        } else {
+            item
+        }
+        pts.push(parse_coord_pair(cleaned)?)
+    }
+    pts
+}
+
+priv fn parse_ring_list(inner: str) -> Vec<Vec<Point2>> fails { TerrioError } {
+    let rings: Vec<Vec<Point2>> = []
+    for grp in split_top_level(inner) {
+        rings.push(parse_pt_list(strip_outer_parens(grp)?)?)
+    }
+    rings
+}
+
+/// Parse an OGC Well-Known Text (WKT) 2D geometry string.
+pub fn parse_wkt_geom(raw: str) -> Geometry fails { TerrioError } {
+    let s = raw.trim()
+    let open_pos = match try s.find("(") {
+        .Ok(pos) => pos
+        .Err(_) => fail TerrioError.Format { message: "WKT geometry missing `(`: `$s`" }
+    }
+    let head_v: view str = s[0..open_pos]
+    let head = std.text.ascii_upper_str(head_v.to_owned().trim())
+    let body_v: view str = s[open_pos..]
+    let inner = strip_outer_parens(body_v.to_owned())?
+    if head.starts_with("POINT") {
+        return .Point(parse_coord_pair(inner)?)
+    }
+    if head.starts_with("LINESTRING") {
+        return .LineString(parse_pt_list(inner)?)
+    }
+    if head.starts_with("MULTIPOINT") {
+        return .MultiPoint(parse_pt_list(inner)?)
+    }
+    if head.starts_with("POLYGON") {
+        return .Polygon(parse_ring_list(inner)?)
+    }
+    if head.starts_with("MULTILINESTRING") {
+        return .MultiLineString(parse_ring_list(inner)?)
+    }
+    if head.starts_with("MULTIPOLYGON") {
+        let polys: Vec<Vec<Vec<Point2>>> = []
+        for grp in split_top_level(inner) {
+            polys.push(parse_ring_list(strip_outer_parens(grp)?)?)
+        }
+        return .MultiPolygon(polys)
+    }
+    fail TerrioError.Unsupported { feature: "WKT geometry type `$head`" }
+}
+
+// -----------------------------------------------------------------------------
+// ISO / OGC Well-Known Binary (WKB) encoder and decoder
+// -----------------------------------------------------------------------------
+
+priv fn wkb_write_pt(mut b: std.bytes.Bytes, p: Point2) {
+    b.push_u64_le(std.f64.to_bits(p.x))
+    b.push_u64_le(std.f64.to_bits(p.y))
+}
+
+priv fn wkb_write_ring(mut b: std.bytes.Bytes, pts: Vec<Point2>) {
+    b.push_u32_le(pts.len().to_u32())
+    for p in pts {
+        wkb_write_pt(mut b, p)
+    }
+}
+
+priv fn wkb_write_geom(mut b: std.bytes.Bytes, g: Geometry) {
+    b.push_byte(1) // NDR (little-endian)
+    match g {
+        .Point(p) => {
+            b.push_u32_le(1)
+            wkb_write_pt(mut b, p)
+        }
+        .LineString(pts) => {
+            b.push_u32_le(2)
+            wkb_write_ring(mut b, pts)
+        }
+        .Polygon(rings) => {
+            b.push_u32_le(3)
+            b.push_u32_le(rings.len().to_u32())
+            for r in rings {
+                wkb_write_ring(mut b, r)
+            }
+        }
+        .MultiPoint(pts) => {
+            b.push_u32_le(4)
+            b.push_u32_le(pts.len().to_u32())
+            for p in pts {
+                wkb_write_geom(mut b, .Point(p))
+            }
+        }
+        .MultiLineString(lines) => {
+            b.push_u32_le(5)
+            b.push_u32_le(lines.len().to_u32())
+            for l in lines {
+                wkb_write_geom(mut b, .LineString(l.clone()))
+            }
+        }
+        .MultiPolygon(polys) => {
+            b.push_u32_le(6)
+            b.push_u32_le(polys.len().to_u32())
+            for rings in polys {
+                wkb_write_geom(mut b, .Polygon(rings.clone()))
+            }
+        }
+    }
+}
+
+/// Encode a 2D `Geometry` into little-endian OGC Well-Known Binary (WKB).
+pub fn to_wkb_geom(g: Geometry) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    wkb_write_geom(mut b, g)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wkb_u32(b: [u8], pos: u64, le: bool) -> u32 fails { TerrioError } {
+    if pos + 4 > b.len() {
+        fail TerrioError.Format { message: "WKB truncated u32" }
+    }
+    if le {
+        b[pos].to_u32() | (b[pos + 1].to_u32() << 8) | (b[pos + 2].to_u32() << 16) | (b[pos + 3].to_u32() << 24)
+    } else {
+        (b[pos].to_u32() << 24) | (b[pos + 1].to_u32() << 16) | (b[pos + 2].to_u32() << 8) | b[pos + 3].to_u32()
+    }
+}
+
+priv fn wkb_f64(b: [u8], pos: u64, le: bool) -> f64 fails { TerrioError } {
+    if pos + 8 > b.len() {
+        fail TerrioError.Format { message: "WKB truncated f64" }
+    }
+    let lo = wkb_u32(b, pos, le)?.to_u64()
+    let hi = wkb_u32(b, pos + 4, le)?.to_u64()
+    let bits = if le { lo | (hi << 32) } else { (lo << 32) | hi }
+    std.f64.from_bits(bits)
+}
+
+priv fn wkb_read_pts(b: [u8], mut pos: u64, le: bool, stride_doubles: u64) -> (Vec<Point2>, u64) fails { TerrioError } {
+    let n = wkb_u32(b, pos, le)?.to_u64()
+    pos += 4
+    let step = stride_doubles * 8
+    if n > 10_000_000 || pos + n * step > b.len() {
+        fail TerrioError.Format { message: "WKB point array out of bounds" }
+    }
+    let pts: Vec<Point2> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let x = wkb_f64(b, pos, le)?
+        let y = wkb_f64(b, pos + 8, le)?
+        pts.push(Point2 { x, y })
+        pos += step
+    }
+    (pts, pos)
+}
+
+priv fn wkb_parse_at(b: [u8], start: u64, depth: u64) -> (Geometry, u64) fails { TerrioError } {
+    if depth > 16 {
+        fail TerrioError.Format { message: "WKB nesting depth exceeded" }
+    }
+    if start + 5 > b.len() {
+        fail TerrioError.Format { message: "WKB truncated header" }
+    }
+    let le = b[start] == 1
+    let raw_type = wkb_u32(b, start + 1, le)?
+    let pos = start + 5
+    // Handle EWKB SRID flag (0x20000000) and ISO Z/M offsets (1000/2000/3000)
+    let has_z = (raw_type & 0x8000_0000) != 0
+    let has_m = (raw_type & 0x4000_0000) != 0
+    if (raw_type & 0x2000_0000) != 0 {
+        pos += 4
+    }
+    let base_masked = raw_type & 0x0FFF_FFFF
+    let iso_dim = base_masked / 1000
+    let gtype = base_masked % 1000
+    let dims: u64 = 2
+        + (if has_z || iso_dim == 1 || iso_dim == 3 { 1u64 } else { 0u64 })
+        + (if has_m || iso_dim == 2 || iso_dim == 3 { 1u64 } else { 0u64 })
+    match gtype {
+        1 => {
+            let x = wkb_f64(b, pos, le)?
+            let y = wkb_f64(b, pos + 8, le)?
+            (.Point(Point2 { x, y }), pos + dims * 8)
+        }
+        2 => {
+            let (pts, next) = wkb_read_pts(b, mut pos, le, dims)?
+            (.LineString(pts), next)
+        }
+        3 => {
+            let n_rings = wkb_u32(b, pos, le)?.to_u64()
+            pos += 4
+            let rings: Vec<Vec<Point2>> = Vec.with_capacity(n_rings)
+            for _ in 0u64..n_rings {
+                let (pts, next) = wkb_read_pts(b, mut pos, le, dims)?
+                rings.push(pts)
+                pos = next
+            }
+            (.Polygon(rings), pos)
+        }
+        4 => {
+            let n = wkb_u32(b, pos, le)?.to_u64()
+            pos += 4
+            let pts: Vec<Point2> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let (sub, next) = wkb_parse_at(b, pos, depth + 1)?
+                if sub is .Point(p) { pts.push(p) }
+                pos = next
+            }
+            (.MultiPoint(pts), pos)
+        }
+        5 => {
+            let n = wkb_u32(b, pos, le)?.to_u64()
+            pos += 4
+            let lines: Vec<Vec<Point2>> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let (sub, next) = wkb_parse_at(b, pos, depth + 1)?
+                if sub is .LineString(pts) { lines.push(pts) }
+                pos = next
+            }
+            (.MultiLineString(lines), pos)
+        }
+        6 => {
+            let n = wkb_u32(b, pos, le)?.to_u64()
+            pos += 4
+            let polys: Vec<Vec<Vec<Point2>>> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let (sub, next) = wkb_parse_at(b, pos, depth + 1)?
+                if sub is .Polygon(rings) { polys.push(rings) }
+                pos = next
+            }
+            (.MultiPolygon(polys), pos)
+        }
+        _ => fail TerrioError.Unsupported { feature: "WKB geometry type $gtype" }
+    }
+}
+
+/// Parse an OGC/EWKB Well-Known Binary geometry into a 2D `Geometry`.
+pub fn parse_wkb_geom(b: [u8]) -> Geometry fails { TerrioError } {
+    let (g, _) = wkb_parse_at(b, 0, 0)?
+    g
+}

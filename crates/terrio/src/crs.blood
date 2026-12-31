@@ -67,6 +67,24 @@ pub fn reproject_geometry(tf: terrio_crs.Transform, g: Geometry) -> Geometry fai
             }
             .Polygon(out_rings)
         }
+        .MultiLineString(lines) => {
+            let out_lines: Vec<Vec<Point2>> = Vec.with_capacity(lines.len())
+            for line in lines {
+                out_lines.push(reproject_pts(tf, line)?)
+            }
+            .MultiLineString(out_lines)
+        }
+        .MultiPolygon(polys) => {
+            let out_polys: Vec<Vec<Vec<Point2>>> = Vec.with_capacity(polys.len())
+            for rings in polys {
+                let out_rings: Vec<Vec<Point2>> = Vec.with_capacity(rings.len())
+                for ring in rings {
+                    out_rings.push(reproject_pts(tf, ring)?)
+                }
+                out_polys.push(out_rings)
+            }
+            .MultiPolygon(out_polys)
+        }
     }
 }
 

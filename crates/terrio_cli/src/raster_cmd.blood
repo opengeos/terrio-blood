@@ -56,6 +56,18 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
         return write_out(out)
     }
+    if fmt is .GeoJson | .Shapefile | .Csv {
+        let out = try {
+            let layer = terrio.read_vector_file(path)?
+            format_vector_info(path, fmt, raw.len(), layer)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error parsing vector $path: $e")
+                return 1
+            }
+        }
+        return write_out(out)
+    }
     let info = terrio.DatasetInfo {
         path: path.clone()
         format: fmt
@@ -161,9 +173,16 @@ pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs }
         return 2
     }
     let res = try {
-        let buf = terrio.read_geotiff_file(pos[0])?
-        terrio.write_geotiff_file(pos[1], buf, opts)?
-        "Wrote ${pos[1]} (${buf.width}x${buf.height}, ${buf.band_count} bands)\n"
+        let src_info = terrio.probe_dataset(pos[0])?
+        if src_info.format is .GeoJson | .Shapefile | .Csv {
+            let layer = terrio.read_vector_file(pos[0])?
+            terrio.write_vector_file(pos[1], layer)?
+            "Wrote ${pos[1]} (${layer.features.len()} features)\n"
+        } else {
+            let buf = terrio.read_geotiff_file(pos[0])?
+            terrio.write_geotiff_file(pos[1], buf, opts)?
+            "Wrote ${pos[1]} (${buf.width}x${buf.height}, ${buf.band_count} bands)\n"
+        }
     } catch {
         e => {
             std.sys.Stdio.eprintln("error: $e")
@@ -184,10 +203,18 @@ pub fn run_clip_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         let max_x = std.num.parse_f64(args[5]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid max_x" } }
         let max_y = std.num.parse_f64(args[6]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid max_y" } }
         let b = terrio.Bounds2.new(min_x, min_y, max_x, max_y)?
-        let buf = terrio.read_geotiff_file(args[0])?
-        let clipped = terrio.clip_bounds(buf, b)?
-        terrio.write_geotiff_file(args[1], clipped, terrio.GeoTiffWriteOptions.default())?
-        "Clipped to ${args[1]} (${clipped.width}x${clipped.height})\n"
+        let src_info = terrio.probe_dataset(args[0])?
+        if src_info.format is .GeoJson | .Shapefile | .Csv {
+            let layer = terrio.read_vector_file(args[0])?
+            let clipped = terrio.VectorLayer.clip_bounds(layer, b)
+            terrio.write_vector_file(args[1], clipped)?
+            "Clipped ${clipped.features.len()} features to ${args[1]}\n"
+        } else {
+            let buf = terrio.read_geotiff_file(args[0])?
+            let clipped = terrio.clip_bounds(buf, b)?
+            terrio.write_geotiff_file(args[1], clipped, terrio.GeoTiffWriteOptions.default())?
+            "Clipped to ${args[1]} (${clipped.width}x${clipped.height})\n"
+        }
     } catch {
         e => {
             std.sys.Stdio.eprintln("error: $e")

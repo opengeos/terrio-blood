@@ -1,8 +1,9 @@
-// Core vector geometry, attribute, and feature layer data model.
+// Core vector geometry, attribute, feature layer model, and planar geometry operations.
 
 namespace terrio
 
 /// Typed feature attribute value.
+@derive(Show)
 pub enum FieldValue {
     Null
     Bool(bool)
@@ -11,12 +12,43 @@ pub enum FieldValue {
     Text(str)
 }
 
+pub fn FieldValue.to_text(v: FieldValue) -> str {
+    match v {
+        .Null => ""
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(n) => {
+            let s = ""
+            std.text.push_i64(mut s, n)
+            s
+        }
+        .Float(f) => {
+            let s = ""
+            std.text.push_f64_trimmed(mut s, f, 12)
+            s
+        }
+        .Text(t) => t.clone()
+    }
+}
+
 /// OGC Simple Features 2D geometry primitives.
 pub enum Geometry {
     Point(Point2)
     LineString(Vec<Point2>)
     Polygon(Vec<Vec<Point2>>)
     MultiPoint(Vec<Point2>)
+    MultiLineString(Vec<Vec<Point2>>)
+    MultiPolygon(Vec<Vec<Vec<Point2>>>)
+}
+
+pub fn Geometry.type_name(g: Geometry) -> str {
+    match g {
+        .Point(_) => "Point"
+        .LineString(_) => "LineString"
+        .Polygon(_) => "Polygon"
+        .MultiPoint(_) => "MultiPoint"
+        .MultiLineString(_) => "MultiLineString"
+        .MultiPolygon(_) => "MultiPolygon"
+    }
 }
 
 priv fn extend_bounds(mut acc: Option<Bounds2>, p: Point2) -> Option<Bounds2> {
@@ -46,13 +78,330 @@ pub fn Geometry.bounds(g: Geometry) -> Option<Bounds2> {
             }
             acc
         }
-        .Polygon(rings) => {
+        .Polygon(rings) | .MultiLineString(rings) => {
             for ring in rings {
                 for p in ring {
                     acc = extend_bounds(mut acc, p)
                 }
             }
             acc
+        }
+        .MultiPolygon(polys) => {
+            for rings in polys {
+                for ring in rings {
+                    for p in ring {
+                        acc = extend_bounds(mut acc, p)
+                    }
+                }
+            }
+            acc
+        }
+    }
+}
+
+priv fn ring_signed_area(ring: Vec<Point2>) -> f64 {
+    if ring.len() < 3 {
+        return 0.0
+    }
+    let sum = 0.0
+    let n = ring.len()
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        sum += a.x * b.y - b.x * a.y
+    }
+    0.5 * sum
+}
+
+priv fn poly_area(rings: Vec<Vec<Point2>>) -> f64 {
+    if rings.len() == 0 {
+        return 0.0
+    }
+    let a = std.f64.abs(ring_signed_area(rings[0]))
+    for i in 1u64..rings.len() {
+        a -= std.f64.abs(ring_signed_area(rings[i]))
+    }
+    if a > 0.0 { a } else { 0.0 }
+}
+
+/// Compute planar area of a polygon or multipolygon (0 for points/lines).
+pub fn Geometry.area(g: Geometry) -> f64 {
+    match g {
+        .Polygon(rings) => poly_area(rings)
+        .MultiPolygon(polys) => {
+            let total = 0.0
+            for rings in polys {
+                total += poly_area(rings)
+            }
+            total
+        }
+        _ => 0.0
+    }
+}
+
+priv fn polyline_length(pts: Vec<Point2>) -> f64 {
+    if pts.len() < 2 {
+        return 0.0
+    }
+    let total = 0.0
+    for i in 1u64..pts.len() {
+        total += std.f64.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+    }
+    total
+}
+
+/// Compute planar length (for lines) or ring perimeter (for polygons).
+pub fn Geometry.length(g: Geometry) -> f64 {
+    match g {
+        .LineString(pts) => polyline_length(pts)
+        .Polygon(rings) | .MultiLineString(rings) => {
+            let total = 0.0
+            for r in rings {
+                total += polyline_length(r)
+            }
+            total
+        }
+        .MultiPolygon(polys) => {
+            let total = 0.0
+            for rings in polys {
+                for r in rings {
+                    total += polyline_length(r)
+                }
+            }
+            total
+        }
+        _ => 0.0
+    }
+}
+
+priv fn ring_centroid_area(ring: Vec<Point2>) -> (Point2, f64) {
+    if ring.len() < 3 {
+        return (Point2 { x: 0.0, y: 0.0 }, 0.0)
+    }
+    let a2 = 0.0
+    let cx = 0.0
+    let cy = 0.0
+    let n = ring.len()
+    for i in 0u64..n {
+        let p0 = ring[i]
+        let p1 = ring[(i + 1) % n]
+        let cross = p0.x * p1.y - p1.x * p0.y
+        a2 += cross
+        cx += (p0.x + p1.x) * cross
+        cy += (p0.y + p1.y) * cross
+    }
+    if std.f64.abs(a2) < 1e-18 {
+        return (ring[0], 0.0)
+    }
+    (Point2 { x: cx / (3.0 * a2), y: cy / (3.0 * a2) }, 0.5 * a2)
+}
+
+/// Compute planar centroid of a geometry, or `.None` if empty.
+pub fn Geometry.centroid(g: Geometry) -> Option<Point2> {
+    match g {
+        .Point(p) => .Some(p)
+        .MultiPoint(pts) => {
+            if pts.len() == 0 { return .None }
+            let sx = 0.0
+            let sy = 0.0
+            for p in pts {
+                sx += p.x
+                sy += p.y
+            }
+            let n = pts.len().to_f64()
+            .Some(Point2 { x: sx / n, y: sy / n })
+        }
+        .LineString(pts) => {
+            if pts.len() == 0 { return .None }
+            if pts.len() == 1 { return .Some(pts[0]) }
+            let wsum = 0.0
+            let sx = 0.0
+            let sy = 0.0
+            for i in 1u64..pts.len() {
+                let d = std.f64.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+                wsum += d
+                sx += 0.5 * (pts[i - 1].x + pts[i].x) * d
+                sy += 0.5 * (pts[i - 1].y + pts[i].y) * d
+            }
+            if wsum == 0.0 { .Some(pts[0]) } else { .Some(Point2 { x: sx / wsum, y: sy / wsum }) }
+        }
+        .Polygon(rings) => {
+            if rings.len() == 0 { return .None }
+            let (c, _) = ring_centroid_area(rings[0])
+            .Some(c)
+        }
+        .MultiLineString(lines) => {
+            let sx = 0.0
+            let sy = 0.0
+            let wsum = 0.0
+            for pts in lines {
+                for i in 1u64..pts.len() {
+                    let d = std.f64.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+                    wsum += d
+                    sx += 0.5 * (pts[i - 1].x + pts[i].x) * d
+                    sy += 0.5 * (pts[i - 1].y + pts[i].y) * d
+                }
+            }
+            if wsum == 0.0 { .None } else { .Some(Point2 { x: sx / wsum, y: sy / wsum }) }
+        }
+        .MultiPolygon(polys) => {
+            let sx = 0.0
+            let sy = 0.0
+            let asum = 0.0
+            for rings in polys {
+                if rings.len() > 0 {
+                    let (c, a) = ring_centroid_area(rings[0])
+                    let aa = std.f64.abs(a)
+                    sx += c.x * aa
+                    sy += c.y * aa
+                    asum += aa
+                }
+            }
+            if asum == 0.0 { .None } else { .Some(Point2 { x: sx / asum, y: sy / asum }) }
+        }
+    }
+}
+
+priv fn point_seg_dist(p: Point2, a: Point2, b: Point2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 <= 1e-24 {
+        return std.f64.hypot(p.x - a.x, p.y - a.y)
+    }
+    let t = std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2, 0.0, 1.0)
+    std.f64.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+}
+
+/// Iterative Ramer-Douglas-Peucker polyline simplification.
+priv fn simplify_pts(pts: Vec<Point2>, tol: f64) -> Vec<Point2> {
+    if pts.len() <= 2 || tol <= 0.0 {
+        return pts.clone()
+    }
+    let keep: Vec<bool> = Vec.filled(pts.len(), false)
+    keep[0] = true
+    keep[pts.len() - 1] = true
+    let stack_lo: Vec<u64> = [0]
+    let stack_hi: Vec<u64> = [pts.len() - 1]
+    while stack_lo.len() > 0 {
+        let .Ok(lo) = try stack_lo.pop() else { break }
+        let .Ok(hi) = try stack_hi.pop() else { break }
+        if hi <= lo + 1 {
+            continue
+        }
+        let max_d = -1.0
+        let max_idx = lo
+        for i in (lo + 1)..hi {
+            let d = point_seg_dist(pts[i], pts[lo], pts[hi])
+            if d > max_d {
+                max_d = d
+                max_idx = i
+            }
+        }
+        if max_d > tol {
+            keep[max_idx] = true
+            stack_lo.push(lo)
+            stack_hi.push(max_idx)
+            stack_lo.push(max_idx)
+            stack_hi.push(hi)
+        }
+    }
+    let out: Vec<Point2> = []
+    for i in 0u64..pts.len() {
+        if keep[i] {
+            out.push(pts[i])
+        }
+    }
+    out
+}
+
+/// Simplify a geometry using Ramer-Douglas-Peucker with planar `tolerance`.
+pub fn Geometry.simplify(g: Geometry, tolerance: f64) -> Geometry {
+    match g {
+        .Point(p) => .Point(p)
+        .MultiPoint(pts) => .MultiPoint(pts.clone())
+        .LineString(pts) => .LineString(simplify_pts(pts, tolerance))
+        .MultiLineString(lines) => {
+            let out: Vec<Vec<Point2>> = []
+            for l in lines {
+                out.push(simplify_pts(l, tolerance))
+            }
+            .MultiLineString(out)
+        }
+        .Polygon(rings) => {
+            let out: Vec<Vec<Point2>> = []
+            for r in rings {
+                let s = simplify_pts(r, tolerance)
+                if s.len() >= 4 { out.push(s) } else { out.push(r.clone()) }
+            }
+            .Polygon(out)
+        }
+        .MultiPolygon(polys) => {
+            let out: Vec<Vec<Vec<Point2>>> = []
+            for rings in polys {
+                let pr: Vec<Vec<Point2>> = []
+                for r in rings {
+                    let s = simplify_pts(r, tolerance)
+                    if s.len() >= 4 { pr.push(s) } else { pr.push(r.clone()) }
+                }
+                out.push(pr)
+            }
+            .MultiPolygon(out)
+        }
+    }
+}
+
+priv fn ring_valid(r: Vec<Point2>) -> bool {
+    if r.len() < 4 {
+        return false
+    }
+    for p in r {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+            return false
+        }
+    }
+    let first = r[0]
+    let last = r[r.len() - 1]
+    std.f64.abs(first.x - last.x) <= 1e-12 && std.f64.abs(first.y - last.y) <= 1e-12
+}
+
+/// Basic structural validity check (finite coordinates, non-empty rings closed with >= 4 vertices).
+pub fn Geometry.is_valid(g: Geometry) -> bool {
+    match g {
+        .Point(p) => std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+        .MultiPoint(pts) => {
+            for p in pts {
+                if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { return false }
+            }
+            pts.len() > 0
+        }
+        .LineString(pts) => {
+            if pts.len() < 2 { return false }
+            for p in pts {
+                if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { return false }
+            }
+            true
+        }
+        .MultiLineString(lines) => {
+            if lines.len() == 0 { return false }
+            for l in lines {
+                if !Geometry.is_valid(.LineString(l.clone())) { return false }
+            }
+            true
+        }
+        .Polygon(rings) => {
+            if rings.len() == 0 { return false }
+            for r in rings {
+                if !ring_valid(r) { return false }
+            }
+            true
+        }
+        .MultiPolygon(polys) => {
+            if polys.len() == 0 { return false }
+            for rings in polys {
+                if !Geometry.is_valid(.Polygon(rings.clone())) { return false }
+            }
+            true
         }
     }
 }
@@ -82,4 +431,38 @@ pub fn VectorLayer.bounds(layer: VectorLayer) -> Option<Bounds2> {
         }
     }
     acc
+}
+
+/// Filter features in `layer` whose geometry bounding box intersects `b`.
+pub fn VectorLayer.clip_bounds(layer: VectorLayer, b: Bounds2) -> VectorLayer {
+    let out: Vec<Feature> = []
+    for feat in layer.features {
+        if feat.geometry is .Some(g) {
+            if Geometry.bounds(g) is .Some(gb) && Bounds2.intersects(gb, b) {
+                out.push(feat.clone())
+            }
+        }
+    }
+    VectorLayer {
+        name: layer.name.clone()
+        crs_spec: layer.crs_spec.clone()
+        features: out
+    }
+}
+
+/// Filter features in `layer` where property `key` equals `expected` (string representation).
+pub fn VectorLayer.filter_eq(layer: VectorLayer, key: str, expected: str) -> VectorLayer {
+    let out: Vec<Feature> = []
+    for feat in layer.features {
+        if feat.properties.get_view(key) is .Some(val) {
+            if FieldValue.to_text(val.to_owned()) == expected {
+                out.push(feat.clone())
+            }
+        }
+    }
+    VectorLayer {
+        name: layer.name.clone()
+        crs_spec: layer.crs_spec.clone()
+        features: out
+    }
 }

@@ -203,3 +203,61 @@ test "GeoTIFF/COG write and read round-trip (DEFLATE, ZSTD, tiled COG, stats, cl
     assert wb.min_x < -13_600_000.0 && wb.max_x > -13_500_000.0
     assert_near(warped.data[4 * 8 + 4], 44.0, 4.0)
 }
+
+test "WKT, WKB, planar geometry ops, GeoJSON, Shapefile, and CSV round-trips" {
+    let poly_wkt = "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 4 2, 4 4, 2 4, 2 2))"
+    let g = parse_wkt_geom(poly_wkt)?
+    assert Geometry.is_valid(g)
+    // 10x10 outer square minus 2x2 hole = 96.0
+    assert_near(Geometry.area(g), 96.0, 1e-9)
+    assert_near(Geometry.length(g), 48.0, 1e-9)
+    let .Some(cent) = Geometry.centroid(g) else { assert false; return }
+    assert_near(cent.x, 5.0, 1e-9)
+    assert_near(cent.y, 5.0, 1e-9)
+
+    // WKB encode/decode round-trip
+    let wkb = to_wkb_geom(g)
+    let g_wkb = parse_wkb_geom(wkb.view_of())?
+    assert_near(Geometry.area(g_wkb), 96.0, 1e-9)
+    let wkt_back = to_wkt_geom(g_wkb)
+    assert wkt_back.starts_with("POLYGON (")
+
+    // Ramer-Douglas-Peucker simplification
+    let zigzag: Geometry = .LineString([
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 5.0, y: 0.1 },
+        Point2 { x: 10.0, y: 0.0 },
+    ])
+    let simp = Geometry.simplify(zigzag, 0.5)
+    if simp is .LineString(pts) {
+        assert pts.len() == 2
+    } else {
+        assert false
+    }
+
+    // GeoJSON -> Shapefile -> CSV -> GeoJSON round-trip via MemFs
+    let gj = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"id\":1,\"geometry\":{\"type\":\"Point\",\"coordinates\":[-122.4194,37.7749]},\"properties\":{\"city\":\"SF\",\"pop\":870000}},{\"type\":\"Feature\",\"id\":2,\"geometry\":{\"type\":\"Point\",\"coordinates\":[2.3522,48.8566]},\"properties\":{\"city\":\"Paris\",\"pop\":2160000}}]}"
+    let layer = parse_geojson(gj, "cities")?
+    assert layer.features.len() == 2
+
+    let filtered = VectorLayer.filter_eq(layer, "city", "Paris")
+    assert filtered.features.len() == 1
+    let clipped = VectorLayer.clip_bounds(layer, Bounds2.new(-130.0, 30.0, -110.0, 45.0)?)
+    assert clipped.features.len() == 1
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/vec")?
+        write_vector_file("/vec/cities.shp", layer)?
+        let from_shp = read_vector_file("/vec/cities.shp")?
+        assert from_shp.features.len() == 2
+        assert from_shp.crs_spec == .Some("EPSG:4326")
+
+        write_vector_file("/vec/cities.csv", from_shp)?
+        let from_csv = read_vector_file("/vec/cities.csv")?
+        assert from_csv.features.len() == 2
+
+        write_vector_file("/vec/cities.geojsonl", from_csv)?
+        let from_seq = read_vector_file("/vec/cities.geojsonl")?
+        assert from_seq.features.len() == 2
+    }
+}

@@ -1,0 +1,411 @@
+// Pure-Blood ESRI Shapefile (.shp + .shx + .dbf + .prj) reader and writer.
+
+namespace terrio
+
+priv fn shp_be_u32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
+}
+
+priv fn shp_le_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
+}
+
+priv fn shp_le_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn shp_le_f64(b: [u8], off: u64) -> f64 {
+    let lo = shp_le_u32(b, off).to_u64()
+    let hi = shp_le_u32(b, off + 4).to_u64()
+    std.f64.from_bits(lo | (hi << 32))
+}
+
+priv struct DbfField {
+    name: str
+    ftype: u8
+    length: u64
+    decimals: u64
+}
+
+priv fn parse_dbf_records(b: [u8]) -> Vec<Map<str, FieldValue>> {
+    let out: Vec<Map<str, FieldValue>> = []
+    if b.len() < 32 {
+        return out
+    }
+    let n_rec = shp_le_u32(b, 4).to_u64()
+    let hdr_len = shp_le_u16(b, 8).to_u64()
+    let rec_len = shp_le_u16(b, 10).to_u64()
+    if hdr_len < 32 || rec_len < 1 || hdr_len > b.len() {
+        return out
+    }
+    let fields: Vec<DbfField> = []
+    let pos: u64 = 32
+    while pos + 32 <= hdr_len && b[pos] != 0x0D {
+        let name_end = pos + 11
+        while name_end > pos && b[name_end - 1] == 0 {
+            name_end -= 1
+        }
+        let name = ((try std.text.from_utf8_slice(b[pos..name_end])).ok() ?? "").trim()
+        fields.push(DbfField {
+            name
+            ftype: b[pos + 11]
+            length: b[pos + 16].to_u64()
+            decimals: b[pos + 17].to_u64()
+        })
+        pos += 32
+    }
+    let rec_pos = hdr_len
+    for _ in 0u64..n_rec {
+        if rec_pos + rec_len > b.len() {
+            break
+        }
+        let props: Map<str, FieldValue> = Map.new()
+        if b[rec_pos] != '*' {
+            let fpos = rec_pos + 1
+            for fld in fields {
+                if fpos + fld.length > rec_pos + rec_len {
+                    break
+                }
+                let raw = ((try std.text.from_utf8_slice(b[fpos..(fpos + fld.length)])).ok() ?? "").trim()
+                let fv: FieldValue = if raw.is_empty() {
+                    .Null
+                } else if fld.ftype == 'L' {
+                    .Bool(raw == "T" || raw == "t" || raw == "Y" || raw == "y")
+                } else if fld.ftype == 'N' || fld.ftype == 'F' {
+                    let iv_opt: Option<i64> = try std.num.parse_i64(raw)
+                    if fld.decimals == 0 && iv_opt is .Some(iv) {
+                        .Int(iv)
+                    } else if (try std.num.parse_f64(raw)) is .Ok(fv_num) {
+                        .Float(fv_num)
+                    } else {
+                        .Text(raw)
+                    }
+                } else {
+                    .Text(raw)
+                }
+                props.insert(fld.name.clone(), move fv)
+                fpos += fld.length
+            }
+        }
+        out.push(move props)
+        rec_pos += rec_len
+    }
+    out
+}
+
+/// Parse an ESRI Shapefile `.shp` buffer (with optional `.dbf` bytes and `.prj` WKT text).
+pub fn parse_shapefile_bytes(
+    shp: [u8],
+    dbf_opt: Option<Vec<u8>>,
+    prj_opt: Option<str>,
+    layer_name: str,
+) -> VectorLayer fails { TerrioError } {
+    if shp.len() < 100 || shp_be_u32(shp, 0) != 9994 {
+        fail TerrioError.Format { message: "invalid Shapefile header (expected magic 9994)" }
+    }
+    let attrs: Vec<Map<str, FieldValue>> = if dbf_opt is .Some(db) {
+        parse_dbf_records(db.view_of())
+    } else {
+        []
+    }
+    let crs_spec: Option<str> = if prj_opt is .Some(prj) {
+        if (try parse_crs(prj)) is .Ok(c) {
+            if c.epsg is .Some(code) { .Some("EPSG:$code") } else { .Some(terrio_crs.Crs.to_proj4(c)) }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let features: Vec<Feature> = []
+    let pos: u64 = 100
+    let rec_idx: u64 = 0
+    while pos + 8 <= shp.len() {
+        let rec_num = shp_be_u32(shp, pos).to_i64()
+        let content_bytes = shp_be_u32(shp, pos + 4).to_u64() * 2
+        pos += 8
+        if content_bytes < 4 || pos + content_bytes > shp.len() {
+            break
+        }
+        let stype = shp_le_u32(shp, pos)
+        let geom: Option<Geometry> = match stype {
+            0 => .None
+            1 | 11 | 21 => {
+                if content_bytes < 20 { .None } else {
+                    .Some(.Point(Point2 { x: shp_le_f64(shp, pos + 4), y: shp_le_f64(shp, pos + 12) }))
+                }
+            }
+            3 | 5 | 13 | 15 | 23 | 25 => {
+                if content_bytes < 44 {
+                    .None
+                } else {
+                    let n_parts = shp_le_u32(shp, pos + 36).to_u64()
+                    let n_pts = shp_le_u32(shp, pos + 40).to_u64()
+                    let parts_off = pos + 44
+                    let pts_off = parts_off + n_parts * 4
+                    if pts_off + n_pts * 16 > pos + content_bytes {
+                        .None
+                    } else {
+                        let part_starts: Vec<u64> = Vec.with_capacity(n_parts)
+                        for pi in 0u64..n_parts {
+                            part_starts.push(shp_le_u32(shp, parts_off + pi * 4).to_u64())
+                        }
+                        let rings: Vec<Vec<Point2>> = []
+                        for pi in 0u64..n_parts {
+                            let s0 = part_starts[pi]
+                            let s1 = if pi + 1 < n_parts { part_starts[pi + 1] } else { n_pts }
+                            let pts: Vec<Point2> = []
+                            if s1 >= s0 && s1 <= n_pts {
+                                for k in s0..s1 {
+                                    let po = pts_off + k * 16
+                                    pts.push(Point2 { x: shp_le_f64(shp, po), y: shp_le_f64(shp, po + 8) })
+                                }
+                            }
+                            rings.push(pts)
+                        }
+                        if stype == 3 || stype == 13 || stype == 23 {
+                            if rings.len() == 1 { .Some(.LineString(rings[0].clone())) } else { .Some(.MultiLineString(rings)) }
+                        } else {
+                            .Some(.Polygon(rings))
+                        }
+                    }
+                }
+            }
+            8 | 18 | 28 => {
+                if content_bytes < 40 {
+                    .None
+                } else {
+                    let n_pts = shp_le_u32(shp, pos + 36).to_u64()
+                    let pts_off = pos + 40
+                    let pts: Vec<Point2> = []
+                    if pts_off + n_pts * 16 <= pos + content_bytes {
+                        for k in 0u64..n_pts {
+                            let po = pts_off + k * 16
+                            pts.push(Point2 { x: shp_le_f64(shp, po), y: shp_le_f64(shp, po + 8) })
+                        }
+                    }
+                    .Some(.MultiPoint(pts))
+                }
+            }
+            _ => .None
+        }
+        let props: Map<str, FieldValue> = if rec_idx < attrs.len() { attrs[rec_idx].clone() } else { Map.new() }
+        features.push(Feature { id: .Some(rec_num), geometry: geom, properties: props })
+        pos += content_bytes
+        rec_idx += 1
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec, features }
+}
+
+priv fn replace_ext(path: str, new_ext: str) -> str {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".shp") && path.len() >= 4 {
+        let stem: view str = path[0..(path.len() - 4)]
+        "${stem.to_owned()}$new_ext"
+    } else {
+        "$path$new_ext"
+    }
+}
+
+/// Read an ESRI Shapefile (`.shp`, plus optional sibling `.dbf` and `.prj`) via `std.sys.Fs`.
+pub fn read_shapefile(path: str) -> VectorLayer needs { std.sys.Fs } fails { TerrioError } {
+    let shp = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to read .shp: $kind" }
+    }
+    let dbf_opt: Option<Vec<u8>> = (try std.sys.Fs.read(replace_ext(path, ".dbf"))).ok()
+    let prj_opt: Option<str> = (try std.sys.Fs.read_text(replace_ext(path, ".prj"))).ok()
+    parse_shapefile_bytes(shp.view_of(), dbf_opt, prj_opt, path)?
+}
+
+priv fn push_shp_header(mut b: std.bytes.Bytes, word_len: u32, shape_type: u32, bbox: Bounds2) {
+    b.push_u32_be(9994)
+    for _ in 0..5 { b.push_u32_be(0) }
+    b.push_u32_be(word_len)
+    b.push_u32_le(1000)
+    b.push_u32_le(shape_type)
+    b.push_u64_le(std.f64.to_bits(bbox.min_x))
+    b.push_u64_le(std.f64.to_bits(bbox.min_y))
+    b.push_u64_le(std.f64.to_bits(bbox.max_x))
+    b.push_u64_le(std.f64.to_bits(bbox.max_y))
+    for _ in 0..4 { b.push_u64_le(0) }
+}
+
+priv fn encode_poly_record(shape_type: u32, rings: Vec<Vec<Point2>>) -> Vec<u8> {
+    let rec = std.bytes.Bytes.new()
+    rec.push_u32_le(shape_type)
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let total_pts: u64 = 0
+    for r in rings {
+        for p in r {
+            min_x = std.f64.min(min_x, p.x)
+            min_y = std.f64.min(min_y, p.y)
+            max_x = std.f64.max(max_x, p.x)
+            max_y = std.f64.max(max_y, p.y)
+            total_pts += 1
+        }
+    }
+    if !std.f64.is_finite(min_x) {
+        min_x = 0.0; min_y = 0.0; max_x = 0.0; max_y = 0.0
+    }
+    rec.push_u64_le(std.f64.to_bits(min_x))
+    rec.push_u64_le(std.f64.to_bits(min_y))
+    rec.push_u64_le(std.f64.to_bits(max_x))
+    rec.push_u64_le(std.f64.to_bits(max_y))
+    rec.push_u32_le(rings.len().to_u32())
+    rec.push_u32_le(total_pts.to_u32())
+    let p_off: u32 = 0
+    for r in rings {
+        rec.push_u32_le(p_off)
+        p_off += r.len().to_u32()
+    }
+    for r in rings {
+        for p in r {
+            rec.push_u64_le(std.f64.to_bits(p.x))
+            rec.push_u64_le(std.f64.to_bits(p.y))
+        }
+    }
+    std.bytes.Bytes.into_vec(move rec)
+}
+
+/// Write a `VectorLayer` as ESRI Shapefile (`.shp`, `.shx`, `.dbf`, and `.prj` if CRS present).
+pub fn write_shapefile(path: str, layer: VectorLayer) needs { std.sys.Fs } fails { TerrioError } {
+    // Infer primary shape type from first non-null geometry (1=Point, 3=PolyLine, 5=Polygon)
+    let stype: u32 = 1
+    for feat in layer.features {
+        if feat.geometry is .Some(g) {
+            stype = match g {
+                .Point(_) => 1
+                .LineString(_) | .MultiLineString(_) => 3
+                .Polygon(_) | .MultiPolygon(_) => 5
+                .MultiPoint(_) => 8
+            }
+            break
+        }
+    }
+    let bbox = VectorLayer.bounds(layer) ?? Bounds2 { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+    let recs: Vec<Vec<u8>> = []
+    for feat in layer.features {
+        let content: Vec<u8> = match feat.geometry {
+            .Some(.Point(p)) if stype == 1 => {
+                let b = std.bytes.Bytes.new()
+                b.push_u32_le(1)
+                b.push_u64_le(std.f64.to_bits(p.x))
+                b.push_u64_le(std.f64.to_bits(p.y))
+                std.bytes.Bytes.into_vec(move b)
+            }
+            .Some(.LineString(pts)) if stype == 3 => encode_poly_record(3, [pts.clone()])
+            .Some(.MultiLineString(lines)) if stype == 3 => encode_poly_record(3, lines)
+            .Some(.Polygon(rings)) if stype == 5 => encode_poly_record(5, rings)
+            .Some(.MultiPolygon(polys)) if stype == 5 => {
+                let all_rings: Vec<Vec<Point2>> = []
+                for rings in polys {
+                    for r in rings { all_rings.push(r.clone()) }
+                }
+                encode_poly_record(5, all_rings)
+            }
+            _ => {
+                let b = std.bytes.Bytes.new()
+                b.push_u32_le(0)
+                std.bytes.Bytes.into_vec(move b)
+            }
+        }
+        recs.push(move content)
+    }
+
+    let shp_words: u32 = 50
+    for r in recs {
+        shp_words += 4 + (r.len() / 2).to_u32()
+    }
+    let shp_out = std.bytes.Bytes.new()
+    push_shp_header(mut shp_out, shp_words, stype, bbox)
+    let shx_out = std.bytes.Bytes.new()
+    push_shp_header(mut shx_out, 50 + (recs.len() * 4).to_u32(), stype, bbox)
+    let cur_word: u32 = 50
+    for i in 0u64..recs.len() {
+        let r = recs[i]
+        let clen = (r.len() / 2).to_u32()
+        shx_out.push_u32_be(cur_word)
+        shx_out.push_u32_be(clen)
+        shp_out.push_u32_be((i + 1).to_u32())
+        shp_out.push_u32_be(clen)
+        shp_out.push_bytes(r.view_of())
+        cur_word += 4 + clen
+    }
+
+    // Build dBASE III (.dbf) table with string fields (max 80 chars each)
+    let field_names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for feat in layer.features {
+        for k in feat.properties.keys_view() {
+            if seen.insert(k.clone()) {
+                field_names.push(k.clone())
+            }
+        }
+    }
+    if field_names.len() == 0 {
+        field_names.push("FID")
+    }
+    let flen: u64 = 64
+    let hdr_len = (32 + field_names.len() * 32 + 1).to_u16()
+    let rec_len = (1 + field_names.len() * flen).to_u16()
+    let dbf = std.bytes.Bytes.new()
+    dbf.push_byte(3) // dBASE III
+    dbf.push_byte(126); dbf.push_byte(1); dbf.push_byte(1)
+    dbf.push_u32_le(layer.features.len().to_u32())
+    dbf.push_u16_le(hdr_len)
+    dbf.push_u16_le(rec_len)
+    for _ in 0..20 { dbf.push_byte(0) }
+    for fname in field_names {
+        let nb = std.bytes.of_str(fname)
+        for bi in 0u64..11 {
+            dbf.push_byte(if bi < nb.len() { nb[bi] } else { 0 })
+        }
+        dbf.push_byte('C')
+        for _ in 0..4 { dbf.push_byte(0) }
+        dbf.push_byte(flen.to_u8())
+        for _ in 0..15 { dbf.push_byte(0) }
+    }
+    dbf.push_byte(0x0D)
+    for i in 0u64..layer.features.len() {
+        let feat = layer.features[i]
+        dbf.push_byte(' ')
+        for fname in field_names {
+            let txt = if feat.properties.get_view(fname) is .Some(vv) {
+                FieldValue.to_text(vv.to_owned())
+            } else if fname == "FID" {
+                let s = ""
+                std.text.push_u64(mut s, i + 1)
+                s
+            } else {
+                ""
+            }
+            let tb = std.bytes.of_str(txt)
+            for bi in 0u64..flen {
+                dbf.push_byte(if bi < tb.len() { tb[bi] } else { ' ' })
+            }
+        }
+    }
+    dbf.push_byte(0x1A)
+
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move shp_out)) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write .shp: $kind" }
+    }
+    std.sys.Fs.write(replace_ext(path, ".shx"), std.bytes.Bytes.into_vec(move shx_out)) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write .shx: $kind" }
+    }
+    std.sys.Fs.write(replace_ext(path, ".dbf"), std.bytes.Bytes.into_vec(move dbf)) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write .dbf: $kind" }
+    }
+    if layer.crs_spec is .Some(cspec) {
+        if (try parse_crs(cspec)) is .Ok(c) {
+            let w1 = terrio_crs.Crs.to_wkt1(c)
+            std.sys.Fs.write(replace_ext(path, ".prj"), std.bytes.of_str(w1)) catch {
+                std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write .prj: $kind" }
+            }
+        }
+    }
+}

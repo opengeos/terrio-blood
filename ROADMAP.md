@@ -23,13 +23,15 @@ Phased porting plan from [opengeos/terrio](https://github.com/opengeos/terrio) (
 - [x] Cloud-Optimized GeoTIFF (COG) layout validation, windowed/bounds clipping, resampling (`nearest`, `bilinear`), and COG writing
 - [x] `terrio info`, `terrio stats`, `terrio convert`, `terrio clip`, `terrio warp`, and `terrio cog validate` cross-verified against `terrio` v0.16.1
 
-## Phase 3: Vector Drivers
+## Phase 3: Vector Drivers & Geometry Ops (In Progress)
 
-- [ ] GeoJSON and GeoJSONSeq (`.geojson`, `.geojsonl`, `.fgb` streaming) via `std.json`
-- [ ] GeoParquet reader/writer on Blood's `parquet` and `arrow` packages
-- [ ] GeoPackage (`.gpkg`) and MBTiles on Blood's `bsqlite` / `sql.sqlite`
-- [ ] Shapefile (`.shp`/`.dbf`/`.shx`/`.prj`), FlatGeobuf, CSV/WKT, and KML/GML (`xml`)
-- [ ] Planar geometry operations (bbox, reprojection, clip, simplify, buffer, validity)
+- [x] OGC Well-Known Text (WKT) and Well-Known Binary (WKB/EWKB) 2D geometry codecs
+- [x] GeoJSON and GeoJSONSeq (`.geojson`, `.geojsonl`) reader and writer via `std.json.Cursor`
+- [x] ESRI Shapefile (`.shp`/`.shx`/`.dbf`/`.prj`) pure-Blood reader and writer
+- [x] CSV geospatial reader and writer (WKT geometry or `lon`/`lat` columns)
+- [x] Planar geometry operations: bounding box, area, length, centroid, Ramer-Douglas-Peucker simplify, structural validity, spatial clip, attribute filter, and CRS reprojection
+- [x] Vector CLI operations: `terrio info`, `terrio convert`, `terrio reproject`, `terrio clip`, `terrio filter`
+- [ ] GeoParquet (`parquet`/`arrow`), GeoPackage (`bsqlite`), FlatGeobuf, and KML/GML (`xml`) drivers
 
 ## Phase 4: Point Clouds, Multidimensional & Remote I/O
 

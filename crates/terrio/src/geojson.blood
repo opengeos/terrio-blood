@@ -1,0 +1,281 @@
+// GeoJSON and GeoJSONSeq (RFC 7946 / RFC 8142) reader and writer using `std.json.Cursor`.
+
+namespace terrio
+
+priv fn map_json_err(e: std.json.Bad) -> TerrioError {
+    TerrioError.Format { message: "GeoJSON parse error: $e" }
+}
+
+priv fn parse_json_pt(c: std.json.Cursor) -> Point2 fails { TerrioError } {
+    let cur = c
+    let x_cur = cur.next_elem() catch { e => fail map_json_err(e) }
+    let .Some(xc) = x_cur else { fail TerrioError.Format { message: "GeoJSON position missing x" } }
+    let y_cur = cur.next_elem() catch { e => fail map_json_err(e) }
+    let .Some(yc) = y_cur else { fail TerrioError.Format { message: "GeoJSON position missing y" } }
+    let x = xc.as_f64() catch { e => fail map_json_err(e) }
+    let y = yc.as_f64() catch { e => fail map_json_err(e) }
+    Point2 { x, y }
+}
+
+priv fn parse_json_pt_array(c: std.json.Cursor) -> Vec<Point2> fails { TerrioError } {
+    let cur = c
+    let pts: Vec<Point2> = []
+    while true {
+        let elem = cur.next_elem() catch { e => fail map_json_err(e) }
+        let .Some(ec) = elem else { break }
+        pts.push(parse_json_pt(ec)?)
+    }
+    pts
+}
+
+priv fn parse_json_ring_array(c: std.json.Cursor) -> Vec<Vec<Point2>> fails { TerrioError } {
+    let cur = c
+    let rings: Vec<Vec<Point2>> = []
+    while true {
+        let elem = cur.next_elem() catch { e => fail map_json_err(e) }
+        let .Some(ec) = elem else { break }
+        rings.push(parse_json_pt_array(ec)?)
+    }
+    rings
+}
+
+priv fn parse_json_geom(c: std.json.Cursor) -> Option<Geometry> fails { TerrioError } {
+    let k = c.kind() catch { e => fail map_json_err(e) }
+    if k is .Null {
+        return .None
+    }
+    let gtype = c.str_or("type", "") catch { e => fail map_json_err(e) }
+    let coords_opt = c.get_field("coordinates") catch { e => fail map_json_err(e) }
+    let .Some(coords) = coords_opt else {
+        fail TerrioError.Format { message: "GeoJSON geometry `$gtype` missing coordinates" }
+    }
+    match gtype {
+        "Point" => .Some(.Point(parse_json_pt(coords)?))
+        "LineString" => .Some(.LineString(parse_json_pt_array(coords)?))
+        "MultiPoint" => .Some(.MultiPoint(parse_json_pt_array(coords)?))
+        "Polygon" => .Some(.Polygon(parse_json_ring_array(coords)?))
+        "MultiLineString" => .Some(.MultiLineString(parse_json_ring_array(coords)?))
+        "MultiPolygon" => {
+            let cur = coords
+            let polys: Vec<Vec<Vec<Point2>>> = []
+            while true {
+                let elem = cur.next_elem() catch { e => fail map_json_err(e) }
+                let .Some(ec) = elem else { break }
+                polys.push(parse_json_ring_array(ec)?)
+            }
+            .Some(.MultiPolygon(polys))
+        }
+        _ => fail TerrioError.Unsupported { feature: "GeoJSON geometry type `$gtype`" }
+    }
+}
+
+priv fn parse_json_properties(c: std.json.Cursor) -> Map<str, FieldValue> fails { TerrioError } {
+    let out: Map<str, FieldValue> = Map.new()
+    let k = c.kind() catch { e => fail map_json_err(e) }
+    if k is .Null {
+        return out
+    }
+    let cur = c
+    while true {
+        let f_opt = cur.next_field() catch { e => fail map_json_err(e) }
+        let .Some(f) = f_opt else { break }
+        let vk = f.value.kind() catch { e => fail map_json_err(e) }
+        let fv: FieldValue = match vk {
+            .Null => .Null
+            .Bool => .Bool(f.value.as_bool() catch { e => fail map_json_err(e) })
+            .Str => .Text(f.value.as_str() catch { e => fail map_json_err(e) })
+            .Number => {
+                if (try f.value.as_i64()) is .Ok(iv) {
+                    .Int(iv)
+                } else {
+                    .Float(f.value.as_f64() catch { e => fail map_json_err(e) })
+                }
+            }
+            _ => {
+                let raw = f.value.raw() catch { e => fail map_json_err(e) }
+                let txt = (try std.text.from_utf8_slice(raw)).ok() ?? ""
+                .Text(txt)
+            }
+        }
+        let kname = (try std.text.from_utf8_slice(f.key_raw)).ok() ?? ""
+        out.insert(kname, move fv)
+    }
+    out
+}
+
+priv fn parse_json_feature(c: std.json.Cursor) -> Feature fails { TerrioError } {
+    let id_opt: Option<i64> = if (c.get_field("id") catch { e => fail map_json_err(e) }) is .Some(idc) {
+        (try idc.as_i64()).ok()
+    } else {
+        .None
+    }
+    let geom: Option<Geometry> = if (c.get_field("geometry") catch { e => fail map_json_err(e) }) is .Some(gc) {
+        parse_json_geom(gc)?
+    } else {
+        .None
+    }
+    let props: Map<str, FieldValue> = if (c.get_field("properties") catch { e => fail map_json_err(e) }) is .Some(pc) {
+        parse_json_properties(pc)?
+    } else {
+        Map.new()
+    }
+    Feature { id: id_opt, geometry: geom, properties: props }
+}
+
+/// Parse GeoJSON (`FeatureCollection`, `Feature`, or bare `Geometry`) or newline-delimited GeoJSONSeq.
+pub fn parse_geojson(text: str, layer_name: str) -> VectorLayer fails { TerrioError } {
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let features: Vec<Feature> = []
+    while true {
+        let doc_opt = cur.next_doc() catch { e => fail map_json_err(e) }
+        let .Some(doc) = doc_opt else { break }
+        let kind_str = doc.str_or("type", "") catch { e => fail map_json_err(e) }
+        if kind_str == "FeatureCollection" {
+            let f_arr_opt = doc.get_field("features") catch { e => fail map_json_err(e) }
+            if f_arr_opt is .Some(farr) {
+                let fcur = farr
+                while true {
+                    let elem = fcur.next_elem() catch { e => fail map_json_err(e) }
+                    let .Some(fc) = elem else { break }
+                    features.push(parse_json_feature(fc)?)
+                }
+            }
+        } else if kind_str == "Feature" {
+            features.push(parse_json_feature(doc)?)
+        } else if !kind_str.is_empty() {
+            let g = parse_json_geom(doc)?
+            features.push(Feature { id: .None, geometry: g, properties: Map.new() })
+        }
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features }
+}
+
+priv fn push_json_escaped(mut out: str, s: str) {
+    out.push("\"")
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' {
+            out.push("\\\"")
+        } else if ch == '\\' {
+            out.push("\\\\")
+        } else if ch == '\n' {
+            out.push("\\n")
+        } else if ch == '\r' {
+            out.push("\\r")
+        } else if ch == '\t' {
+            out.push("\\t")
+        } else {
+            let v: view str = s[i..(i + 1)]
+            out.push(v.to_owned())
+        }
+    }
+    out.push("\"")
+}
+
+priv fn push_json_pt(mut out: str, p: Point2) {
+    out.push("[")
+    std.text.push_f64_trimmed(mut out, p.x, 12)
+    out.push(",")
+    std.text.push_f64_trimmed(mut out, p.y, 12)
+    out.push("]")
+}
+
+priv fn push_json_pts(mut out: str, pts: Vec<Point2>) {
+    out.push("[")
+    for i in 0u64..pts.len() {
+        if i > 0 { out.push(",") }
+        push_json_pt(mut out, pts[i])
+    }
+    out.push("]")
+}
+
+priv fn push_json_rings(mut out: str, rings: Vec<Vec<Point2>>) {
+    out.push("[")
+    for i in 0u64..rings.len() {
+        if i > 0 { out.push(",") }
+        push_json_pts(mut out, rings[i])
+    }
+    out.push("]")
+}
+
+priv fn push_json_geom(mut out: str, g: Geometry) {
+    out.push("{\"type\":")
+    push_json_escaped(mut out, Geometry.type_name(g))
+    out.push(",\"coordinates\":")
+    match g {
+        .Point(p) => push_json_pt(mut out, p)
+        .LineString(pts) | .MultiPoint(pts) => push_json_pts(mut out, pts)
+        .Polygon(rings) | .MultiLineString(rings) => push_json_rings(mut out, rings)
+        .MultiPolygon(polys) => {
+            out.push("[")
+            for i in 0u64..polys.len() {
+                if i > 0 { out.push(",") }
+                push_json_rings(mut out, polys[i])
+            }
+            out.push("]")
+        }
+    }
+    out.push("}")
+}
+
+priv fn push_json_feature(mut out: str, feat: Feature) {
+    out.push("{\"type\":\"Feature\"")
+    if feat.id is .Some(id) {
+        out.push(",\"id\":")
+        std.text.push_i64(mut out, id)
+    }
+    out.push(",\"geometry\":")
+    if feat.geometry is .Some(g) {
+        push_json_geom(mut out, g)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"properties\":{")
+    let keys = feat.properties.keys_view()
+    for i in 0u64..keys.len() {
+        if i > 0 { out.push(",") }
+        let k = keys[i]
+        push_json_escaped(mut out, k)
+        out.push(":")
+        if feat.properties.get_view(k) is .Some(vv) {
+            match vv.to_owned() {
+                .Null => out.push("null")
+                .Bool(bv) => out.push(if bv { "true" } else { "false" })
+                .Int(iv) => std.text.push_i64(mut out, iv)
+                .Float(fv) => {
+                    if std.f64.is_finite(fv) {
+                        std.text.push_f64_trimmed(mut out, fv, 12)
+                    } else {
+                        out.push("null")
+                    }
+                }
+                .Text(tv) => push_json_escaped(mut out, tv)
+            }
+        } else {
+            out.push("null")
+        }
+    }
+    out.push("}}")
+}
+
+/// Serialize a `VectorLayer` as a GeoJSON `FeatureCollection`.
+pub fn to_geojson(layer: VectorLayer) -> str {
+    let out = "{\"type\":\"FeatureCollection\",\"features\":["
+    for i in 0u64..layer.features.len() {
+        if i > 0 { out.push(",") }
+        push_json_feature(mut out, layer.features[i])
+    }
+    out.push("]}\n")
+    out
+}
+
+/// Serialize a `VectorLayer` as newline-delimited GeoJSONSeq (`.geojsonl`).
+pub fn to_geojsonseq(layer: VectorLayer) -> str {
+    let out = ""
+    for feat in layer.features {
+        push_json_feature(mut out, feat)
+        out.push("\n")
+    }
+    out
+}

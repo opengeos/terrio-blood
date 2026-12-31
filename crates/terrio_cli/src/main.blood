@@ -8,11 +8,13 @@ priv fn usage_text() -> str {
 
     Usage:
       terrio crs ...              Transform coordinates/bounds, inspect, identify, or export CRS
-      terrio info <PATH>          Inspect dataset metadata, CRS, bounds, and COG status
+      terrio info <PATH>          Inspect raster or vector metadata, CRS, bounds, and COG status
       terrio stats <PATH>         Compute per-band raster statistics
-      terrio convert <SRC> <DST>  Convert GeoTIFF (`--cog`, `--compress`, `--tile-size`)
-      terrio clip <SRC> <DST>     Clip GeoTIFF to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
+      terrio convert <SRC> <DST>  Convert raster (GeoTIFF/COG) or vector (GeoJSON/Shapefile/CSV)
+      terrio clip <SRC> <DST>     Clip raster or vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
       terrio warp <SRC> <DST>     Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`)
+      terrio reproject <S> <D>    Reproject vector layer (`--to <CRS>`)
+      terrio filter <SRC> <DST>   Filter vector features (`--where KEY=VALUE`)
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
       terrio formats              List recognized geospatial formats
       terrio --version            Print version
@@ -94,6 +96,12 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
     if cmd == "warp" {
         return run_warp_cmd(sub_args)
+    }
+    if cmd == "reproject" {
+        return run_reproject_cmd(sub_args)
+    }
+    if cmd == "filter" {
+        return run_filter_cmd(sub_args)
     }
     if cmd == "cog" {
         return run_cog_cmd(sub_args)

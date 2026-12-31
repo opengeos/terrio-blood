@@ -1,0 +1,102 @@
+// Vector CLI subcommands: rich vector `info`, `reproject`, `filter`, plus vector `convert` / `clip` helpers.
+
+namespace terrio_cli
+
+/// Format rich vector layer summary for `terrio info`.
+pub fn format_vector_info(path: str, fmt: terrio.FormatId, byte_size: u64, layer: terrio.VectorLayer) -> str {
+    let fname = terrio.FormatId.name(fmt)
+    let crs_str = layer.crs_spec ?? "(none)"
+    let gtypes: Set<str> = Set.new()
+    let fields: Set<str> = Set.new()
+    for feat in layer.features {
+        if feat.geometry is .Some(g) {
+            let _ = gtypes.insert(terrio.Geometry.type_name(g))
+        }
+        for k in feat.properties.keys_view() {
+            let _ = fields.insert(k.clone())
+        }
+    }
+    let gt_str = if gtypes.len() == 0 {
+        "(none)"
+    } else {
+        let s = ""
+        let first = true
+        for t in gtypes.items_view() {
+            if !first { s.push(", ") }
+            s.push(t)
+            first = false
+        }
+        s
+    }
+    let fld_str = if fields.len() == 0 {
+        "(none)"
+    } else {
+        let s = ""
+        let first = true
+        for f in fields.items_view() {
+            if !first { s.push(", ") }
+            s.push(f)
+            first = false
+        }
+        s
+    }
+    let out = "Path:       $path\nFormat:     $fname\nKind:       Vector\nBytes:      $byte_size\nFeatures:   ${layer.features.len()}\nGeometries: $gt_str\nCRS:        $crs_str\nFields:     $fld_str\n"
+    if terrio.VectorLayer.bounds(layer) is .Some(b) {
+        let b0 = fmt_f64_trim(b.min_x, 6)
+        let b1 = fmt_f64_trim(b.min_y, 6)
+        let b2 = fmt_f64_trim(b.max_x, 6)
+        let b3 = fmt_f64_trim(b.max_y, 6)
+        out.push("Bounds:     [$b0, $b1, $b2, $b3]\n")
+    }
+    out
+}
+
+pub fn run_reproject_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 4 || args[2] != "--to" {
+        std.sys.Stdio.eprintln("error: usage `terrio reproject <SRC> <DST> --to <CRS>`")
+        return 2
+    }
+    let res = try {
+        let layer = terrio.read_vector_file(args[0])?
+        let out_layer = terrio.VectorLayer.reproject(layer, args[3])?
+        terrio.write_vector_file(args[1], out_layer)?
+        "Reprojected ${out_layer.features.len()} features to ${args[1]} (${args[3]})\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+pub fn run_filter_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() != 4 || args[2] != "--where" {
+        std.sys.Stdio.eprintln("error: usage `terrio filter <SRC> <DST> --where <KEY=VALUE>`")
+        return 2
+    }
+    let cond = args[3]
+    let eq_pos = match try cond.find("=") {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: --where expects `KEY=VALUE`, got `$cond`")
+            return 2
+        }
+    }
+    let kv: view str = cond[0..eq_pos]
+    let vv: view str = cond[(eq_pos + 1)..]
+    let key = kv.to_owned().trim()
+    let val = vv.to_owned().trim()
+    let res = try {
+        let layer = terrio.read_vector_file(args[0])?
+        let filtered = terrio.VectorLayer.filter_eq(layer, key, val)
+        terrio.write_vector_file(args[1], filtered)?
+        "Filtered ${filtered.features.len()} / ${layer.features.len()} features to ${args[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}

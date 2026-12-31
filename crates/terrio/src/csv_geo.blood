@@ -1,0 +1,190 @@
+// CSV geospatial reader/writer (WKT geometry column or lon/lat columns) plus unified vector I/O.
+
+namespace terrio
+
+priv fn parse_csv_row(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let in_quotes = false
+    let i: u64 = 0
+    while i < line.len() {
+        let ch = line.byte(i)
+        if in_quotes {
+            if ch == '"' {
+                if i + 1 < line.len() && line.byte(i + 1) == '"' {
+                    cur.push("\"")
+                    i += 2
+                } else {
+                    in_quotes = false
+                    i += 1
+                }
+            } else {
+                let v: view str = line[i..(i + 1)]
+                cur.push(v.to_owned())
+                i += 1
+            }
+        } else if ch == '"' {
+            in_quotes = true
+            i += 1
+        } else if ch == ',' {
+            out.push(cur.clone())
+            cur = ""
+            i += 1
+        } else if ch == '\r' {
+            i += 1
+        } else {
+            let v: view str = line[i..(i + 1)]
+            cur.push(v.to_owned())
+            i += 1
+        }
+    }
+    out.push(cur)
+    out
+}
+
+priv fn csv_escape(s: str) -> str {
+    if s.contains(",") || s.contains("\"") || s.contains("\n") {
+        let q = s.replace("\"", "\"\"")
+        "\"$q\""
+    } else {
+        s.clone()
+    }
+}
+
+/// Parse a CSV text with a `wkt`/`geometry` column or `lon`/`x` + `lat`/`y` columns into a `VectorLayer`.
+pub fn parse_csv_layer(text: str, layer_name: str) -> VectorLayer fails { TerrioError } {
+    let lines = text.lines()
+    if lines.len() == 0 {
+        return VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features: [] }
+    }
+    let headers = parse_csv_row(lines[0])
+    let wkt_col: Option<u64> = .None
+    let x_col: Option<u64> = .None
+    let y_col: Option<u64> = .None
+    for i in 0u64..headers.len() {
+        let h = std.text.ascii_lower_str(headers[i].trim())
+        if h == "wkt" || h == "geometry" || h == "geom" {
+            wkt_col = .Some(i)
+        } else if h == "lon" || h == "longitude" || h == "lng" || h == "x" {
+            x_col = .Some(i)
+        } else if h == "lat" || h == "latitude" || h == "y" {
+            y_col = .Some(i)
+        }
+    }
+
+    let features: Vec<Feature> = []
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() { continue }
+        let cells = parse_csv_row(lines[li])
+        let geom: Option<Geometry> = if wkt_col is .Some(wi) && wi < cells.len() && !cells[wi].trim().is_empty() {
+            .Some(parse_wkt_geom(cells[wi])?)
+        } else if x_col is .Some(xi) && y_col is .Some(yi) && xi < cells.len() && yi < cells.len() {
+            if (try std.num.parse_f64(cells[xi].trim())) is .Ok(xv) {
+                if (try std.num.parse_f64(cells[yi].trim())) is .Ok(yv) {
+                    .Some(.Point(Point2 { x: xv, y: yv }))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let props: Map<str, FieldValue> = Map.new()
+        for ci in 0u64..headers.len() {
+            if wkt_col is .Some(wi) && ci == wi { continue }
+            let val = if ci < cells.len() { cells[ci].trim() } else { "" }
+            let iv_opt: Option<i64> = try std.num.parse_i64(val)
+            let fv: FieldValue = if val.is_empty() {
+                .Null
+            } else if iv_opt is .Some(iv) {
+                .Int(iv)
+            } else if (try std.num.parse_f64(val)) is .Ok(fv_num) {
+                .Float(fv_num)
+            } else {
+                .Text(val)
+            }
+            props.insert(headers[ci].trim(), move fv)
+        }
+        features.push(Feature { id: .Some(li.to_i64()), geometry: geom, properties: props })
+    }
+    VectorLayer { name: layer_name.clone(), crs_spec: .Some("EPSG:4326"), features }
+}
+
+/// Serialize a `VectorLayer` as CSV with a `wkt` geometry column plus all feature properties.
+pub fn to_csv_layer(layer: VectorLayer) -> str {
+    let cols: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for feat in layer.features {
+        for k in feat.properties.keys_view() {
+            if seen.insert(k.clone()) {
+                cols.push(k.clone())
+            }
+        }
+    }
+    let out = "wkt"
+    for c in cols {
+        out.push(",")
+        out.push(csv_escape(c))
+    }
+    out.push("\n")
+    for feat in layer.features {
+        let wkt = if feat.geometry is .Some(g) { to_wkt_geom(g) } else { "" }
+        out.push(csv_escape(wkt))
+        for c in cols {
+            out.push(",")
+            if feat.properties.get_view(c) is .Some(vv) {
+                out.push(csv_escape(FieldValue.to_text(vv.to_owned())))
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Read a vector dataset (`GeoJSON`, `GeoJSONSeq`, `Shapefile`, or `CSV`) via `std.sys.Fs`.
+pub fn read_vector_file(path: str) -> VectorLayer needs { std.sys.Fs } fails { TerrioError } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to read vector file: $kind" }
+    }
+    let fmt = detect_format(path, raw.view_of())
+    match fmt {
+        .Shapefile => read_shapefile(path)?
+        .GeoJson => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "GeoJSON file is not valid UTF-8" }
+            }
+            parse_geojson(txt, path)?
+        }
+        .Csv => {
+            let txt = std.text.from_utf8(raw) catch {
+                std.Malformed { .. } => fail TerrioError.Format { message: "CSV file is not valid UTF-8" }
+            }
+            parse_csv_layer(txt, path)?
+        }
+        _ => fail TerrioError.Unsupported { feature: "vector driver for ${FormatId.name(fmt)}" }
+    }
+}
+
+/// Write a `VectorLayer` based on destination file extension (`.geojson`, `.geojsonl`, `.shp`, `.csv`).
+pub fn write_vector_file(path: str, layer: VectorLayer) needs { std.sys.Fs } fails { TerrioError } {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".shp") {
+        write_shapefile(path, layer)?
+        return
+    }
+    let text = if lower.ends_with(".geojsonl") {
+        to_geojsonseq(layer)
+    } else if lower.ends_with(".csv") {
+        to_csv_layer(layer)
+    } else if lower.ends_with(".geojson") || lower.ends_with(".json") {
+        to_geojson(layer)
+    } else {
+        fail TerrioError.Unsupported { feature: "vector output extension for $path" }
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => fail TerrioError.Io { path: path.clone(), message: "failed to write vector file: $kind" }
+    }
+}
