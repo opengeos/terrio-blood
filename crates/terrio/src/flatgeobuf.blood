@@ -103,12 +103,16 @@ priv fn fgb_tree_bytes(num_items: u64, node_size: u64) -> u64 fails { TerrioErro
     if node_size == 0 || num_items == 0 {
         return 0
     }
+    if num_items > 50_000_000 {
+        fail TerrioError.Format { message: "FlatGeobuf index item count $num_items exceeds limit" }
+    }
     let ns = if node_size < 2 { 2 } else { node_size }
     let n = num_items
     let total_nodes = n
     while n > 1 {
-        n = (n + ns - 1) / ns
-        if total_nodes > 100_000_000 {
+        let rem = n % ns
+        n = (n / ns) + (if rem != 0 { 1 } else { 0 })
+        if total_nodes > 100_000_000 - n {
             fail TerrioError.Format { message: "FlatGeobuf index tree too large" }
         }
         total_nodes += n
@@ -333,8 +337,8 @@ pub fn parse_flatgeobuf_bytes(raw: [u8], layer_name: str) -> VectorLayer fails {
     if raw.len() < 12 {
         fail TerrioError.Format { message: "FlatGeobuf file too short" }
     }
-    if raw[0] != 'f' || raw[1] != 'g' || raw[2] != 'b' || raw[4] != 'f' || raw[5] != 'g' || raw[6] != 'b' {
-        fail TerrioError.Format { message: "invalid FlatGeobuf magic bytes" }
+    if raw[0] != 'f' || raw[1] != 'g' || raw[2] != 'b' || raw[3] != 3 || raw[4] != 'f' || raw[5] != 'g' || raw[6] != 'b' {
+        fail TerrioError.Format { message: "invalid FlatGeobuf v3 magic bytes" }
     }
     let pos: u64 = 8
     let hdr_size = fb_u32(raw, pos)?.to_u64()
@@ -356,7 +360,7 @@ pub fn parse_flatgeobuf_bytes(raw: [u8], layer_name: str) -> VectorLayer fails {
     // Per FlatGeobuf header.fbs, `index_node_size: ushort = 16` is the FlatBuffers schema default when omitted.
     let index_node_size = if fb_field_pos(hdr_buf, root, 9)? is .Some(ip) { fb_u16(hdr_buf, ip)?.to_u64() } else { 16 }
 
-    let crs_spec: Option<str> = .Some("EPSG:4326")
+    let crs_spec: Option<str> = .None
     if fb_field_pos(hdr_buf, root, 10)? is .Some(crsp) {
         let crs_tbl = fb_indirect(hdr_buf, crsp)?
         let org = if fb_field_pos(hdr_buf, crs_tbl, 0)? is .Some(op) { fb_read_string(hdr_buf, op)? } else { "" }
@@ -588,15 +592,21 @@ priv fn fgb_build_column_table(mut b: std.bytes.Bytes, col: FgbCol) -> u64 {
     tbl
 }
 
-priv fn fgb_build_crs_table(mut b: std.bytes.Bytes, org: str, code: i32, name: str) -> u64 {
+priv fn fgb_build_crs_table(mut b: std.bytes.Bytes, org: str, code: i32, name: str, wkt: str) -> u64 {
     fb_align(mut b, 4)
     let vt = b.len()
-    // slots: 0:org, 1:code, 2:name
-    b.push_u16_le(10)
-    b.push_u16_le(16)
-    b.push_u16_le(4)  // org
-    b.push_u16_le(8)  // code
-    b.push_u16_le(12) // name
+    let has_org = !org.is_empty()
+    let has_code = code > 0
+    let has_name = !name.is_empty()
+    let has_wkt = !wkt.is_empty()
+    // slots: 0:org, 1:code, 2:name, 3:description, 4:wkt -> 4 + 5*2 = 14 bytes
+    b.push_u16_le(14)
+    b.push_u16_le(20)
+    b.push_u16_le(if has_org { 4 } else { 0 })   // 0: org
+    b.push_u16_le(if has_code { 8 } else { 0 })  // 1: code
+    b.push_u16_le(if has_name { 12 } else { 0 }) // 2: name
+    b.push_u16_le(0)                             // 3: description
+    b.push_u16_le(if has_wkt { 16 } else { 0 })  // 4: wkt
     fb_align(mut b, 4)
 
     let tbl = b.len()
@@ -606,11 +616,21 @@ priv fn fgb_build_crs_table(mut b: std.bytes.Bytes, org: str, code: i32, name: s
     b.push_u32_le(code.to_u32())
     let name_ref = b.len()
     b.push_u32_le(0)
+    let wkt_ref = b.len()
+    b.push_u32_le(0)
 
-    let org_pos = fb_write_string(mut b, org)
-    fb_patch_u32(mut b, org_ref, (org_pos - org_ref).to_u32())
-    let name_pos = fb_write_string(mut b, name)
-    fb_patch_u32(mut b, name_ref, (name_pos - name_ref).to_u32())
+    if has_org {
+        let org_pos = fb_write_string(mut b, org)
+        fb_patch_u32(mut b, org_ref, (org_pos - org_ref).to_u32())
+    }
+    if has_name {
+        let name_pos = fb_write_string(mut b, name)
+        fb_patch_u32(mut b, name_ref, (name_pos - name_ref).to_u32())
+    }
+    if has_wkt {
+        let wkt_pos = fb_write_string(mut b, wkt)
+        fb_patch_u32(mut b, wkt_ref, (wkt_pos - wkt_ref).to_u32())
+    }
     tbl
 }
 
@@ -623,14 +643,19 @@ priv fn fgb_build_header_buf(layer: VectorLayer, cols: Vec<FgbCol>, hdr_gtype: u
     let bounds = VectorLayer.bounds(layer)
     let has_env = bounds is .Some(_)
     let has_cols = cols.len() > 0
-    let crs_info: Option<(str, i32, str)> = if layer.crs_spec is .Some(cspec) {
+    let crs_info: Option<(str, i32, str, str)> = if layer.crs_spec is .Some(cspec) {
         if (try parse_crs(cspec)) is .Ok(c) {
-            if c.epsg is .Some(code) { .Some(("EPSG", code.to_i32(), c.name)) } else { .None }
+            let wkt2 = terrio_crs.Crs.to_wkt2(c)
+            if c.epsg is .Some(code) {
+                .Some(("EPSG", code.to_i32(), c.name, wkt2))
+            } else {
+                .Some(("", 0, c.name, wkt2))
+            }
         } else {
-            .None
+            .Some(("", 0, "", cspec.clone()))
         }
     } else {
-        .Some(("EPSG", 4326, "WGS 84"))
+        .None
     }
     let has_crs = crs_info is .Some(_)
 
@@ -694,8 +719,8 @@ priv fn fgb_build_header_buf(layer: VectorLayer, cols: Vec<FgbCol>, hdr_gtype: u
             fb_patch_u32(mut b, crefs[i], (cpos - crefs[i]).to_u32())
         }
     }
-    if crs_info is .Some((org, code, cname)) {
-        let cp = fgb_build_crs_table(mut b, org, code, cname)
+    if crs_info is .Some((org, code, cname, wkt)) {
+        let cp = fgb_build_crs_table(mut b, org, code, cname, wkt)
         fb_patch_u32(mut b, crs_ref, (cp - crs_ref).to_u32())
     }
     fb_align(mut b, 8)
@@ -796,8 +821,9 @@ pub fn to_flatgeobuf_bytes(layer: VectorLayer) -> Vec<u8> {
     }
     if mixed { hdr_gtype = 0 }
 
-    // Infer column schema
-    let cols: Vec<FgbCol> = []
+    // Infer column schema (ignoring leading NULLs)
+    let col_names: Vec<str> = []
+    let col_types: Vec<Option<u8>> = []
     let idx_map: Map<str, u64> = Map.new()
     for feat in layer.features {
         for k in feat.properties.keys_view() {
@@ -807,28 +833,44 @@ pub fn to_flatgeobuf_bytes(layer: VectorLayer) -> Vec<u8> {
             }
             if idx_map.get_view(k) is .Some(iv) {
                 let idx = iv
-                let cur = cols[idx].col_type
-                let next: u8 = match val {
-                    .Null => cur
-                    .Bool(_) => if cur == 2 { 2 } else { 11 }
-                    .Int(_) => if cur == 7 { 7 } else if cur == 10 { 10 } else { 11 }
-                    .Float(_) => if cur == 7 || cur == 10 { 10 } else { 11 }
-                    .Text(_) => 11
+                let cur_opt = col_types[idx]
+                let next: Option<u8> = match val {
+                    .Null => cur_opt
+                    .Bool(_) => match cur_opt {
+                        .None | .Some(2) => .Some(2)
+                        _ => .Some(11)
+                    }
+                    .Int(_) => match cur_opt {
+                        .None | .Some(7) => .Some(7)
+                        .Some(10) => .Some(10)
+                        _ => .Some(11)
+                    }
+                    .Float(_) => match cur_opt {
+                        .None | .Some(7) | .Some(10) => .Some(10)
+                        _ => .Some(11)
+                    }
+                    .Text(_) => .Some(11)
                 }
-                cols[idx] = FgbCol { name: cols[idx].name.clone(), col_type: next }
+                col_types[idx] = next
             } else {
-                let idx = cols.len()
-                let ct: u8 = match val {
-                    .Bool(_) => 2
-                    .Int(_) => 7
-                    .Float(_) => 10
-                    .Null | .Text(_) => 11
+                let idx = col_names.len()
+                let ct: Option<u8> = match val {
+                    .Null => .None
+                    .Bool(_) => .Some(2)
+                    .Int(_) => .Some(7)
+                    .Float(_) => .Some(10)
+                    .Text(_) => .Some(11)
                 }
                 let k_own = k.clone()
-                cols.push(FgbCol { name: k_own.clone(), col_type: ct })
+                col_names.push(k_own.clone())
+                col_types.push(ct)
                 idx_map.insert(k_own, idx)
             }
         }
+    }
+    let cols: Vec<FgbCol> = Vec.with_capacity(col_names.len())
+    for i in 0u64..col_names.len() {
+        cols.push(FgbCol { name: col_names[i].clone(), col_type: col_types[i] ?? 11 })
     }
 
     let out = std.bytes.Bytes.new()

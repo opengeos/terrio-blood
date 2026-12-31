@@ -565,7 +565,7 @@ test "GeoParquet, FlatGeobuf, KML, and GML round-trip with attributes and CRS" {
         assert kml_rt.features[0].properties.get_view("name") is .Some(knv) && FieldValue.to_text(knv.to_owned()) == "Alpha & Beta"
         assert (try write_vector_file("/v3/bad.kml", merc)).is_err()
 
-        // GML round-trip (preserves projected CRS)
+        // GML round-trip (preserves projected CRS and emits OGC:CRS84 for WGS 84 lon,lat)
         write_vector_file("/v3/places.gml", merc)?
         let gml_info = probe_dataset("/v3/places.gml")?
         assert gml_info.format == .Gml
@@ -573,5 +573,45 @@ test "GeoParquet, FlatGeobuf, KML, and GML round-trip with attributes and CRS" {
         assert gml_rt.features.len() == 2
         assert gml_rt.crs_spec == .Some("EPSG:3857")
         assert gml_rt.features[0].properties.get_view("name") is .Some(gnv) && FieldValue.to_text(gnv.to_owned()) == "Alpha & Beta"
+
+        let gml_wgs = to_gml_layer(layer)
+        assert gml_wgs.contains("srsName=\"OGC:CRS84\"")
     }
+
+    // Leading-NULL column typing stays Int64 (not Text) across GeoParquet & FlatGeobuf
+    let np1: Map<str, FieldValue> = Map.new()
+    np1.insert("n", .Null)
+    let np2: Map<str, FieldValue> = Map.new()
+    np2.insert("n", .Int(99))
+    let null_first = VectorLayer {
+        name: "nf"
+        crs_spec: .Some("+proj=aea +lat_0=23 +lon_0=-96 +lat_1=29.5 +lat_2=45.5 +datum=WGS84 +units=m")
+        features: [
+            Feature { id: .Some(1), geometry: .Some(.Point(Point2 { x: 1.0, y: 2.0 })), properties: np1 },
+            Feature { id: .Some(2), geometry: .Some(.Point(Point2 { x: 3.0, y: 4.0 })), properties: np2 },
+        ]
+    }
+    let nf_pq = to_geoparquet_bytes(null_first)?
+    let nf_pq_rt = parse_geoparquet_bytes(nf_pq.view_of(), "nf")?
+    assert nf_pq_rt.features[1].properties.get_view("n") is .Some(nv2) && nv2.to_owned() is .Int(99)
+    // Non-EPSG custom CRS preserved (not silently dropped to EPSG:4326)
+    assert nf_pq_rt.crs_spec != .Some("EPSG:4326") && nf_pq_rt.crs_spec is .Some(_)
+
+    let nf_fgb = to_flatgeobuf_bytes(null_first)
+    let nf_fgb_rt = parse_flatgeobuf_bytes(nf_fgb.view_of(), "nf")?
+    assert nf_fgb_rt.features[1].properties.get_view("n") is .Some(fv2) && fv2.to_owned() is .Int(99)
+    assert nf_fgb_rt.crs_spec != .Some("EPSG:4326") && nf_fgb_rt.crs_spec is .Some(_)
+
+    // CDATA entity preservation + mixed-geometry KML error + GML property named `coordinates`
+    let kml_cdata = "<kml><Document><Placemark><name><![CDATA[A &amp; B]]></name><Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"
+    let kc = parse_kml_layer(kml_cdata, "c")?
+    assert kc.features[0].properties.get_view("name") is .Some(cn) && FieldValue.to_text(cn.to_owned()) == "A &amp; B"
+
+    let kml_mixed = "<kml><Document><Placemark><MultiGeometry><Point><coordinates>1,2</coordinates></Point><LineString><coordinates>0,0 1,1</coordinates></LineString></MultiGeometry></Placemark></Document></kml>"
+    assert (try parse_kml_layer(kml_mixed, "m")).is_err()
+
+    let gml_prop = "<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:t=\"http://t\"><gml:featureMember><t:F><t:coordinates>note_val</t:coordinates><t:geometry><gml:Point><gml:pos>10 20</gml:pos></gml:Point></t:geometry></t:F></gml:featureMember></gml:FeatureCollection>"
+    let gp = parse_gml_layer(gml_prop, "p")?
+    assert gp.features.len() == 1
+    assert gp.features[0].properties.get_view("coordinates") is .Some(pc) && FieldValue.to_text(pc.to_owned()) == "note_val"
 }

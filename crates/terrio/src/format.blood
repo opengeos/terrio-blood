@@ -66,9 +66,15 @@ pub fn detect_format_bytes(buf: [u8]) -> FormatId {
     if idx < buf.len() && buf[idx] == '{' {
         return .GeoJson
     }
-    // XML-based KML / GML heuristic
+    // XML-based KML / GML heuristic (trim trailing partial UTF-8 sequence at boundary)
     if idx < buf.len() && buf[idx] == '<' {
         let head_len = if buf.len() - idx < 512 { buf.len() - idx } else { 512 }
+        while head_len > 0 && (buf[idx + head_len - 1] & 0xC0) == 0x80 {
+            head_len -= 1
+        }
+        if head_len > 0 && buf[idx + head_len - 1] >= 0xC0 {
+            head_len -= 1
+        }
         let sample_vec: Vec<u8> = Vec.with_capacity(head_len)
         for j in 0u64..head_len {
             sample_vec.push(buf[idx + j])

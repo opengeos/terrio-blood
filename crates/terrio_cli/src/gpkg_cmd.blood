@@ -22,7 +22,13 @@ priv fn sanitize_table_name(raw: str) -> str {
         let v: view str = base[(sp + 1)..]
         base = v.to_owned()
     }
-    if (try base.find(".")) is .Ok(dp) && dp > 0 {
+    let dot_pos: Option<u64> = .None
+    for i in 0u64..base.len() {
+        if base.byte(i) == '.' {
+            dot_pos = .Some(i)
+        }
+    }
+    if dot_pos is .Some(dp) && dp > 0 {
         let v: view str = base[0..dp]
         base = v.to_owned()
     }
@@ -92,15 +98,20 @@ pub fn decode_gpkg_geom(blob: [u8]) -> Option<terrio.Geometry> fails { terrio.Te
     .Some(terrio.parse_wkb_geom(blob[wkb_off..blob.len()])?)
 }
 
-priv fn parse_epsg_from_spec(crs_spec: Option<str>) -> i32 {
-    if crs_spec is .Some(cs) {
-        if (try terrio.parse_crs(cs)) is .Ok(c) {
-            if c.epsg is .Some(code) {
-                return code.to_i32()
-            }
-        }
+priv fn resolve_gpkg_srs(crs_spec: Option<str>) -> (i32, str, i32, str, str) {
+    // Returns (srs_id, organization, org_code, srs_name, definition)
+    let .Some(cs) = crs_spec else {
+        return (-1, "NONE", -1, "Undefined Cartesian SRS", "undefined")
     }
-    4326
+    if (try terrio.parse_crs(cs)) is .Ok(c) {
+        let wkt2 = terrio_crs.Crs.to_wkt2(c)
+        if c.epsg is .Some(code) {
+            let ic = code.to_i32()
+            return (ic, "EPSG", ic, c.name, wkt2)
+        }
+        return (100001, "NONE", 100001, c.name, wkt2)
+    }
+    (100001, "NONE", 100001, cs.clone(), cs.clone())
 }
 
 /// Parse a GeoPackage (`.gpkg`) SQLite image into a `terrio.VectorLayer`.
@@ -134,18 +145,25 @@ pub fn parse_geopackage_bytes(raw: [u8], layer_name: str) -> terrio.VectorLayer 
         fail terrio.TerrioError.Format { message: "GeoPackage feature table name is empty" }
     }
 
-    // Resolve CRS from gpkg_spatial_ref_sys
-    let crs_spec: Option<str> = if srs_id > 0 { .Some("EPSG:$srs_id") } else { .Some("EPSG:4326") }
-    if (try db.query_params(
-        "SELECT organization, organization_coordsys_id FROM gpkg_spatial_ref_sys WHERE srs_id = ?1 LIMIT 1",
-        [bsqlite.OwnedVal.Int(srs_id)],
-    )) is .Ok(srs_rs) {
-        if srs_rs.len() > 0 {
-            let org = if srs_rs.cell(0, 0) is .Some(ov) { ov.to_owned().as_str() ?? "" } else { "" }
-            let cid = if srs_rs.cell(0, 1) is .Some(cv) { cv.to_owned().as_i64() ?? 0 } else { 0 }
-            if !org.is_empty() && cid > 0 {
+    // Resolve CRS from gpkg_spatial_ref_sys (srs_id 0/-1 represent undefined SRS -> .None)
+    let crs_spec: Option<str> = if srs_id > 0 { .Some("EPSG:$srs_id") } else { .None }
+    if srs_id > 0 {
+        if (try db.query_params(
+            "SELECT organization, organization_coordsys_id, definition FROM gpkg_spatial_ref_sys WHERE srs_id = ?1 LIMIT 1",
+            [bsqlite.OwnedVal.Int(srs_id)],
+        )) is .Ok(srs_rs) {
+            if srs_rs.len() > 0 {
+                let org = if srs_rs.cell(0, 0) is .Some(ov) { ov.to_owned().as_str() ?? "" } else { "" }
+                let cid = if srs_rs.cell(0, 1) is .Some(cv) { cv.to_owned().as_i64() ?? 0 } else { 0 }
+                let defn = if srs_rs.cell(0, 2) is .Some(dv) { dv.to_owned().as_str() ?? "" } else { "" }
                 let up_org = std.text.ascii_upper_str(org)
-                crs_spec = .Some("$up_org:$cid")
+                if !up_org.is_empty() && up_org != "NONE" && cid > 0 {
+                    crs_spec = .Some("$up_org:$cid")
+                } else if !defn.is_empty() && std.text.ascii_lower_str(defn) != "undefined" {
+                    crs_spec = .Some(defn)
+                } else {
+                    crs_spec = .None
+                }
             }
         }
     }
@@ -155,6 +173,22 @@ pub fn parse_geopackage_bytes(raw: [u8], layer_name: str) -> terrio.VectorLayer 
         e => fail terrio.TerrioError.Format { message: "GeoPackage query on `$table_name` failed: $e" }
     }
 
+    // Identify the primary key column via PRAGMA table_info so user attributes named `fid` are preserved
+    let pk_col_lo = ""
+    if (try db.query("PRAGMA table_info($qtable)")) is .Ok(ti) {
+        for r in 0u64..ti.len() {
+            let is_pk = if ti.cell(r, 5) is .Some(pv) { (pv.to_owned().as_i64() ?? 0) != 0 } else { false }
+            if is_pk {
+                if ti.cell(r, 1) is .Some(nv) {
+                    if nv.to_owned().as_str() is .Some(pn) {
+                        pk_col_lo = std.text.ascii_lower_str(pn)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
     let geom_col_lo = std.text.ascii_lower_str(geom_col)
     let geom_idx: Option<u64> = .None
     let fid_idx: Option<u64> = .None
@@ -162,8 +196,17 @@ pub fn parse_geopackage_bytes(raw: [u8], layer_name: str) -> terrio.VectorLayer 
         let cl = std.text.ascii_lower_str(rs.columns[ci].name)
         if cl == geom_col_lo {
             geom_idx = .Some(ci)
-        } else if cl == "fid" || cl == "ogc_fid" {
+        } else if !pk_col_lo.is_empty() && cl == pk_col_lo {
             fid_idx = .Some(ci)
+        }
+    }
+    if fid_idx is .None && pk_col_lo.is_empty() {
+        for ci in 0u64..rs.columns.len() {
+            let cl = std.text.ascii_lower_str(rs.columns[ci].name)
+            if cl == "fid" || cl == "ogc_fid" {
+                fid_idx = .Some(ci)
+                break
+            }
         }
     }
 
@@ -224,7 +267,7 @@ pub fn to_geopackage_bytes(layer: terrio.VectorLayer) -> Vec<u8> needs { std.sys
 
     let tname = sanitize_table_name(layer.name)
     let qtable = quote_sql_ident(tname)
-    let srs_id = parse_epsg_from_spec(layer.crs_spec)
+    let (srs_id, srs_org, srs_org_id, srs_name, srs_wkt) = resolve_gpkg_srs(layer.crs_spec)
 
     // Create OGC GeoPackage metadata tables
     let ddl = [
@@ -274,31 +317,24 @@ pub fn to_geopackage_bytes(layer: terrio.VectorLayer) -> Vec<u8> needs { std.sys
     ) catch { e => fail terrio.TerrioError.Format { message: "GeoPackage SRS insert failed: $e" } }
 
     if srs_id != 4326 && srs_id != 0 && srs_id != -1 {
-        let srs_name = "EPSG:$srs_id"
-        let srs_wkt = "undefined"
-        if layer.crs_spec is .Some(cs) {
-            if (try terrio.parse_crs(cs)) is .Ok(c) {
-                srs_name = c.name.clone()
-                srs_wkt = terrio_crs.Crs.to_wkt2(c)
-            }
-        }
         let _ = db.exec_params(
             "INSERT INTO gpkg_spatial_ref_sys (srs_name, srs_id, organization, organization_coordsys_id, definition, description) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             [
                 bsqlite.OwnedVal.text(srs_name),
                 bsqlite.OwnedVal.Int(srs_id.to_i64()),
-                bsqlite.OwnedVal.text("EPSG"),
-                bsqlite.OwnedVal.Int(srs_id.to_i64()),
+                bsqlite.OwnedVal.text(srs_org),
+                bsqlite.OwnedVal.Int(srs_org_id.to_i64()),
                 bsqlite.OwnedVal.text(srs_wkt),
                 bsqlite.OwnedVal.text(""),
             ],
         ) catch { e => fail terrio.TerrioError.Format { message: "GeoPackage custom SRS insert failed: $e" } }
     }
 
-    // Discover attribute columns
+    // Discover attribute columns (ignoring leading NULLs) and choose non-colliding fid/geom column names
     let col_names: Vec<str> = []
-    let col_types: Vec<GpkgColType> = []
+    let col_types: Vec<Option<GpkgColType>> = []
     let col_idx: Map<str, u64> = Map.new()
+    let used_lower: Set<str> = Set.new()
     let gtype_name = "GEOMETRY"
     let first_gt = ""
     let mixed_gt = false
@@ -310,28 +346,35 @@ pub fn to_geopackage_bytes(layer: terrio.VectorLayer) -> Vec<u8> needs { std.sys
             else if first_gt != gn { mixed_gt = true }
         }
         for k in feat.properties.keys_view() {
-            let kl = std.text.ascii_lower_str(k)
-            if kl == "fid" || kl == "geom" { continue }
+            let _ = used_lower.insert(std.text.ascii_lower_str(k))
             let val = match feat.properties.get_view(k) {
                 .Some(vv) => vv.to_owned()
                 .None => terrio.FieldValue.Null
             }
             if col_idx.get_view(k) is .Some(iv) {
                 let idx = iv
-                let cur = col_types[idx]
-                let next: GpkgColType = match val {
-                    .Null => cur
-                    .Int(_) | .Bool(_) => match cur { .Int => .Int, .Real => .Real, .Text => .Text }
-                    .Float(_) => match cur { .Int | .Real => .Real, .Text => .Text }
-                    .Text(_) => .Text
+                let cur_opt = col_types[idx]
+                let next: Option<GpkgColType> = match val {
+                    .Null => cur_opt
+                    .Int(_) | .Bool(_) => match cur_opt {
+                        .None | .Some(.Int) => .Some(.Int)
+                        .Some(.Real) => .Some(.Real)
+                        .Some(.Text) => .Some(.Text)
+                    }
+                    .Float(_) => match cur_opt {
+                        .None | .Some(.Int) | .Some(.Real) => .Some(.Real)
+                        .Some(.Text) => .Some(.Text)
+                    }
+                    .Text(_) => .Some(.Text)
                 }
                 col_types[idx] = next
             } else {
                 let idx = col_names.len()
-                let ct: GpkgColType = match val {
-                    .Int(_) | .Bool(_) => .Int
-                    .Float(_) => .Real
-                    .Null | .Text(_) => .Text
+                let ct: Option<GpkgColType> = match val {
+                    .Null => .None
+                    .Int(_) | .Bool(_) => .Some(.Int)
+                    .Float(_) => .Some(.Real)
+                    .Text(_) => .Some(.Text)
                 }
                 let k_own = k.clone()
                 col_names.push(k_own.clone())
@@ -344,11 +387,22 @@ pub fn to_geopackage_bytes(layer: terrio.VectorLayer) -> Vec<u8> needs { std.sys
         gtype_name = first_gt
     }
 
+    let fid_col = "fid"
+    while used_lower.contains(fid_col) {
+        fid_col = "_$fid_col"
+    }
+    let geom_col = "geom"
+    while used_lower.contains(geom_col) || geom_col == fid_col {
+        geom_col = "_$geom_col"
+    }
+    let qfid = quote_sql_ident(fid_col)
+    let qgeom = quote_sql_ident(geom_col)
+
     // Create feature table
-    let create_sql = "CREATE TABLE $qtable (fid INTEGER PRIMARY KEY AUTOINCREMENT, geom BLOB"
+    let create_sql = "CREATE TABLE $qtable ($qfid INTEGER PRIMARY KEY AUTOINCREMENT, $qgeom BLOB"
     for ci in 0u64..col_names.len() {
         let qc = quote_sql_ident(col_names[ci])
-        let sql_t = match col_types[ci] {
+        let sql_t = match col_types[ci] ?? .Text {
             .Int => "INTEGER"
             .Real => "REAL"
             .Text => "TEXT"
@@ -360,14 +414,14 @@ pub fn to_geopackage_bytes(layer: terrio.VectorLayer) -> Vec<u8> needs { std.sys
         e => fail terrio.TerrioError.Format { message: "GeoPackage feature table creation failed: $e" }
     }
 
-    // Register in gpkg_contents and gpkg_geometry_columns
+    // Register in gpkg_contents (using table DEFAULT for last_change) and gpkg_geometry_columns
     let (mnx, mny, mxx, mxy) = if terrio.VectorLayer.bounds(layer) is .Some(b) {
         (bsqlite.OwnedVal.Real(b.min_x), bsqlite.OwnedVal.Real(b.min_y), bsqlite.OwnedVal.Real(b.max_x), bsqlite.OwnedVal.Real(b.max_y))
     } else {
         (bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null)
     }
     let _ = db.exec_params(
-        "INSERT INTO gpkg_contents (table_name, data_type, identifier, description, last_change, min_x, min_y, max_x, max_y, srs_id) VALUES (?1, 'features', ?2, '', '2026-01-01T00:00:00.000Z', ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO gpkg_contents (table_name, data_type, identifier, description, min_x, min_y, max_x, max_y, srs_id) VALUES (?1, 'features', ?2, '', ?3, ?4, ?5, ?6, ?7)",
         [
             bsqlite.OwnedVal.text(tname),
             bsqlite.OwnedVal.text(tname),
@@ -380,16 +434,17 @@ pub fn to_geopackage_bytes(layer: terrio.VectorLayer) -> Vec<u8> needs { std.sys
     ) catch { e => fail terrio.TerrioError.Format { message: "GeoPackage gpkg_contents insert failed: $e" } }
 
     let _ = db.exec_params(
-        "INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m) VALUES (?1, 'geom', ?2, ?3, 0, 0)",
+        "INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m) VALUES (?1, ?2, ?3, ?4, 0, 0)",
         [
             bsqlite.OwnedVal.text(tname),
+            bsqlite.OwnedVal.text(geom_col),
             bsqlite.OwnedVal.text(gtype_name),
             bsqlite.OwnedVal.Int(srs_id.to_i64()),
         ],
     ) catch { e => fail terrio.TerrioError.Format { message: "GeoPackage gpkg_geometry_columns insert failed: $e" } }
 
     // Insert feature rows
-    let ins_cols = "geom"
+    let ins_cols = qgeom.clone()
     let ins_ph = "?1"
     for ci in 0u64..col_names.len() {
         ins_cols.push(", ")

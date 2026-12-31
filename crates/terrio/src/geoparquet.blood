@@ -317,9 +317,14 @@ priv fn decode_rle_hybrid(src: [u8], bit_width: u64, count: u64) -> Vec<u32> fai
             for _ in 0u64..take { out.push(v32) }
         } else {
             let groups = hdr >> 1
+            // Guard against u64 overflow in `groups * 8` and `groups * bit_width` before multiplying
+            let rem = src.len() - pos
+            if groups > rem / bit_width || groups > (GPQ_MAX_VALUES / 8) + 1 {
+                fail TerrioError.Format { message: "GeoParquet truncated or overflowing bit-packed run" }
+            }
             let nvals = groups * 8
             let nbytes = groups * bit_width
-            if pos + nbytes > src.len() {
+            if nbytes > rem {
                 fail TerrioError.Format { message: "GeoParquet truncated bit-packed run" }
             }
             let bit_pos: u64 = 0
@@ -561,7 +566,9 @@ priv fn parse_geo_meta_json(raw: str) -> GeoParquetMeta {
     if (try root.get_field("columns")) is .Ok(.Some(cols)) {
         if (try cols.get_field(primary)) is .Ok(.Some(gcol)) {
             if (try gcol.get_field("crs")) is .Ok(.Some(crs_val)) {
-                if (try crs_val.as_str()) is .Ok(cs) && !cs.is_empty() {
+                if (try crs_val.kind()) is .Ok(.Null) {
+                    crs_spec = .None
+                } else if (try crs_val.as_str()) is .Ok(cs) && !cs.is_empty() {
                     crs_spec = .Some(cs)
                 } else if (try crs_val.get_field("id")) is .Ok(.Some(id_obj)) {
                     if (try id_obj.opt_str("authority")) is .Ok(.Some(auth)) && !auth.is_empty() {
@@ -569,6 +576,14 @@ priv fn parse_geo_meta_json(raw: str) -> GeoParquetMeta {
                             crs_spec = .Some("$auth:$code")
                         } else if (try id_obj.opt_str("code")) is .Ok(.Some(code_s)) && !code_s.is_empty() {
                             crs_spec = .Some("$auth:$code_s")
+                        }
+                    }
+                } else if (try crs_val.kind()) is .Ok(.Object) {
+                    if (try crs_val.raw()) is .Ok(raw_b) && raw_b.len() > 0 {
+                        let rv: Vec<u8> = Vec.with_capacity(raw_b.len())
+                        rv.push_bytes(raw_b)
+                        if (try std.text.from_utf8(rv)) is .Ok(raw_obj) && !raw_obj.is_empty() {
+                            crs_spec = .Some(raw_obj)
                         }
                     }
                 }
@@ -580,18 +595,29 @@ priv fn parse_geo_meta_json(raw: str) -> GeoParquetMeta {
 
 priv fn json_esc_str(s: str) -> str {
     let out = "\""
-    for i in 0u64..s.len() {
+    let n = s.len()
+    let run_start: u64 = 0
+    for i in 0u64..n {
         let ch = s.byte(i)
-        if ch == '"' { out.push("\\\"") }
-        else if ch == '\\' { out.push("\\\\") }
-        else if ch == '\n' { out.push("\\n") }
-        else if ch == '\r' { out.push("\\r") }
-        else if ch == '\t' { out.push("\\t") }
-        else if ch < 32 { out.push(" ") }
-        else {
-            let v: view str = s[i..(i + 1)]
-            out.push(v.to_owned())
+        let esc: Option<str> = if ch == '"' { .Some("\\\"") }
+            else if ch == '\\' { .Some("\\\\") }
+            else if ch == '\n' { .Some("\\n") }
+            else if ch == '\r' { .Some("\\r") }
+            else if ch == '\t' { .Some("\\t") }
+            else if ch < 32 { .Some(" ") }
+            else { .None }
+        if esc is .Some(rep) {
+            if i > run_start {
+                let v: view str = s[run_start..i]
+                out.push(v.to_owned())
+            }
+            out.push(rep)
+            run_start = i + 1
         }
+    }
+    if n > run_start {
+        let v: view str = s[run_start..n]
+        out.push(v.to_owned())
     }
     out.push("\"")
     out
@@ -630,12 +656,19 @@ priv fn build_geo_meta_json(layer: VectorLayer) -> str {
     if layer.crs_spec is .Some(cspec) {
         if !is_wgs84_crs(cspec) {
             if (try parse_crs(cspec)) is .Ok(c) {
-                if c.epsg is .Some(code) {
-                    let cname = json_esc_str(c.name)
-                    crs_part = ",\"crs\":{\"type\":\"ProjectedCRS\",\"name\":$cname,\"id\":{\"authority\":\"EPSG\",\"code\":$code}}"
+                let pj = terrio_crs.Crs.to_projjson(c)
+                if !pj.is_empty() {
+                    crs_part = ",\"crs\":$pj"
+                } else {
+                    crs_part = ",\"crs\":${json_esc_str(cspec)}"
                 }
+            } else {
+                crs_part = ",\"crs\":${json_esc_str(cspec)}"
             }
         }
+    } else {
+        // Explicit null CRS per GeoParquet 1.1 when CRS is unknown/unset
+        crs_part = ",\"crs\":null"
     }
 
     "{\"version\":\"1.1.0\",\"primary_column\":\"geometry\",\"columns\":{\"geometry\":{\"encoding\":\"WKB\",\"geometry_types\":$gt_json$bbox_part$crs_part}}}"
@@ -683,6 +716,9 @@ pub fn parse_geoparquet_bytes(raw: [u8], layer_name: str) -> VectorLayer fails {
             fail TerrioError.Format { message: "GeoParquet negative row group count" }
         }
         let nrows = rg.num_rows.to_u64()
+        if nrows > GPQ_MAX_VALUES {
+            fail TerrioError.Format { message: "GeoParquet row group row count $nrows exceeds limit" }
+        }
         if nrows == 0 { continue }
         if rg.columns.len() != meta.leaves.len() {
             fail TerrioError.Format { message: "GeoParquet column count mismatch in row group" }
@@ -741,9 +777,9 @@ priv enum ColKind {
 
 /// Encode a `VectorLayer` into a GeoParquet v1.1.0 file (WKB geometry column + Snappy compression).
 pub fn to_geoparquet_bytes(layer: VectorLayer) -> Vec<u8> fails { TerrioError } {
-    // Discover attribute columns and infer unified Parquet column types
+    // Discover attribute columns and infer unified Parquet column types (ignoring leading NULLs)
     let col_names: Vec<str> = []
-    let col_kinds: Vec<ColKind> = []
+    let col_kinds: Vec<Option<ColKind>> = []
     let col_idx_map: Map<str, u64> = Map.new()
 
     for feat in layer.features {
@@ -755,31 +791,35 @@ pub fn to_geoparquet_bytes(layer: VectorLayer) -> Vec<u8> fails { TerrioError } 
             }
             if col_idx_map.get_view(k) is .Some(idx_v) {
                 let idx = idx_v
-                let cur = col_kinds[idx]
-                let next: ColKind = match val {
-                    .Null => cur
-                    .Bool(_) => if cur is .Bool { .Bool } else { .Text }
-                    .Int(_) => match cur {
-                        .Int => .Int
-                        .Float => .Float
-                        _ => .Text
+                let cur_opt = col_kinds[idx]
+                let next: Option<ColKind> = match val {
+                    .Null => cur_opt
+                    .Bool(_) => match cur_opt {
+                        .None | .Some(.Bool) => .Some(.Bool)
+                        _ => .Some(.Text)
                     }
-                    .Float(_) => match cur {
-                        .Int | .Float => .Float
-                        _ => .Text
+                    .Int(_) => match cur_opt {
+                        .None | .Some(.Int) => .Some(.Int)
+                        .Some(.Float) => .Some(.Float)
+                        _ => .Some(.Text)
                     }
-                    .Text(_) => .Text
+                    .Float(_) => match cur_opt {
+                        .None | .Some(.Int) | .Some(.Float) => .Some(.Float)
+                        _ => .Some(.Text)
+                    }
+                    .Text(_) => .Some(.Text)
                 }
                 col_kinds[idx] = next
             } else {
                 let k_own = k.clone()
                 let idx = col_names.len()
                 col_names.push(k_own.clone())
-                let init: ColKind = match val {
-                    .Bool(_) => .Bool
-                    .Int(_) => .Int
-                    .Float(_) => .Float
-                    .Null | .Text(_) => .Text
+                let init: Option<ColKind> = match val {
+                    .Null => .None
+                    .Bool(_) => .Some(.Bool)
+                    .Int(_) => .Some(.Int)
+                    .Float(_) => .Some(.Float)
+                    .Text(_) => .Some(.Text)
                 }
                 col_kinds.push(init)
                 col_idx_map.insert(k_own, idx)
@@ -791,7 +831,8 @@ pub fn to_geoparquet_bytes(layer: VectorLayer) -> Vec<u8> fails { TerrioError } 
         parquet.Field { name: "geometry", column_type: .Binary, nullable: true }
     ]
     for ci in 0u64..col_names.len() {
-        let ct: parquet.ColumnType = match col_kinds[ci] {
+        let resolved: ColKind = col_kinds[ci] ?? .Text
+        let ct: parquet.ColumnType = match resolved {
             .Bool => .Boolean
             .Int => .Int64
             .Float => .Double
@@ -832,7 +873,7 @@ pub fn to_geoparquet_bytes(layer: VectorLayer) -> Vec<u8> fails { TerrioError } 
         for ci in 0u64..col_names.len() {
             let cname = col_names[ci]
             let valid: Vec<bool> = Vec.with_capacity(n)
-            match col_kinds[ci] {
+            match col_kinds[ci] ?? .Text {
                 .Bool => {
                     let vs: Vec<bool> = Vec.with_capacity(n)
                     for feat in layer.features {

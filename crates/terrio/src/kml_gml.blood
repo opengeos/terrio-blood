@@ -65,7 +65,7 @@ priv fn parse_kml_coords(raw: str) -> Vec<Point2> fails { TerrioError } {
     pts
 }
 
-priv fn combine_geometries(geoms: Vec<Geometry>) -> Option<Geometry> {
+priv fn combine_geometries(geoms: Vec<Geometry>) -> Option<Geometry> fails { TerrioError } {
     if geoms.len() == 0 { return .None }
     if geoms.len() == 1 { return .Some(geoms[0].clone()) }
     let all_pts = true
@@ -97,7 +97,7 @@ priv fn combine_geometries(geoms: Vec<Geometry>) -> Option<Geometry> {
         }
         return .Some(.MultiPolygon(ps))
     }
-    .Some(geoms[0].clone())
+    fail TerrioError.Unsupported { feature: "heterogeneous GeometryCollection / mixed MultiGeometry" }
 }
 
 /// Parse a KML 2.2 document string into a `VectorLayer` (WGS 84 / `EPSG:4326`).
@@ -113,7 +113,6 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
     let cur_geom_kind = ""
     let poly_rings: Vec<Vec<Point2>> = []
     let in_outer = false
-    let in_inner = false
     let cur_data_name = ""
     let cur_text = ""
     let capture_tag = ""
@@ -156,14 +155,23 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                                 poly_rings = []
                             } else if tag == "outerBoundaryIs" {
                                 in_outer = true
-                            } else if tag == "innerBoundaryIs" {
-                                in_inner = true
                             }
                         }
                     }
-                    .Text | .Cdata => {
+                    .Text => {
                         if in_placemark && !capture_tag.is_empty() {
                             cur_text.push(xml.decode(token.content(buf)))
+                        }
+                    }
+                    .Cdata => {
+                        if in_placemark && !capture_tag.is_empty() {
+                            let raw = token.content(buf)
+                            let v: Vec<u8> = Vec.with_capacity(raw.len())
+                            v.push_bytes(raw)
+                            let s = std.text.from_utf8(v) catch {
+                                std.Malformed { .. } => fail TerrioError.Format { message: "KML CDATA is not valid UTF-8" }
+                            }
+                            cur_text.push(s)
                         }
                     }
                     .EndTag => {
@@ -210,8 +218,6 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                                 capture_tag = ""
                             } else if tag == "outerBoundaryIs" {
                                 in_outer = false
-                            } else if tag == "innerBoundaryIs" {
-                                in_inner = false
                             } else if tag == "Polygon" {
                                 if poly_rings.len() > 0 {
                                     pm_geoms.push(.Polygon(std.mem.take(mut poly_rings)))
@@ -220,7 +226,7 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             } else if tag == "Point" || tag == "LineString" {
                                 cur_geom_kind = ""
                             } else if tag == "Placemark" {
-                                let geom = combine_geometries(std.mem.take(mut pm_geoms))
+                                let geom = combine_geometries(std.mem.take(mut pm_geoms))?
                                 features.push(Feature {
                                     id: .Some(next_fid)
                                     geometry: geom
@@ -237,7 +243,6 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
             }
         }
     }
-    let _ = in_inner
     VectorLayer {
         name: layer_name.clone()
         crs_spec: .Some("EPSG:4326")
@@ -450,18 +455,32 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             } else if tag == "Polygon" {
                                 cur_geom_kind = "Polygon"
                                 poly_rings = []
-                            } else if tag == "pos" || tag == "posList" || tag == "coordinates" {
+                            } else if !cur_geom_kind.is_empty() && (tag == "pos" || tag == "posList" || tag == "coordinates") {
                                 capture_coord = true
                                 cur_text = ""
                             } else if member_depth == 3 && !is_gml_geom_tag(tag) {
                                 capture_prop = tag
                                 cur_text = ""
+                            } else if member_depth == 3 && cur_geom_kind.is_empty() && (tag == "pos" || tag == "posList" || tag == "coordinates") {
+                                capture_prop = tag
+                                cur_text = ""
                             }
                         }
                     }
-                    .Text | .Cdata => {
+                    .Text => {
                         if in_member && (capture_coord || !capture_prop.is_empty()) {
                             cur_text.push(xml.decode(token.content(buf)))
+                        }
+                    }
+                    .Cdata => {
+                        if in_member && (capture_coord || !capture_prop.is_empty()) {
+                            let raw = token.content(buf)
+                            let v: Vec<u8> = Vec.with_capacity(raw.len())
+                            v.push_bytes(raw)
+                            let s = std.text.from_utf8(v) catch {
+                                std.Malformed { .. } => fail TerrioError.Format { message: "GML CDATA is not valid UTF-8" }
+                            }
+                            cur_text.push(s)
                         }
                     }
                     .EndTag => {
@@ -505,7 +524,7 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             }
                             if member_depth > 0 { member_depth -= 1 }
                             if member_depth == 0 {
-                                let geom = combine_geometries(std.mem.take(mut feat_geoms))
+                                let geom = combine_geometries(std.mem.take(mut feat_geoms))?
                                 features.push(Feature {
                                     id: .Some(next_fid)
                                     geometry: geom
@@ -611,9 +630,11 @@ priv fn sanitize_xml_name(raw: str) -> str {
 }
 
 /// Serialize a `VectorLayer` to GML 3.2 `FeatureCollection` XML.
+/// Emits `OGC:CRS84` for WGS 84 lon,lat coordinates so GML 3.2 axis order matches `(x/lon, y/lat)`.
 pub fn to_gml_layer(layer: VectorLayer) -> str {
     let srs_attr = if layer.crs_spec is .Some(cs) {
-        let esc = xml_esc_attr_str(cs)
+        let emitted = if is_wgs84_crs(cs) { "OGC:CRS84" } else { cs.clone() }
+        let esc = xml_esc_attr_str(emitted)
         " srsName=\"$esc\""
     } else {
         ""

@@ -83,5 +83,27 @@ test "GeoPackage and MBTiles round-trip plus vector buffer and geometric clip vi
         let rendered = format_mbtiles_info("/gpkg_test/demo.mbtiles", mbt_raw.len(), mbt_info)
         assert rendered.contains("Format:      MBTiles")
         assert rendered.contains("Tiles:       2")
+
+        // GeoPackage with undefined CRS (.None -> srs_id -1) and user attributes named `fid` and `geom`
+        let cp: Map<str, terrio.FieldValue> = Map.new()
+        cp.insert("fid", .Text("user-fid"))
+        cp.insert("geom", .Text("user-geom"))
+        let no_crs = terrio.VectorLayer {
+            name: "archive.v2.gpkg"
+            crs_spec: .None
+            features: [
+                terrio.Feature {
+                    id: .Some(1)
+                    geometry: .Some(.Point(terrio.Point2 { x: 1.0, y: 2.0 }))
+                    properties: cp
+                },
+            ]
+        }
+        let nc_bytes = to_geopackage_bytes(no_crs)?
+        let nc_rt = parse_geopackage_bytes(nc_bytes.view_of(), "archive.v2.gpkg")?
+        assert nc_rt.crs_spec is .None
+        assert nc_rt.name == "archive_v2"
+        assert nc_rt.features[0].properties.get_view("fid") is .Some(fv) && terrio.FieldValue.to_text(fv.to_owned()) == "user-fid"
+        assert nc_rt.features[0].properties.get_view("geom") is .Some(gv) && terrio.FieldValue.to_text(gv.to_owned()) == "user-geom"
     }
 }
