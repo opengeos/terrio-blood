@@ -1,0 +1,725 @@
+// Terrain analysis & DEM derivatives: hillshade, slope, aspect, TRI, TPI,
+// roughness, color-relief, and marching-squares contours.
+
+namespace terrio
+
+/// Options controlling DEM terrain derivative computations (Horn's 3x3 method).
+@derive(Copy, Show)
+pub struct DemOptions {
+    /// Sun azimuth in degrees clockwise from north (default 315).
+    pub azimuth: f64
+    /// Sun altitude in degrees above horizon (default 45).
+    pub altitude: f64
+    /// Vertical exaggeration factor (default 1.0).
+    pub z_factor: f64
+    /// Ratio of vertical units to horizontal units (e.g. 111120 for degrees -> meters; default 1.0).
+    pub scale: f64
+    /// Multidirectional hillshade combining 225, 270, 315, and 360 degree azimuths.
+    pub multidirectional: bool
+    /// Combined shading (slope + oblique hillshade).
+    pub combined: bool
+    /// Compute border pixels by replicating edge values instead of marking nodata.
+    pub compute_edges: bool
+    /// Output slope as percent rise instead of degrees.
+    pub slope_percent: bool
+    /// Output aspect as trigonometric angle (counter-clockwise from east) instead of azimuth.
+    pub aspect_trigonometric: bool
+    /// Return 0.0 for flat areas in aspect instead of -9999.0.
+    pub zero_for_flat: bool
+}
+
+pub fn DemOptions.default() -> DemOptions {
+    DemOptions {
+        azimuth: 315.0
+        altitude: 45.0
+        z_factor: 1.0
+        scale: 1.0
+        multidirectional: false
+        combined: false
+        compute_edges: true
+        slope_percent: false
+        aspect_trigonometric: false
+        zero_for_flat: false
+    }
+}
+
+priv fn dem_is_nd(v: f64, nd: Option<f64>) -> bool {
+    if !std.f64.is_finite(v) {
+        return true
+    }
+    if nd is .Some(n) {
+        if std.f64.is_nan(n) {
+            return std.f64.is_nan(v)
+        }
+        return std.f64.abs(v - n) <= 1e-12
+    }
+    false
+}
+
+priv fn dem_masked(buf: RasterBuffer, idx: u64) -> bool {
+    if buf.mask is .Some(m) {
+        if idx < m.len() {
+            return m[idx] == 0
+        }
+    }
+    false
+}
+
+priv fn dem_valid_at(buf: RasterBuffer, c: u64, r: u64) -> Option<f64> {
+    let idx = r * buf.width + c
+    if idx >= buf.data.len() || dem_masked(buf, idx) {
+        return .None
+    }
+    let v = buf.data[idx]
+    if dem_is_nd(v, buf.nodata) {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Read the 3x3 window around `(c, r)` into `[z00, z01, z02, z10, z11, z12, z20, z21, z22]`.
+/// Returns `.None` if the center is invalid or if edge handling / missing neighbors prevent calculation.
+priv fn dem_window_3x3(buf: RasterBuffer, c: u64, r: u64, compute_edges: bool) -> Option<Vec<f64>> {
+    let center = match dem_valid_at(buf, c, r) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if !compute_edges && (c == 0 || r == 0 || c + 1 >= buf.width || r + 1 >= buf.height) {
+        return .None
+    }
+    let w: Vec<f64> = Vec.with_capacity(9)
+    for dr in -1i64..=1 {
+        let rr_i = r.to_i64() + dr
+        for dc in -1i64..=1 {
+            let cc_i = c.to_i64() + dc
+            if rr_i < 0 || cc_i < 0 || rr_i.to_u64() >= buf.height || cc_i.to_u64() >= buf.width {
+                if !compute_edges {
+                    return .None
+                }
+                let rc = if rr_i < 0 { 0u64 } else if rr_i.to_u64() >= buf.height { buf.height - 1 } else { rr_i.to_u64() }
+                let cc = if cc_i < 0 { 0u64 } else if cc_i.to_u64() >= buf.width { buf.width - 1 } else { cc_i.to_u64() }
+                w.push(dem_valid_at(buf, cc, rc) ?? center)
+            } else {
+                match dem_valid_at(buf, cc_i.to_u64(), rr_i.to_u64()) {
+                    .Some(v) => w.push(v)
+                    .None => {
+                        if !compute_edges {
+                            return .None
+                        }
+                        w.push(center)
+                    }
+                }
+            }
+        }
+    }
+    .Some(w)
+}
+
+priv fn dem_cell_sizes(buf: RasterBuffer, scale: f64) -> (f64, f64) fails { TerrioError } {
+    if scale <= 0.0 || !std.f64.is_finite(scale) {
+        fail TerrioError.InvalidArgument { message: "DEM scale must be finite and positive" }
+    }
+    let dx = std.f64.hypot(buf.transform.a, buf.transform.d) * scale
+    let dy = std.f64.hypot(buf.transform.b, buf.transform.e) * scale
+    if dx <= 0.0 || dy <= 0.0 {
+        fail TerrioError.InvalidArgument { message: "DEM pixel dimensions must be positive" }
+    }
+    (dx, dy)
+}
+
+priv fn dem_output_buffer(src: RasterBuffer, bands: u64, pt: PixelType, nd: Option<f64>, data: Vec<f64>) -> RasterBuffer {
+    RasterBuffer {
+        width: src.width
+        height: src.height
+        band_count: bands
+        pixel_type: pt
+        compression: src.compression
+        is_tiled: src.is_tiled
+        tile_width: src.tile_width
+        tile_length: src.tile_length
+        is_bigtiff: src.is_bigtiff
+        overview_count: 0
+        transform: src.transform
+        crs_spec: src.crs_spec.clone()
+        nodata: nd
+        mask: .None
+        data: data.clone()
+    }
+}
+
+priv fn horn_gradients(w: Vec<f64>, dx: f64, dy: f64, z_factor: f64) -> (f64, f64) {
+    // w layout: 0=NW 1=N 2=NE 3=W 4=C 5=E 6=SW 7=S 8=SE
+    let dz_dx = ((w[2] + 2.0 * w[5] + w[8]) - (w[0] + 2.0 * w[3] + w[6])) * z_factor / (8.0 * dx)
+    let dz_dy = ((w[6] + 2.0 * w[7] + w[8]) - (w[0] + 2.0 * w[1] + w[2])) * z_factor / (8.0 * dy)
+    (dz_dx, dz_dy)
+}
+
+/// Compute shaded relief (hillshade, U8 1..255 with nodata 0) from a single-band DEM.
+pub fn dem_hillshade(buf: RasterBuffer, opts: DemOptions) -> RasterBuffer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "DEM raster is empty" }
+    }
+    let (dx, dy) = dem_cell_sizes(buf, opts.scale)?
+    let n = buf.width * buf.height
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let deg2rad = std.f64.PI / 180.0
+    let zenith = (90.0 - opts.altitude) * deg2rad
+    let cos_z = std.f64.cos(zenith)
+    let sin_z = std.f64.sin(zenith)
+    let az_math = (360.0 - opts.azimuth + 90.0) * deg2rad
+
+    for r in 0u64..buf.height {
+        for c in 0u64..buf.width {
+            let idx = r * buf.width + c
+            if dem_window_3x3(buf, c, r, opts.compute_edges) is .Some(w) {
+                let (dz_dx, dz_dy) = horn_gradients(w, dx, dy, opts.z_factor)
+                let slope_rad = std.f64.atan(std.f64.hypot(dz_dx, dz_dy))
+                let aspect_rad = if dz_dx == 0.0 && dz_dy == 0.0 {
+                    0.0
+                } else {
+                    std.f64.atan2(dz_dy, -dz_dx)
+                }
+                let shade = if opts.multidirectional {
+                    let s225 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos((360.0 - 225.0 + 90.0) * deg2rad - aspect_rad)
+                    let s270 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos((360.0 - 270.0 + 90.0) * deg2rad - aspect_rad)
+                    let s315 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos((360.0 - 315.0 + 90.0) * deg2rad - aspect_rad)
+                    let s360 = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos((360.0 - 360.0 + 90.0) * deg2rad - aspect_rad)
+                    let w225 = std.f64.sin(aspect_rad - 225.0 * deg2rad)
+                    let w270 = std.f64.sin(aspect_rad - 270.0 * deg2rad)
+                    let w315 = std.f64.sin(aspect_rad - 315.0 * deg2rad)
+                    let w360 = std.f64.sin(aspect_rad - 360.0 * deg2rad)
+                    let denom = w225 * w225 + w270 * w270 + w315 * w315 + w360 * w360
+                    if denom > 1e-12 {
+                        (w225 * w225 * std.f64.max(0.0, s225) + w270 * w270 * std.f64.max(0.0, s270) + w315 * w315 * std.f64.max(0.0, s315) + w360 * w360 * std.f64.max(0.0, s360)) / denom
+                    } else {
+                        0.25 * (std.f64.max(0.0, s225) + std.f64.max(0.0, s270) + std.f64.max(0.0, s315) + std.f64.max(0.0, s360))
+                    }
+                } else {
+                    let oblique = cos_z * std.f64.cos(slope_rad) + sin_z * std.f64.sin(slope_rad) * std.f64.cos(az_math - aspect_rad)
+                    if opts.combined {
+                        let oblique_clamped = std.f64.clamp(oblique, 0.0, 1.0)
+                        let slope_shade = 1.0 - slope_rad / (std.f64.PI * 0.5)
+                        0.5 * (oblique_clamped + std.f64.clamp(slope_shade, 0.0, 1.0))
+                    } else {
+                        oblique
+                    }
+                }
+                let byte_val = std.f64.round(std.f64.clamp(shade, 0.0, 1.0) * 254.0) + 1.0
+                out[idx] = byte_val
+            }
+        }
+    }
+    dem_output_buffer(buf, 1, .U8, .Some(0.0), out)
+}
+
+/// Compute terrain slope in degrees or percent rise (F32, nodata -9999).
+pub fn dem_slope(buf: RasterBuffer, opts: DemOptions) -> RasterBuffer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "DEM raster is empty" }
+    }
+    let (dx, dy) = dem_cell_sizes(buf, opts.scale)?
+    let n = buf.width * buf.height
+    let nd = -9999.0
+    let out: Vec<f64> = Vec.filled(n, nd)
+    let rad2deg = 180.0 / std.f64.PI
+    for r in 0u64..buf.height {
+        for c in 0u64..buf.width {
+            let idx = r * buf.width + c
+            if dem_window_3x3(buf, c, r, opts.compute_edges) is .Some(w) {
+                let (dz_dx, dz_dy) = horn_gradients(w, dx, dy, opts.z_factor)
+                let rise_run = std.f64.hypot(dz_dx, dz_dy)
+                out[idx] = if opts.slope_percent {
+                    rise_run * 100.0
+                } else {
+                    std.f64.atan(rise_run) * rad2deg
+                }
+            }
+        }
+    }
+    dem_output_buffer(buf, 1, .F32, .Some(nd), out)
+}
+
+/// Compute terrain aspect in degrees (0..360 azimuth clockwise from north, or trigonometric).
+pub fn dem_aspect(buf: RasterBuffer, opts: DemOptions) -> RasterBuffer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "DEM raster is empty" }
+    }
+    let (dx, dy) = dem_cell_sizes(buf, opts.scale)?
+    let n = buf.width * buf.height
+    let nd = -9999.0
+    let out: Vec<f64> = Vec.filled(n, nd)
+    let rad2deg = 180.0 / std.f64.PI
+    for r in 0u64..buf.height {
+        for c in 0u64..buf.width {
+            let idx = r * buf.width + c
+            if dem_window_3x3(buf, c, r, opts.compute_edges) is .Some(w) {
+                let (dz_dx, dz_dy) = horn_gradients(w, dx, dy, opts.z_factor)
+                if std.f64.abs(dz_dx) < 1e-15 && std.f64.abs(dz_dy) < 1e-15 {
+                    out[idx] = if opts.zero_for_flat { 0.0 } else { nd }
+                } else if opts.aspect_trigonometric {
+                    let ang = std.f64.atan2(dz_dy, -dz_dx) * rad2deg
+                    out[idx] = if ang < 0.0 { ang + 360.0 } else { ang }
+                } else {
+                    let ang = 90.0 - std.f64.atan2(dz_dy, -dz_dx) * rad2deg
+                    let norm = if ang < 0.0 { ang + 360.0 } else if ang >= 360.0 { ang - 360.0 } else { ang }
+                    out[idx] = norm
+                }
+            }
+        }
+    }
+    dem_output_buffer(buf, 1, .F32, .Some(nd), out)
+}
+
+/// Compute Terrain Ruggedness Index (Riley: sqrt of sum of squared differences to 8 neighbors).
+pub fn dem_tri(buf: RasterBuffer, compute_edges: bool = true) -> RasterBuffer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "DEM raster is empty" }
+    }
+    let n = buf.width * buf.height
+    let nd = -9999.0
+    let out: Vec<f64> = Vec.filled(n, nd)
+    for r in 0u64..buf.height {
+        for c in 0u64..buf.width {
+            let idx = r * buf.width + c
+            if dem_window_3x3(buf, c, r, compute_edges) is .Some(w) {
+                let center = w[4]
+                let sq = 0.0
+                for k in 0u64..9 {
+                    if k != 4 {
+                        let d = w[k] - center
+                        sq += d * d
+                    }
+                }
+                out[idx] = std.f64.sqrt(sq)
+            }
+        }
+    }
+    dem_output_buffer(buf, 1, .F32, .Some(nd), out)
+}
+
+/// Compute Topographic Position Index (center elevation minus mean of 8 neighbors).
+pub fn dem_tpi(buf: RasterBuffer, compute_edges: bool = true) -> RasterBuffer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "DEM raster is empty" }
+    }
+    let n = buf.width * buf.height
+    let nd = -9999.0
+    let out: Vec<f64> = Vec.filled(n, nd)
+    for r in 0u64..buf.height {
+        for c in 0u64..buf.width {
+            let idx = r * buf.width + c
+            if dem_window_3x3(buf, c, r, compute_edges) is .Some(w) {
+                let center = w[4]
+                let sum = 0.0
+                for k in 0u64..9 {
+                    if k != 4 {
+                        sum += w[k]
+                    }
+                }
+                out[idx] = center - sum / 8.0
+            }
+        }
+    }
+    dem_output_buffer(buf, 1, .F32, .Some(nd), out)
+}
+
+/// Compute terrain roughness (max minus min elevation within the 3x3 neighborhood).
+pub fn dem_roughness(buf: RasterBuffer, compute_edges: bool = true) -> RasterBuffer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "DEM raster is empty" }
+    }
+    let n = buf.width * buf.height
+    let nd = -9999.0
+    let out: Vec<f64> = Vec.filled(n, nd)
+    for r in 0u64..buf.height {
+        for c in 0u64..buf.width {
+            let idx = r * buf.width + c
+            if dem_window_3x3(buf, c, r, compute_edges) is .Some(w) {
+                let mn = w[0]
+                let mx = w[0]
+                for k in 1u64..9 {
+                    if w[k] < mn { mn = w[k] }
+                    if w[k] > mx { mx = w[k] }
+                }
+                out[idx] = mx - mn
+            }
+        }
+    }
+    dem_output_buffer(buf, 1, .F32, .Some(nd), out)
+}
+
+/// Color-relief ramp stop mapping an elevation value to RGBA (`0..255`).
+@derive(Copy, Show)
+pub struct ColorStop {
+    pub value: f64
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// Matching mode for DEM color-relief classification.
+@derive(Copy, Show, Eq)
+pub enum ColorReliefMode {
+    Interpolate
+    Nearest
+    Exact
+}
+
+/// Parse a GDAL-style color-relief ramp text (`value r g b [a]` per line; `#` comments ignored).
+pub fn parse_color_ramp(text: str) -> (Vec<ColorStop>, Option<(u8, u8, u8, u8)>) fails { TerrioError } {
+    let stops: Vec<ColorStop> = []
+    let nv_color: Option<(u8, u8, u8, u8)> = .None
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        // Split on whitespace or commas
+        let norm = line.replace(",", " ")
+        let parts: Vec<str> = []
+        for tok in norm.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() {
+                parts.push(t.clone())
+            }
+        }
+        if parts.len() < 4 {
+            fail TerrioError.Format { message: "invalid color-relief line (expected `value R G B [A]`): $line" }
+        }
+        let r = std.num.parse_u64(parts[1]) catch {
+            _ => fail TerrioError.Format { message: "invalid red channel `${parts[1]}`" }
+        }
+        let g = std.num.parse_u64(parts[2]) catch {
+            _ => fail TerrioError.Format { message: "invalid green channel `${parts[2]}`" }
+        }
+        let b = std.num.parse_u64(parts[3]) catch {
+            _ => fail TerrioError.Format { message: "invalid blue channel `${parts[3]}`" }
+        }
+        let a: u64 = if parts.len() >= 5 {
+            std.num.parse_u64(parts[4]) catch {
+                _ => fail TerrioError.Format { message: "invalid alpha channel `${parts[4]}`" }
+            }
+        } else {
+            255
+        }
+        if r > 255 || g > 255 || b > 255 || a > 255 {
+            fail TerrioError.InvalidArgument { message: "color channels must be in 0..255" }
+        }
+        let lo = std.text.ascii_lower_str(parts[0])
+        if lo == "nv" || lo == "nodata" {
+            nv_color = .Some((r.to_u8(), g.to_u8(), b.to_u8(), a.to_u8()))
+        } else {
+            let val = std.num.parse_f64(parts[0]) catch {
+                _ => fail TerrioError.Format { message: "invalid elevation value `${parts[0]}`" }
+            }
+            stops.push(ColorStop { value: val, r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a: a.to_u8() })
+        }
+    }
+    if stops.len() == 0 {
+        fail TerrioError.InvalidArgument { message: "color-relief ramp must contain at least one numeric stop" }
+    }
+    // Sort stops ascending by value
+    stops.sort_by { a, b =>
+        if a.value < b.value { .Less } else if a.value > b.value { .Greater } else { .Equal }
+    }
+    (stops, nv_color)
+}
+
+/// Apply a color-relief ramp to a single-band DEM, producing a 3-band RGB or 4-band RGBA U8 raster.
+pub fn dem_color_relief(
+    buf: RasterBuffer,
+    stops: Vec<ColorStop>,
+    mode: ColorReliefMode = .Interpolate,
+    alpha: bool = false,
+    nv_color: Option<(u8, u8, u8, u8)> = .None,
+) -> RasterBuffer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "DEM raster is empty" }
+    }
+    if stops.len() == 0 {
+        fail TerrioError.InvalidArgument { message: "color-relief stops cannot be empty" }
+    }
+    let sorted = stops.clone()
+    sorted.sort_by { a, b =>
+        if a.value < b.value { .Less } else if a.value > b.value { .Greater } else { .Equal }
+    }
+    let n = buf.width * buf.height
+    let out_bands: u64 = if alpha { 4 } else { 3 }
+    let out: Vec<f64> = Vec.filled(n * out_bands, 0.0)
+    let (nv_r, nv_g, nv_b, nv_a) = nv_color ?? (0u8, 0u8, 0u8, 0u8)
+
+    for i in 0u64..n {
+        let v = buf.data[i]
+        let (cr, cg, cb, ca): (u8, u8, u8, u8) = if dem_masked(buf, i) || dem_is_nd(v, buf.nodata) {
+            (nv_r, nv_g, nv_b, nv_a)
+        } else {
+            match mode {
+                .Exact => {
+                    let found: Option<ColorStop> = .None
+                    for st in sorted {
+                        if std.f64.abs(v - st.value) <= 1e-9 {
+                            found = .Some(st)
+                            break
+                        }
+                    }
+                    if found is .Some(st) { (st.r, st.g, st.b, st.a) } else { (nv_r, nv_g, nv_b, nv_a) }
+                }
+                .Nearest => {
+                    let best = sorted[0]
+                    let best_d = std.f64.abs(v - best.value)
+                    for k in 1u64..sorted.len() {
+                        let d = std.f64.abs(v - sorted[k].value)
+                        if d < best_d {
+                            best = sorted[k]
+                            best_d = d
+                        }
+                    }
+                    (best.r, best.g, best.b, best.a)
+                }
+                .Interpolate => {
+                    if v <= sorted[0].value {
+                        let s0 = sorted[0]
+                        (s0.r, s0.g, s0.b, s0.a)
+                    } else if v >= sorted[sorted.len() - 1].value {
+                        let sl = sorted[sorted.len() - 1]
+                        (sl.r, sl.g, sl.b, sl.a)
+                    } else {
+                        let hi: u64 = 1
+                        while hi < sorted.len() && sorted[hi].value < v {
+                            hi += 1
+                        }
+                        let lo_s = sorted[hi - 1]
+                        let hi_s = sorted[hi]
+                        let span = hi_s.value - lo_s.value
+                        let t = if span > 0.0 { (v - lo_s.value) / span } else { 0.0 }
+                        let rr = std.f64.round(std.f64.lerp(lo_s.r.to_f64(), hi_s.r.to_f64(), t)).to_u8()
+                        let gg = std.f64.round(std.f64.lerp(lo_s.g.to_f64(), hi_s.g.to_f64(), t)).to_u8()
+                        let bb = std.f64.round(std.f64.lerp(lo_s.b.to_f64(), hi_s.b.to_f64(), t)).to_u8()
+                        let aa = std.f64.round(std.f64.lerp(lo_s.a.to_f64(), hi_s.a.to_f64(), t)).to_u8()
+                        (rr, gg, bb, aa)
+                    }
+                }
+            }
+        }
+        out[i] = cr.to_f64()
+        out[n + i] = cg.to_f64()
+        out[2 * n + i] = cb.to_f64()
+        if alpha {
+            out[3 * n + i] = ca.to_f64()
+        }
+    }
+    dem_output_buffer(buf, out_bands, .U8, .None, out)
+}
+
+/// Options for marching-squares contour extraction.
+pub struct ContourOptions {
+    /// Contour interval (ignored if `fixed_levels` is non-empty).
+    pub interval: f64
+    /// Base offset for contour levels (default 0.0).
+    pub offset: f64
+    /// Explicit elevation levels to extract (overrides `interval` when non-empty).
+    pub fixed_levels: Vec<f64>
+    /// Output attribute name storing each contour's elevation (default `"elev"`).
+    pub elev_field: str
+}
+
+pub fn ContourOptions.with_interval(interval: f64) -> ContourOptions {
+    ContourOptions {
+        interval
+        offset: 0.0
+        fixed_levels: []
+        elev_field: "elev"
+    }
+}
+
+priv fn interp_edge(p0: Point2, v0: f64, p1: Point2, v1: f64, level: f64) -> Point2 {
+    let denom = v1 - v0
+    let t = if std.f64.abs(denom) < 1e-15 { 0.5 } else { std.f64.clamp((level - v0) / denom, 0.0, 1.0) }
+    Point2 { x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t }
+}
+
+priv fn pts_near(a: Point2, b: Point2) -> bool {
+    std.f64.abs(a.x - b.x) <= 1e-9 && std.f64.abs(a.y - b.y) <= 1e-9
+}
+
+/// Chain unordered contour line segments into maximal polylines.
+priv fn chain_segments(segs: Vec<(Point2, Point2)>) -> Vec<Vec<Point2>> {
+    let used: Vec<bool> = Vec.filled(segs.len(), false)
+    let lines: Vec<Vec<Point2>> = []
+    for i in 0u64..segs.len() {
+        if used[i] {
+            continue
+        }
+        used[i] = true
+        let chain: Vec<Point2> = [segs[i].0, segs[i].1]
+        // Extend forward
+        let grew = true
+        while grew {
+            grew = false
+            let tail = chain[chain.len() - 1]
+            for j in 0u64..segs.len() {
+                if used[j] { continue }
+                if pts_near(tail, segs[j].0) {
+                    used[j] = true
+                    chain.push(segs[j].1)
+                    grew = true
+                    break
+                } else if pts_near(tail, segs[j].1) {
+                    used[j] = true
+                    chain.push(segs[j].0)
+                    grew = true
+                    break
+                }
+            }
+        }
+        // Extend backward
+        let rev: Vec<Point2> = []
+        let k = chain.len()
+        while k > 0 {
+            k -= 1
+            rev.push(chain[k])
+        }
+        grew = true
+        while grew {
+            grew = false
+            let tail = rev[rev.len() - 1]
+            for j in 0u64..segs.len() {
+                if used[j] { continue }
+                if pts_near(tail, segs[j].0) {
+                    used[j] = true
+                    rev.push(segs[j].1)
+                    grew = true
+                    break
+                } else if pts_near(tail, segs[j].1) {
+                    used[j] = true
+                    rev.push(segs[j].0)
+                    grew = true
+                    break
+                }
+            }
+        }
+        // Reverse back to original orientation
+        let ordered: Vec<Point2> = Vec.with_capacity(rev.len())
+        let m = rev.len()
+        while m > 0 {
+            m -= 1
+            ordered.push(rev[m])
+        }
+        lines.push(ordered)
+    }
+    lines
+}
+
+/// Generate elevation contour lines from band 0 of a DEM using marching squares.
+pub fn dem_contours(buf: RasterBuffer, opts: ContourOptions) -> VectorLayer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width < 2 || buf.height < 2 {
+        fail TerrioError.InvalidArgument { message: "DEM must be at least 2x2 for contour generation" }
+    }
+    let levels: Vec<f64> = if opts.fixed_levels.len() > 0 {
+        opts.fixed_levels.clone()
+    } else {
+        if opts.interval <= 0.0 || !std.f64.is_finite(opts.interval) {
+            fail TerrioError.InvalidArgument { message: "contour interval must be positive and finite" }
+        }
+        let st = compute_band_stats(buf, 0)?
+        if st.valid_count == 0 {
+            return VectorLayer { name: "contours", crs_spec: buf.crs_spec.clone(), features: [] }
+        }
+        let k_start = std.f64.ceil((st.min - opts.offset) / opts.interval).to_i64()
+        let k_end = std.f64.floor((st.max - opts.offset) / opts.interval).to_i64()
+        let ls: Vec<f64> = []
+        let k = k_start
+        while k <= k_end && ls.len() < 10_000 {
+            ls.push(opts.offset + k.to_f64() * opts.interval)
+            k += 1
+        }
+        ls
+    }
+
+    let features: Vec<Feature> = []
+    let next_id: i64 = 1
+    let field_name = if opts.elev_field.is_empty() { "elev" } else { opts.elev_field.clone() }
+
+    for level in levels {
+        let segs: Vec<(Point2, Point2)> = []
+        for r in 0u64..(buf.height - 1) {
+            for c in 0u64..(buf.width - 1) {
+                let v00 = match dem_valid_at(buf, c, r) { .Some(v) => v, .None => continue }
+                let v10 = match dem_valid_at(buf, c + 1, r) { .Some(v) => v, .None => continue }
+                let v11 = match dem_valid_at(buf, c + 1, r + 1) { .Some(v) => v, .None => continue }
+                let v01 = match dem_valid_at(buf, c, r + 1) { .Some(v) => v, .None => continue }
+
+                // Bitmask: bit0=TL(v00), bit1=TR(v10), bit2=BR(v11), bit3=BL(v01)
+                let mask: u8 = 0
+                if v00 >= level { mask |= 1 }
+                if v10 >= level { mask |= 2 }
+                if v11 >= level { mask |= 4 }
+                if v01 >= level { mask |= 8 }
+                if mask == 0 || mask == 15 {
+                    continue
+                }
+
+                // Pixel centers in world space
+                let p00 = GeoTransform.pixel_to_world(buf.transform, c.to_f64() + 0.5, r.to_f64() + 0.5)
+                let p10 = GeoTransform.pixel_to_world(buf.transform, (c + 1).to_f64() + 0.5, r.to_f64() + 0.5)
+                let p11 = GeoTransform.pixel_to_world(buf.transform, (c + 1).to_f64() + 0.5, (r + 1).to_f64() + 0.5)
+                let p01 = GeoTransform.pixel_to_world(buf.transform, c.to_f64() + 0.5, (r + 1).to_f64() + 0.5)
+
+                let top = interp_edge(p00, v00, p10, v10, level)
+                let right = interp_edge(p10, v10, p11, v11, level)
+                let bottom = interp_edge(p01, v01, p11, v11, level)
+                let left = interp_edge(p00, v00, p01, v01, level)
+
+                match mask {
+                    1 | 14 => segs.push((left, top))
+                    2 | 13 => segs.push((top, right))
+                    3 | 12 => segs.push((left, right))
+                    4 | 11 => segs.push((right, bottom))
+                    5 => {
+                        let center = 0.25 * (v00 + v10 + v11 + v01)
+                        if center >= level {
+                            segs.push((left, bottom))
+                            segs.push((top, right))
+                        } else {
+                            segs.push((left, top))
+                            segs.push((right, bottom))
+                        }
+                    }
+                    6 | 9 => segs.push((top, bottom))
+                    7 | 8 => segs.push((left, bottom))
+                    10 => {
+                        let center = 0.25 * (v00 + v10 + v11 + v01)
+                        if center >= level {
+                            segs.push((left, top))
+                            segs.push((right, bottom))
+                        } else {
+                            segs.push((left, bottom))
+                            segs.push((top, right))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let chains = chain_segments(segs)
+        for line in chains {
+            if line.len() >= 2 {
+                let props: Map<str, FieldValue> = Map.new()
+                props.insert(field_name.clone(), .Float(level))
+                features.push(Feature {
+                    id: .Some(next_id)
+                    geometry: .Some(.LineString(line.clone()))
+                    properties: props
+                })
+                next_id += 1
+            }
+        }
+    }
+
+    VectorLayer {
+        name: "contours"
+        crs_spec: buf.crs_spec.clone()
+        features
+    }
+}

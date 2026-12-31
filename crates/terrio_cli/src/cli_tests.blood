@@ -258,3 +258,67 @@ test "MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and st
         }
     }
 }
+
+test "Phase 6 CLI commands end-to-end in MemFs" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(move cfg) } {
+        std.sys.Fs.make_dir_all("/p6")?
+        // Build a small 6x6 DEM GeoTIFF in MemFs
+        let w: u64 = 6
+        let h: u64 = 6
+        let data: Vec<f64> = Vec.with_capacity(w * h)
+        for r in 0u64..h {
+            for c in 0u64..w {
+                data.push(100.0 + (c.to_f64() * 10.0) + (r.to_f64() * 5.0))
+            }
+        }
+        let dem = terrio.RasterBuffer {
+            width: w
+            height: h
+            band_count: 1
+            pixel_type: .F32
+            compression: 8
+            is_tiled: false
+            tile_width: 0
+            tile_length: 0
+            is_bigtiff: false
+            overview_count: 0
+            transform: terrio.GeoTransform.north_up(0.0, 60.0, 10.0, 10.0)?
+            crs_spec: .Some("EPSG:3857")
+            nodata: .Some(-9999.0)
+            mask: .None
+            data
+        }
+        terrio.write_geotiff_file("/p6/dem.tif", dem, terrio.GeoTiffWriteOptions.default())?
+        std.sys.write_text("/p6/ramp.txt", "100 0 0 255\n200 255 0 0\n")?
+
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["dem", "hillshade", "/p6/dem.tif", "/p6/hs.tif"]) == 0
+            assert run_args(["dem", "slope", "/p6/dem.tif", "/p6/slope.tif"]) == 0
+            assert run_args(["dem", "aspect", "/p6/dem.tif", "/p6/aspect.tif"]) == 0
+            assert run_args(["dem", "tri", "/p6/dem.tif", "/p6/tri.tif"]) == 0
+            assert run_args(["dem", "tpi", "/p6/dem.tif", "/p6/tpi.tif"]) == 0
+            assert run_args(["dem", "roughness", "/p6/dem.tif", "/p6/rough.tif"]) == 0
+            assert run_args(["dem", "color-relief", "/p6/dem.tif", "/p6/cr.tif", "--color-file", "/p6/ramp.txt"]) == 0
+            assert run_args(["dem", "contours", "/p6/dem.tif", "/p6/contours.fgb", "--interval", "20"]) == 0
+            assert run_args(["calc", "--expr", "A * 2 + 1", "-A", "/p6/dem.tif", "-o", "/p6/calc.tif"]) == 0
+            assert run_args(["footprint", "/p6/dem.tif", "/p6/fp.fgb"]) == 0
+            assert run_args(["pixel-info", "/p6/dem.tif", "--col", "1", "--row", "1"]) == 0
+            assert run_args(["compare", "/p6/dem.tif", "/p6/dem.tif"]) == 0
+            assert run_args(["rasterize", "/p6/fp.fgb", "/p6/rast.tif", "--width", "6", "--height", "6", "--burn", "5"]) == 0
+            assert run_args(["polygonize", "/p6/rast.tif", "/p6/poly.fgb"]) == 0
+            assert run_args(["fill-nodata", "/p6/dem.tif", "/p6/filled.tif"]) == 0
+            assert run_args(["sieve", "/p6/rast.tif", "/p6/sieved.tif", "--threshold", "2"]) == 0
+            assert run_args(["proximity", "/p6/rast.tif", "/p6/prox.tif"]) == 0
+            assert run_args(["viewshed", "/p6/dem.tif", "/p6/vs.tif", "--ox", "5", "--oy", "55"]) == 0
+            assert run_args(["enhance", "/p6/dem.tif", "/p6/enh.tif", "--method", "minmax"]) == 0
+            assert run_args(["raster-retile", "/p6/dem.tif", "/p6/retile", "--tile-width", "3", "--tile-height", "3"]) == 0
+            assert run_args(["raster-tile", "/p6/dem.tif", "/p6/xyz", "--zoom", "0", "--tile-size", "16"]) == 0
+            assert run_args(["tile-index", "/p6/dem.tif", "/p6/hs.tif", "-o", "/p6/idx.fgb"]) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Result: EQUAL")
+            assert out.contains("Retiled into 4 tiles")
+            assert out.contains("Wrote tile index with 2 footprints")
+        }
+    }
+}

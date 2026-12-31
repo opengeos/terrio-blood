@@ -1,0 +1,1813 @@
+// Advanced raster analysis & processing:
+// rasterize, polygonize, exact valid-data footprint (with holes), pixel-info,
+// compare, fill-nodata, sieve, proximity (exact Euclidean EDT), viewshed,
+// weighted Brovey pansharpen, radiometric enhance, raster-tile / retile, and tile-index.
+
+namespace terrio
+
+priv fn ra_is_nd(v: f64, nd: Option<f64>) -> bool {
+    if !std.f64.is_finite(v) { return true }
+    if nd is .Some(n) {
+        if std.f64.is_nan(n) { return std.f64.is_nan(v) }
+        return std.f64.abs(v - n) <= 1e-12
+    }
+    false
+}
+
+priv fn ra_masked(buf: RasterBuffer, idx: u64) -> bool {
+    if buf.mask is .Some(m) {
+        if idx < m.len() { return m[idx] == 0 }
+    }
+    false
+}
+
+priv fn ra_is_valid(buf: RasterBuffer, band: u64, idx: u64) -> bool {
+    let n = buf.width * buf.height
+    if idx >= n || band >= buf.band_count || ra_masked(buf, idx) {
+        return false
+    }
+    !ra_is_nd(buf.data[band * n + idx], buf.nodata)
+}
+
+// ============================================================================
+// 1. Rasterize (burn vector geometries into a raster grid)
+// ============================================================================
+
+/// Options for burning a `VectorLayer` into a `RasterBuffer`.
+pub struct RasterizeOptions {
+    pub width: u64
+    pub height: u64
+    pub bounds: Option<Bounds2>
+    pub burn_value: f64
+    /// Optional feature attribute name whose numeric value overrides `burn_value`.
+    pub attribute: Option<str>
+    pub init_value: f64
+    pub nodata: Option<f64>
+    pub pixel_type: PixelType
+    /// If true, burn every pixel touched by a geometry edge, not only pixel centers.
+    pub all_touched: bool
+}
+
+pub fn RasterizeOptions.default(width: u64, height: u64) -> RasterizeOptions {
+    RasterizeOptions {
+        width
+        height
+        bounds: .None
+        burn_value: 1.0
+        attribute: .None
+        init_value: 0.0
+        nodata: .Some(0.0)
+        pixel_type: .F32
+        all_touched: false
+    }
+}
+
+priv fn burn_pixel(mut data: Vec<f64>, w: u64, h: u64, c: i64, r: i64, val: f64) {
+    if c >= 0 && r >= 0 && c.to_u64() < w && r.to_u64() < h {
+        data[r.to_u64() * w + c.to_u64()] = val
+    }
+}
+
+priv fn burn_segment(mut data: Vec<f64>, w: u64, h: u64, gt: GeoTransform, a: Point2, b: Point2, val: f64) fails { TerrioError } {
+    let pa = GeoTransform.world_to_pixel(gt, a.x, a.y)?
+    let pb = GeoTransform.world_to_pixel(gt, b.x, b.y)?
+    let dx = pb.x - pa.x
+    let dy = pb.y - pa.y
+    let steps = std.f64.ceil(std.f64.max(std.f64.abs(dx), std.f64.abs(dy)) * 2.0).to_u64()
+    if steps == 0 {
+        burn_pixel(mut data, w, h, std.f64.floor(pa.x).to_i64(), std.f64.floor(pa.y).to_i64(), val)
+        return
+    }
+    let sf = steps.to_f64()
+    for s in 0u64..=steps {
+        let t = s.to_f64() / sf
+        let px = pa.x + dx * t
+        let py = pa.y + dy * t
+        burn_pixel(mut data, w, h, std.f64.floor(px).to_i64(), std.f64.floor(py).to_i64(), val)
+    }
+}
+
+priv fn point_in_ring_2d(p: Point2, ring: Vec<Point2>) -> bool {
+    if ring.len() < 3 { return false }
+    let inside = false
+    let n = ring.len()
+    let j = n - 1
+    for i in 0u64..n {
+        let pi = ring[i]
+        let pj = ring[j]
+        let crosses = (pi.y > p.y) != (pj.y > p.y)
+        if crosses {
+            let x_int = (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y) + pi.x
+            if p.x < x_int {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}
+
+priv fn point_in_polygon_rings(p: Point2, rings: Vec<Vec<Point2>>) -> bool {
+    if rings.len() == 0 { return false }
+    if !point_in_ring_2d(p, rings[0]) { return false }
+    for h in 1u64..rings.len() {
+        if point_in_ring_2d(p, rings[h]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn burn_polygon_rings(
+    mut data: Vec<f64>,
+    w: u64,
+    h: u64,
+    gt: GeoTransform,
+    rings: Vec<Vec<Point2>>,
+    val: f64,
+    all_touched: bool,
+) fails { TerrioError } {
+    if rings.len() == 0 { return }
+    // Compute pixel bounding box for fast scan
+    let gb = match Geometry.bounds(.Polygon(rings.clone())) {
+        .Some(b) => b
+        .None => return
+    }
+    let p0 = GeoTransform.world_to_pixel(gt, gb.min_x, gb.max_y)?
+    let p1 = GeoTransform.world_to_pixel(gt, gb.max_x, gb.min_y)?
+    let c0 = std.f64.clamp(std.f64.floor(std.f64.min(p0.x, p1.x)), 0.0, w.to_f64()).to_u64()
+    let c1 = std.f64.clamp(std.f64.ceil(std.f64.max(p0.x, p1.x)), 0.0, w.to_f64()).to_u64()
+    let r0 = std.f64.clamp(std.f64.floor(std.f64.min(p0.y, p1.y)), 0.0, h.to_f64()).to_u64()
+    let r1 = std.f64.clamp(std.f64.ceil(std.f64.max(p0.y, p1.y)), 0.0, h.to_f64()).to_u64()
+
+    for r in r0..r1 {
+        for c in c0..c1 {
+            let wp = GeoTransform.pixel_to_world(gt, c.to_f64() + 0.5, r.to_f64() + 0.5)
+            if point_in_polygon_rings(wp, rings) {
+                data[r * w + c] = val
+            }
+        }
+    }
+    if all_touched {
+        for ring in rings {
+            if ring.len() >= 2 {
+                for i in 1u64..ring.len() {
+                    burn_segment(mut data, w, h, gt, ring[i - 1], ring[i], val)?
+                }
+            }
+        }
+    }
+}
+
+priv fn burn_geometry(
+    mut data: Vec<f64>,
+    w: u64,
+    h: u64,
+    gt: GeoTransform,
+    g: Geometry,
+    val: f64,
+    all_touched: bool,
+) fails { TerrioError } {
+    match g {
+        .Point(p) => {
+            let pp = GeoTransform.world_to_pixel(gt, p.x, p.y)?
+            burn_pixel(mut data, w, h, std.f64.floor(pp.x).to_i64(), std.f64.floor(pp.y).to_i64(), val)
+        }
+        .MultiPoint(pts) => {
+            for p in pts {
+                let pp = GeoTransform.world_to_pixel(gt, p.x, p.y)?
+                burn_pixel(mut data, w, h, std.f64.floor(pp.x).to_i64(), std.f64.floor(pp.y).to_i64(), val)
+            }
+        }
+        .LineString(pts) => {
+            if pts.len() == 1 {
+                let pp = GeoTransform.world_to_pixel(gt, pts[0].x, pts[0].y)?
+                burn_pixel(mut data, w, h, std.f64.floor(pp.x).to_i64(), std.f64.floor(pp.y).to_i64(), val)
+            } else {
+                for i in 1u64..pts.len() {
+                    burn_segment(mut data, w, h, gt, pts[i - 1], pts[i], val)?
+                }
+            }
+        }
+        .MultiLineString(lines) => {
+            for l in lines {
+                for i in 1u64..l.len() {
+                    burn_segment(mut data, w, h, gt, l[i - 1], l[i], val)?
+                }
+            }
+        }
+        .Polygon(rings) => {
+            burn_polygon_rings(mut data, w, h, gt, rings, val, all_touched)?
+        }
+        .MultiPolygon(polys) => {
+            for rings in polys {
+                burn_polygon_rings(mut data, w, h, gt, rings, val, all_touched)?
+            }
+        }
+        .GeometryCollection(children) => {
+            for child in children {
+                burn_geometry(mut data, w, h, gt, child, val, all_touched)?
+            }
+        }
+    }
+}
+
+priv fn feature_burn_value(feat: Feature, opts: RasterizeOptions) -> f64 {
+    if opts.attribute is .Some(attr) {
+        if feat.properties.lookup(attr) is .Some(fv) {
+            return match fv {
+                .Int(n) => n.to_f64()
+                .Float(f) => f
+                .Bool(b) => if b { 1.0 } else { 0.0 }
+                .Text(t) => (try std.num.parse_f64(t)).ok() ?? opts.burn_value
+                .Null => opts.burn_value
+            }
+        }
+    }
+    opts.burn_value
+}
+
+/// Burn a `VectorLayer` into a newly allocated single-band `RasterBuffer`.
+pub fn rasterize_layer(layer: VectorLayer, opts: RasterizeOptions) -> RasterBuffer fails { TerrioError } {
+    if opts.width == 0 || opts.height == 0 {
+        fail TerrioError.InvalidArgument { message: "rasterize width and height must be positive" }
+    }
+    let b = match opts.bounds {
+        .Some(bb) => bb
+        .None => match VectorLayer.bounds(layer) {
+            .Some(lb) => lb
+            .None => fail TerrioError.InvalidArgument { message: "cannot infer bounds from empty vector layer; supply --bounds" }
+        }
+    }
+    let bw = Bounds2.width(b)
+    let bh = Bounds2.height(b)
+    if bw <= 0.0 || bh <= 0.0 {
+        fail TerrioError.InvalidArgument { message: "rasterize bounds must have positive width and height" }
+    }
+    let gt = GeoTransform.north_up(b.min_x, b.max_y, bw / opts.width.to_f64(), bh / opts.height.to_f64())?
+    let data: Vec<f64> = Vec.filled(opts.width * opts.height, opts.init_value)
+    for feat in layer.features {
+        if feat.geometry is .Some(g) {
+            let val = feature_burn_value(feat, opts)
+            burn_geometry(mut data, opts.width, opts.height, gt, g, val, opts.all_touched)?
+        }
+    }
+    RasterBuffer {
+        width: opts.width
+        height: opts.height
+        band_count: 1
+        pixel_type: opts.pixel_type
+        compression: 8
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: gt
+        crs_spec: layer.crs_spec.clone()
+        nodata: opts.nodata
+        mask: .None
+        data
+    }
+}
+
+// ============================================================================
+// 2. Polygonize & Exact Valid-Data Footprint (with holes)
+// ============================================================================
+
+/// Options for converting connected raster pixel regions into vector polygons.
+pub struct PolygonizeOptions {
+    /// Use 8-connectivity instead of 4-connectivity when grouping pixels.
+    pub connectedness_8: bool
+    /// Output attribute field name storing the region's pixel value (default `"DN"`).
+    pub field_name: str
+    /// If true, skip pixels equal to 0 in addition to nodata/masked pixels.
+    pub ignore_zero: bool
+}
+
+pub fn PolygonizeOptions.default() -> PolygonizeOptions {
+    PolygonizeOptions {
+        connectedness_8: false
+        field_name: "DN"
+        ignore_zero: false
+    }
+}
+
+priv fn pack_grid_pt(x: u64, y: u64) -> u64 {
+    (y << 32) | (x & 0xFFFF_FFFF)
+}
+
+priv fn ring_signed_area_grid(ring: Vec<(u64, u64)>) -> i64 {
+    if ring.len() < 3 { return 0 }
+    let sum: i64 = 0
+    let n = ring.len()
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        sum += a.0.to_i64() * b.1.to_i64() - b.0.to_i64() * a.1.to_i64()
+    }
+    sum
+}
+
+/// Trace all boundary loops (outer rings and holes) of a set of raster pixels marked with `target_label`.
+priv fn trace_label_polygons(
+    labels: Vec<u64>,
+    w: u64,
+    h: u64,
+    target_label: u64,
+    min_c: u64,
+    max_c: u64,
+    min_r: u64,
+    max_r: u64,
+    gt: GeoTransform,
+) -> Vec<Vec<Vec<Point2>>> {
+    // Emit directed boundary edges around every pixel belonging to `target_label`.
+    // In pixel grid coordinates (col right, row down):
+    //   Top edge:    (c, r) -> (c+1, r)       if top neighbor != target
+    //   Right edge:  (c+1, r) -> (c+1, r+1)   if right neighbor != target
+    //   Bottom edge: (c+1, r+1) -> (c, r+1)   if bottom neighbor != target
+    //   Left edge:   (c, r+1) -> (c, r)       if left neighbor != target
+    // With this orientation, outer rings have positive area in pixel coords (CW in world if e < 0)
+    // and holes have negative area in pixel coords.
+    let edges_from: Vec<(u64, u64)> = []
+    let edges_to: Vec<(u64, u64)> = []
+    let adj: Map<u64, Vec<u64>> = Map.new()
+
+    for r in min_r..=max_r {
+        for c in min_c..=max_c {
+            if labels[r * w + c] != target_label { continue }
+            let top_diff = r == 0 || labels[(r - 1) * w + c] != target_label
+            let right_diff = c + 1 >= w || labels[r * w + (c + 1)] != target_label
+            let bot_diff = r + 1 >= h || labels[(r + 1) * w + c] != target_label
+            let left_diff = c == 0 || labels[r * w + (c - 1)] != target_label
+
+            if top_diff {
+                let e_idx = edges_from.len()
+                edges_from.push((c, r))
+                edges_to.push((c + 1, r))
+                let k = pack_grid_pt(c, r)
+                let lst = adj.lookup(k) ?? []
+                lst.push(e_idx)
+                adj.insert(k, lst)
+            }
+            if right_diff {
+                let e_idx = edges_from.len()
+                edges_from.push((c + 1, r))
+                edges_to.push((c + 1, r + 1))
+                let k = pack_grid_pt(c + 1, r)
+                let lst = adj.lookup(k) ?? []
+                lst.push(e_idx)
+                adj.insert(k, lst)
+            }
+            if bot_diff {
+                let e_idx = edges_from.len()
+                edges_from.push((c + 1, r + 1))
+                edges_to.push((c, r + 1))
+                let k = pack_grid_pt(c + 1, r + 1)
+                let lst = adj.lookup(k) ?? []
+                lst.push(e_idx)
+                adj.insert(k, lst)
+            }
+            if left_diff {
+                let e_idx = edges_from.len()
+                edges_from.push((c, r + 1))
+                edges_to.push((c, r))
+                let k = pack_grid_pt(c, r + 1)
+                let lst = adj.lookup(k) ?? []
+                lst.push(e_idx)
+                adj.insert(k, lst)
+            }
+        }
+    }
+
+    let used: Vec<bool> = Vec.filled(edges_from.len(), false)
+    let outers: Vec<Vec<Point2>> = []
+    let holes: Vec<Vec<Point2>> = []
+
+    for start_e in 0u64..edges_from.len() {
+        if used[start_e] { continue }
+        let ring_g: Vec<(u64, u64)> = []
+        let cur_e = start_e
+        let start_pt = edges_from[start_e]
+        let guard: u64 = 0
+        while guard <= edges_from.len() {
+            guard += 1
+            used[cur_e] = true
+            let p_from = edges_from[cur_e]
+            let p_to = edges_to[cur_e]
+            ring_g.push(p_from)
+            if p_to.0 == start_pt.0 && p_to.1 == start_pt.1 {
+                break
+            }
+            let next_key = pack_grid_pt(p_to.0, p_to.1)
+            let cands = adj.lookup(next_key) ?? []
+            // Prefer right-most turn on saddle vertices to keep loops non-crossing
+            let dx_in = p_to.0.to_i64() - p_from.0.to_i64()
+            let dy_in = p_to.1.to_i64() - p_from.1.to_i64()
+            let best_e: Option<u64> = .None
+            let best_rank: i64 = 99
+            for ce in cands {
+                if used[ce] { continue }
+                let nt = edges_to[ce]
+                let dx_out = nt.0.to_i64() - p_to.0.to_i64()
+                let dy_out = nt.1.to_i64() - p_to.1.to_i64()
+                // Cross product in pixel coords (y down): >0 is right turn, 0 straight, <0 left turn
+                let cross = dx_in * dy_out - dy_in * dx_out
+                let rank: i64 = if cross > 0 { 0 } else if cross == 0 { 1 } else { 2 }
+                if rank < best_rank {
+                    best_rank = rank
+                    best_e = .Some(ce)
+                }
+            }
+            if best_e is .Some(ne) {
+                cur_e = ne
+            } else {
+                break
+            }
+        }
+        if ring_g.len() < 4 { continue }
+        // Simplify collinear vertices on axis-aligned pixel boundary
+        let simp: Vec<(u64, u64)> = []
+        let m = ring_g.len()
+        for i in 0u64..m {
+            let prev = ring_g[(i + m - 1) % m]
+            let curr = ring_g[i]
+            let next = ring_g[(i + 1) % m]
+            let same_x = prev.0 == curr.0 && curr.0 == next.0
+            let same_y = prev.1 == curr.1 && curr.1 == next.1
+            if !same_x && !same_y {
+                simp.push(curr)
+            }
+        }
+        if simp.len() < 3 { continue }
+        let area_g = ring_signed_area_grid(simp)
+        let world_ring: Vec<Point2> = Vec.with_capacity(simp.len() + 1)
+        for gp in simp {
+            world_ring.push(GeoTransform.pixel_to_world(gt, gp.0.to_f64(), gp.1.to_f64()))
+        }
+        world_ring.push(world_ring[0])
+        if area_g > 0 {
+            outers.push(world_ring)
+        } else if area_g < 0 {
+            holes.push(world_ring)
+        }
+    }
+
+    // Assign each hole to the smallest outer ring containing its first vertex
+    let polys: Vec<Vec<Vec<Point2>>> = Vec.with_capacity(outers.len())
+    for o in outers {
+        polys.push([o.clone()])
+    }
+    for hole in holes {
+        if hole.len() == 0 { continue }
+        let probe = hole[0]
+        let best_outer: Option<u64> = .None
+        for oi in 0u64..polys.len() {
+            if point_in_ring_2d(probe, polys[oi][0]) {
+                best_outer = .Some(oi)
+                break
+            }
+        }
+        if best_outer is .Some(oi) {
+            polys[oi].push(hole.clone())
+        }
+    }
+    polys
+}
+
+/// Convert connected equal-value pixel regions in `band` to vector polygons.
+pub fn polygonize_raster(buf: RasterBuffer, band: u64, opts: PolygonizeOptions) -> VectorLayer fails { TerrioError } {
+    if band >= buf.band_count || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "invalid band or empty raster for polygonize" }
+    }
+    let w = buf.width
+    let h = buf.height
+    let n = w * h
+    let off = band * n
+    let labels: Vec<u64> = Vec.filled(n, 0)
+    let next_label: u64 = 1
+    let features: Vec<Feature> = []
+    let field_name = if opts.field_name.is_empty() { "DN" } else { opts.field_name.clone() }
+    let feat_id: i64 = 1
+
+    let queue: Vec<u64> = []
+    for r0 in 0u64..h {
+        for c0 in 0u64..w {
+            let start_idx = r0 * w + c0
+            if labels[start_idx] != 0 || !ra_is_valid(buf, band, start_idx) {
+                continue
+            }
+            let raw_v = buf.data[off + start_idx]
+            let qv = std.f64.round(raw_v).to_i64()
+            if opts.ignore_zero && qv == 0 {
+                continue
+            }
+            let lbl = next_label
+            next_label += 1
+            labels[start_idx] = lbl
+            queue.clear()
+            queue.push(start_idx)
+            let head: u64 = 0
+            let min_c = c0
+            let max_c = c0
+            let min_r = r0
+            let max_r = r0
+
+            while head < queue.len() {
+                let cur = queue[head]
+                head += 1
+                let cr = cur / w
+                let cc = cur % w
+                if cc < min_c { min_c = cc }
+                if cc > max_c { max_c = cc }
+                if cr < min_r { min_r = cr }
+                if cr > max_r { max_r = cr }
+
+                let dr_lo: i64 = -1
+                let dr_hi: i64 = 1
+                for dr in dr_lo..=dr_hi {
+                    for dc in -1i64..=1 {
+                        if dr == 0 && dc == 0 { continue }
+                        if !opts.connectedness_8 && dr != 0 && dc != 0 { continue }
+                        let nr_i = cr.to_i64() + dr
+                        let nc_i = cc.to_i64() + dc
+                        if nr_i < 0 || nc_i < 0 || nr_i.to_u64() >= h || nc_i.to_u64() >= w {
+                            continue
+                        }
+                        let nidx = nr_i.to_u64() * w + nc_i.to_u64()
+                        if labels[nidx] == 0 && ra_is_valid(buf, band, nidx) {
+                            let nv = std.f64.round(buf.data[off + nidx]).to_i64()
+                            if nv == qv {
+                                labels[nidx] = lbl
+                                queue.push(nidx)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let polys = trace_label_polygons(labels, w, h, lbl, min_c, max_c, min_r, max_r, buf.transform)
+            if polys.len() > 0 {
+                let geom: Geometry = if polys.len() == 1 {
+                    .Polygon(polys[0].clone())
+                } else {
+                    .MultiPolygon(polys)
+                }
+                let props: Map<str, FieldValue> = Map.new()
+                props.insert(field_name.clone(), .Int(qv))
+                features.push(Feature { id: .Some(feat_id), geometry: .Some(geom), properties: props })
+                feat_id += 1
+            }
+        }
+    }
+
+    VectorLayer {
+        name: "polygonize"
+        crs_spec: buf.crs_spec.clone()
+        features
+    }
+}
+
+/// Options for computing a raster's valid-data footprint.
+@derive(Copy, Show)
+pub struct FootprintOptions {
+    /// If true, return the convex hull of all valid pixels instead of the exact polygon with holes.
+    pub convex_hull: bool
+}
+
+priv fn cross_2d(o: Point2, a: Point2, b: Point2) -> f64 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+priv fn convex_hull_ring(pts: Vec<Point2>) -> Vec<Point2> {
+    if pts.len() < 3 { return pts.clone() }
+    let sorted = pts.clone()
+    sorted.sort_by { a, b =>
+        if a.x < b.x { .Less } else if a.x > b.x { .Greater }
+        else if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal }
+    }
+    let lower: Vec<Point2> = []
+    for p in sorted {
+        while lower.len() >= 2 && cross_2d(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            let _ = lower.pop() catch { NotFound => break }
+        }
+        lower.push(p)
+    }
+    let upper: Vec<Point2> = []
+    let k = sorted.len()
+    while k > 0 {
+        k -= 1
+        let p = sorted[k]
+        while upper.len() >= 2 && cross_2d(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            let _ = upper.pop() catch { NotFound => break }
+        }
+        upper.push(p)
+    }
+    let _ = lower.pop() catch { NotFound => Point2 { x: 0.0, y: 0.0 } }
+    let _ = upper.pop() catch { NotFound => Point2 { x: 0.0, y: 0.0 } }
+    for p in upper {
+        lower.push(p)
+    }
+    if lower.len() > 0 {
+        lower.push(lower[0])
+    }
+    lower
+}
+
+/// Extract the exact valid-data footprint polygon(s) (preserving interior nodata holes) of a raster.
+pub fn raster_footprint(buf: RasterBuffer, opts: FootprintOptions = FootprintOptions { convex_hull: false }) -> VectorLayer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "raster is empty" }
+    }
+    let w = buf.width
+    let h = buf.height
+    let n = w * h
+    let mask_buf: Vec<u64> = Vec.filled(n, 0)
+    let valid_any = false
+    let min_c = w
+    let max_c: u64 = 0
+    let min_r = h
+    let max_r: u64 = 0
+    for r in 0u64..h {
+        for c in 0u64..w {
+            let idx = r * w + c
+            // A pixel is valid if any band is valid and not masked
+            let ok = for b in 0u64..buf.band_count {
+                if ra_is_valid(buf, b, idx) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if ok {
+                mask_buf[idx] = 1
+                valid_any = true
+                if c < min_c { min_c = c }
+                if c > max_c { max_c = c }
+                if r < min_r { min_r = r }
+                if r > max_r { max_r = r }
+            }
+        }
+    }
+    if !valid_any {
+        return VectorLayer { name: "footprint", crs_spec: buf.crs_spec.clone(), features: [] }
+    }
+    let polys = trace_label_polygons(mask_buf, w, h, 1, min_c, max_c, min_r, max_r, buf.transform)
+    let geom: Geometry = if opts.convex_hull {
+        let all_pts: Vec<Point2> = []
+        for poly in polys {
+            if poly.len() > 0 {
+                for p in poly[0] {
+                    all_pts.push(p)
+                }
+            }
+        }
+        .Polygon([convex_hull_ring(all_pts)])
+    } else if polys.len() == 1 {
+        .Polygon(polys[0].clone())
+    } else {
+        .MultiPolygon(polys)
+    }
+    let props: Map<str, FieldValue> = Map.new()
+    props.insert("valid_pixels", .Int(0))
+    let cnt: i64 = 0
+    for v in mask_buf {
+        if v == 1 { cnt += 1 }
+    }
+    props.insert("valid_pixels", .Int(cnt))
+    VectorLayer {
+        name: "footprint"
+        crs_spec: buf.crs_spec.clone()
+        features: [Feature { id: .Some(1), geometry: .Some(geom), properties: props }]
+    }
+}
+
+// ============================================================================
+// 3. Pixel-Info (point / pixel sampling) and Raster Compare (diff)
+// ============================================================================
+
+/// Sampled pixel values across all bands at one pixel/world location.
+pub struct PixelSample {
+    pub col: u64
+    pub row: u64
+    pub x: f64
+    pub y: f64
+    pub values: Vec<Option<f64>>
+}
+
+/// Sample all bands of `buf` at integer pixel coordinates `(col, row)`.
+pub fn sample_pixel_at_col_row(buf: RasterBuffer, col: u64, row: u64) -> PixelSample fails { TerrioError } {
+    if col >= buf.width || row >= buf.height {
+        fail TerrioError.InvalidArgument { message: "pixel ($col, $row) out of bounds (${buf.width}x${buf.height})" }
+    }
+    let wp = GeoTransform.pixel_to_world(buf.transform, col.to_f64() + 0.5, row.to_f64() + 0.5)
+    let n = buf.width * buf.height
+    let idx = row * buf.width + col
+    let vals: Vec<Option<f64>> = Vec.with_capacity(buf.band_count)
+    for b in 0u64..buf.band_count {
+        if ra_is_valid(buf, b, idx) {
+            vals.push(.Some(buf.data[b * n + idx]))
+        } else {
+            vals.push(.None)
+        }
+    }
+    PixelSample { col, row, x: wp.x, y: wp.y, values: vals }
+}
+
+/// Sample all bands of `buf` at world coordinates `(x, y)`.
+pub fn sample_pixel_at_xy(buf: RasterBuffer, x: f64, y: f64) -> PixelSample fails { TerrioError } {
+    let pp = GeoTransform.world_to_pixel(buf.transform, x, y)?
+    let ci = std.f64.floor(pp.x).to_i64()
+    let ri = std.f64.floor(pp.y).to_i64()
+    if ci < 0 || ri < 0 || ci.to_u64() >= buf.width || ri.to_u64() >= buf.height {
+        fail TerrioError.InvalidArgument { message: "coordinate ($x, $y) lies outside raster bounds" }
+    }
+    let s = sample_pixel_at_col_row(buf, ci.to_u64(), ri.to_u64())?
+    PixelSample { x, y, ..s }
+}
+
+/// Per-band numerical difference metrics from `compare_rasters`.
+@derive(Copy, Show)
+pub struct BandDiff {
+    pub band: u64
+    pub max_abs_diff: f64
+    pub mae: f64
+    pub rmse: f64
+    pub changed_pixels: u64
+    pub nodata_mismatch: u64
+    pub compared_pixels: u64
+}
+
+/// Full comparison report between two rasters.
+pub struct RasterCompareReport {
+    pub equal: bool
+    pub same_dimensions: bool
+    pub same_bands: bool
+    pub same_crs: bool
+    pub same_transform: bool
+    pub band_diffs: Vec<BandDiff>
+    pub notes: Vec<str>
+}
+
+/// Compare two rasters (`a` vs `b`) with absolute `tolerance` and optionally emit a per-pixel diff raster (`a - b`).
+pub fn compare_rasters(
+    a: RasterBuffer,
+    b: RasterBuffer,
+    tolerance: f64 = 1e-9,
+    emit_diff: bool = false,
+) -> (RasterCompareReport, Option<RasterBuffer>) {
+    let notes: Vec<str> = []
+    let same_dims = a.width == b.width && a.height == b.height
+    let same_bands = a.band_count == b.band_count
+    let same_crs = a.crs_spec == b.crs_spec
+    let gt_tol = 1e-9
+    let same_gt = std.f64.abs(a.transform.c - b.transform.c) <= gt_tol
+        && std.f64.abs(a.transform.a - b.transform.a) <= gt_tol
+        && std.f64.abs(a.transform.b - b.transform.b) <= gt_tol
+        && std.f64.abs(a.transform.f - b.transform.f) <= gt_tol
+        && std.f64.abs(a.transform.d - b.transform.d) <= gt_tol
+        && std.f64.abs(a.transform.e - b.transform.e) <= gt_tol
+
+    if !same_dims {
+        notes.push("dimensions differ: ${a.width}x${a.height} vs ${b.width}x${b.height}")
+    }
+    if !same_bands {
+        notes.push("band counts differ: ${a.band_count} vs ${b.band_count}")
+    }
+    if !same_crs {
+        let ca = a.crs_spec ?? "(none)"
+        let cb = b.crs_spec ?? "(none)"
+        notes.push("CRS differs: $ca vs $cb")
+    }
+    if !same_gt {
+        notes.push("geotransforms differ")
+    }
+
+    let diffs: Vec<BandDiff> = []
+    let all_within_tol = same_dims && same_bands && same_crs && same_gt
+    let diff_buf: Option<RasterBuffer> = .None
+
+    if same_dims && a.band_count > 0 && b.band_count > 0 {
+        let common_bands = if a.band_count < b.band_count { a.band_count } else { b.band_count }
+        let n = a.width * a.height
+        let diff_data: Vec<f64> = if emit_diff { Vec.filled(n * common_bands, -9999.0) } else { [] }
+        for bi in 0u64..common_bands {
+            let max_abs = 0.0
+            let sum_abs = 0.0
+            let sum_sq = 0.0
+            let changed: u64 = 0
+            let nd_mis: u64 = 0
+            let comp: u64 = 0
+            for px in 0u64..n {
+                let va_ok = ra_is_valid(a, bi, px)
+                let vb_ok = ra_is_valid(b, bi, px)
+                if va_ok != vb_ok {
+                    nd_mis += 1
+                    all_within_tol = false
+                } else if va_ok && vb_ok {
+                    let d = a.data[bi * n + px] - b.data[bi * n + px]
+                    let ad = std.f64.abs(d)
+                    if ad > max_abs { max_abs = ad }
+                    sum_abs += ad
+                    sum_sq += d * d
+                    comp += 1
+                    if ad > tolerance {
+                        changed += 1
+                        all_within_tol = false
+                    }
+                    if emit_diff {
+                        diff_data[bi * n + px] = d
+                    }
+                }
+            }
+            let mae = if comp > 0 { sum_abs / comp.to_f64() } else { 0.0 }
+            let rmse = if comp > 0 { std.f64.sqrt(sum_sq / comp.to_f64()) } else { 0.0 }
+            diffs.push(BandDiff {
+                band: bi
+                max_abs_diff: max_abs
+                mae
+                rmse
+                changed_pixels: changed
+                nodata_mismatch: nd_mis
+                compared_pixels: comp
+            })
+        }
+        if emit_diff {
+            diff_buf = .Some(RasterBuffer {
+                width: a.width
+                height: a.height
+                band_count: common_bands
+                pixel_type: .F32
+                compression: a.compression
+                is_tiled: a.is_tiled
+                tile_width: a.tile_width
+                tile_length: a.tile_length
+                is_bigtiff: a.is_bigtiff
+                overview_count: 0
+                transform: a.transform
+                crs_spec: a.crs_spec.clone()
+                nodata: .Some(-9999.0)
+                mask: .None
+                data: diff_data
+            })
+        }
+    }
+
+    (
+        RasterCompareReport {
+            equal: all_within_tol
+            same_dimensions: same_dims
+            same_bands
+            same_crs
+            same_transform: same_gt
+            band_diffs: diffs
+            notes
+        },
+        diff_buf,
+    )
+}
+
+// ============================================================================
+// 4. Fill NoData (8-direction IDW interpolation + smoothing passes)
+// ============================================================================
+
+/// Fill nodata pixels in `band` using 8-direction inverse-distance weighting up to `max_distance` pixels,
+/// followed by `smoothing_iters` 3x3 average smoothing passes over filled pixels.
+pub fn fill_nodata(
+    buf: RasterBuffer,
+    band: u64 = 0,
+    max_distance: u64 = 100,
+    smoothing_iters: u64 = 0,
+) -> RasterBuffer fails { TerrioError } {
+    if band >= buf.band_count || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "invalid band or empty raster for fill_nodata" }
+    }
+    let w = buf.width
+    let h = buf.height
+    let n = w * h
+    let off = band * n
+    let out_data = buf.data.clone()
+    let filled_mask: Vec<bool> = Vec.filled(n, false)
+
+    let dirs_c: [i64; 8] = [1, -1, 0, 0, 1, -1, 1, -1]
+    let dirs_r: [i64; 8] = [0, 0, 1, -1, 1, -1, -1, 1]
+    let dir_step: [f64; 8] = [1.0, 1.0, 1.0, 1.0, 1.4142135623730951, 1.4142135623730951, 1.4142135623730951, 1.4142135623730951]
+
+    for r in 0u64..h {
+        for c in 0u64..w {
+            let idx = r * w + c
+            if ra_is_valid(buf, band, idx) {
+                continue
+            }
+            let wsum = 0.0
+            let vsum = 0.0
+            for d in 0u64..8 {
+                let dc = dirs_c[d]
+                let dr = dirs_r[d]
+                let step_len = dir_step[d]
+                let s: u64 = 1
+                while s <= max_distance {
+                    let nc = c.to_i64() + dc * s.to_i64()
+                    let nr = r.to_i64() + dr * s.to_i64()
+                    if nc < 0 || nr < 0 || nc.to_u64() >= w || nr.to_u64() >= h {
+                        break
+                    }
+                    let dist = s.to_f64() * step_len
+                    if dist > max_distance.to_f64() {
+                        break
+                    }
+                    let nidx = nr.to_u64() * w + nc.to_u64()
+                    if ra_is_valid(buf, band, nidx) {
+                        let weight = 1.0 / dist
+                        vsum += buf.data[off + nidx] * weight
+                        wsum += weight
+                        break
+                    }
+                    s += 1
+                }
+            }
+            if wsum > 0.0 {
+                out_data[off + idx] = vsum / wsum
+                filled_mask[idx] = true
+            }
+        }
+    }
+
+    // Optional 3x3 smoothing iterations over newly filled pixels only
+    for _iter in 0u64..smoothing_iters {
+        let prev = out_data.clone()
+        for r in 0u64..h {
+            for c in 0u64..w {
+                let idx = r * w + c
+                if !filled_mask[idx] { continue }
+                let sum = 0.0
+                let cnt: u64 = 0
+                for dr in -1i64..=1 {
+                    for dc in -1i64..=1 {
+                        let nr = r.to_i64() + dr
+                        let nc = c.to_i64() + dc
+                        if nr >= 0 && nc >= 0 && nr.to_u64() < h && nc.to_u64() < w {
+                            let nidx = nr.to_u64() * w + nc.to_u64()
+                            let v = prev[off + nidx]
+                            if !ra_is_nd(v, buf.nodata) {
+                                sum += v
+                                cnt += 1
+                            }
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    out_data[off + idx] = sum / cnt.to_f64()
+                }
+            }
+        }
+    }
+
+    RasterBuffer {
+        width: buf.width
+        height: buf.height
+        band_count: buf.band_count
+        pixel_type: buf.pixel_type
+        compression: buf.compression
+        is_tiled: buf.is_tiled
+        tile_width: buf.tile_width
+        tile_length: buf.tile_length
+        is_bigtiff: buf.is_bigtiff
+        overview_count: 0
+        transform: buf.transform
+        crs_spec: buf.crs_spec.clone()
+        nodata: buf.nodata
+        mask: .None
+        data: out_data
+    }
+}
+
+// ============================================================================
+// 5. Sieve (remove small connected pixel patches by merging into largest neighbor)
+// ============================================================================
+
+/// Merge connected pixel regions in `band` smaller than `threshold` pixels into their largest valid neighbor.
+pub fn sieve_raster(
+    buf: RasterBuffer,
+    band: u64 = 0,
+    threshold: u64 = 4,
+    connectedness_8: bool = false,
+) -> RasterBuffer fails { TerrioError } {
+    if band >= buf.band_count || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "invalid band or empty raster for sieve" }
+    }
+    let w = buf.width
+    let h = buf.height
+    let n = w * h
+    let off = band * n
+    let labels: Vec<u64> = Vec.filled(n, 0)
+    // Region sizes and quantized values indexed by label (label 0 unused)
+    let reg_size: Vec<u64> = [0]
+    let reg_val: Vec<f64> = [0.0]
+    let reg_pixels: Vec<Vec<u64>> = [[]]
+    let queue: Vec<u64> = []
+
+    for r0 in 0u64..h {
+        for c0 in 0u64..w {
+            let start = r0 * w + c0
+            if labels[start] != 0 || !ra_is_valid(buf, band, start) { continue }
+            let lbl = reg_size.len()
+            let val0 = buf.data[off + start]
+            let q0 = std.f64.round(val0).to_i64()
+            labels[start] = lbl
+            queue.clear()
+            queue.push(start)
+            let head: u64 = 0
+            let pixels: Vec<u64> = []
+            while head < queue.len() {
+                let cur = queue[head]
+                head += 1
+                pixels.push(cur)
+                let cr = cur / w
+                let cc = cur % w
+                for dr in -1i64..=1 {
+                    for dc in -1i64..=1 {
+                        if dr == 0 && dc == 0 { continue }
+                        if !connectedness_8 && dr != 0 && dc != 0 { continue }
+                        let nr = cr.to_i64() + dr
+                        let nc = cc.to_i64() + dc
+                        if nr < 0 || nc < 0 || nr.to_u64() >= h || nc.to_u64() >= w { continue }
+                        let nidx = nr.to_u64() * w + nc.to_u64()
+                        if labels[nidx] == 0 && ra_is_valid(buf, band, nidx) {
+                            if std.f64.round(buf.data[off + nidx]).to_i64() == q0 {
+                                labels[nidx] = lbl
+                                queue.push(nidx)
+                            }
+                        }
+                    }
+                }
+            }
+            reg_size.push(pixels.len())
+            reg_val.push(val0)
+            reg_pixels.push(pixels)
+        }
+    }
+
+    let out_data = buf.data.clone()
+    for lbl in 1u64..reg_size.len() {
+        if reg_size[lbl] >= threshold { continue }
+        // Find largest neighboring region
+        let best_nbr: u64 = 0
+        let best_size: u64 = 0
+        for px in reg_pixels[lbl] {
+            let cr = px / w
+            let cc = px % w
+            for dr in -1i64..=1 {
+                for dc in -1i64..=1 {
+                    if dr == 0 && dc == 0 { continue }
+                    if !connectedness_8 && dr != 0 && dc != 0 { continue }
+                    let nr = cr.to_i64() + dr
+                    let nc = cc.to_i64() + dc
+                    if nr < 0 || nc < 0 || nr.to_u64() >= h || nc.to_u64() >= w { continue }
+                    let nlbl = labels[nr.to_u64() * w + nc.to_u64()]
+                    if nlbl != 0 && nlbl != lbl && reg_size[nlbl] > best_size {
+                        best_size = reg_size[nlbl]
+                        best_nbr = nlbl
+                    }
+                }
+            }
+        }
+        if best_nbr != 0 {
+            let repl = reg_val[best_nbr]
+            for px in reg_pixels[lbl] {
+                out_data[off + px] = repl
+            }
+        }
+    }
+    RasterBuffer {
+        width: buf.width
+        height: buf.height
+        band_count: buf.band_count
+        pixel_type: buf.pixel_type
+        compression: buf.compression
+        is_tiled: buf.is_tiled
+        tile_width: buf.tile_width
+        tile_length: buf.tile_length
+        is_bigtiff: buf.is_bigtiff
+        overview_count: 0
+        transform: buf.transform
+        crs_spec: buf.crs_spec.clone()
+        nodata: buf.nodata
+        mask: buf.mask.clone()
+        data: out_data
+    }
+}
+
+// ============================================================================
+// 6. Proximity (exact O(W*H) 2D Euclidean Distance Transform)
+// ============================================================================
+
+/// Options for computing pixel proximity distances.
+pub struct ProximityOptions {
+    /// Target pixel values (empty = any valid non-zero pixel is a target).
+    pub target_values: Vec<f64>
+    /// If true, report distances in georeferenced units instead of pixel units.
+    pub geo_units: bool
+    /// Optional maximum distance; pixels beyond `max_distance` receive `nodata`.
+    pub max_distance: Option<f64>
+    /// Output nodata value (default -9999.0).
+    pub nodata: f64
+}
+
+pub fn ProximityOptions.default() -> ProximityOptions {
+    ProximityOptions {
+        target_values: []
+        geo_units: false
+        max_distance: .None
+        nodata: -9999.0
+    }
+}
+
+/// 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher 2012), O(n).
+priv fn edt_1d(f: Vec<f64>, scale_sq: f64) -> Vec<f64> {
+    let n = f.len()
+    let out: Vec<f64> = Vec.filled(n, 1e30)
+    if n == 0 { return out }
+    let v: Vec<u64> = Vec.filled(n, 0)
+    let z: Vec<f64> = Vec.filled(n + 1, 0.0)
+    let k: u64 = 0
+    v[0] = 0
+    z[0] = std.f64.NEG_INFINITY
+    z[1] = std.f64.INFINITY
+
+    for q in 1u64..n {
+        let fq = f[q]
+        if fq >= 1e29 { continue }
+        let s = 0.0
+        while true {
+            let vk = v[k]
+            let fvk = f[vk]
+            let qf = q.to_f64()
+            let vkf = vk.to_f64()
+            s = ((fq + scale_sq * qf * qf) - (fvk + scale_sq * vkf * vkf)) / (2.0 * scale_sq * (qf - vkf))
+            if s <= z[k] {
+                if k == 0 { break }
+                k -= 1
+            } else {
+                break
+            }
+        }
+        k += 1
+        v[k] = q
+        z[k] = s
+        z[k + 1] = std.f64.INFINITY
+    }
+
+    let kk: u64 = 0
+    for q in 0u64..n {
+        let qf = q.to_f64()
+        while z[kk + 1] < qf {
+            kk += 1
+        }
+        let d = qf - v[kk].to_f64()
+        out[q] = scale_sq * d * d + f[v[kk]]
+    }
+    out
+}
+
+/// Compute exact Euclidean distance from every pixel to the nearest target pixel.
+pub fn proximity_raster(buf: RasterBuffer, band: u64, opts: ProximityOptions) -> RasterBuffer fails { TerrioError } {
+    if band >= buf.band_count || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "invalid band or empty raster for proximity" }
+    }
+    let w = buf.width
+    let h = buf.height
+    let n = w * h
+    let off = band * n
+    let inf = 1e30
+    let grid: Vec<f64> = Vec.filled(n, inf)
+    let any_target = false
+
+    for i in 0u64..n {
+        if !ra_is_valid(buf, band, i) { continue }
+        let v = buf.data[off + i]
+        let is_target = if opts.target_values.len() == 0 {
+            std.f64.abs(v) > 1e-12
+        } else {
+            for tv in opts.target_values {
+                if std.f64.abs(v - tv) <= 1e-9 {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        if is_target {
+            grid[i] = 0.0
+            any_target = true
+        }
+    }
+
+    let out: Vec<f64> = Vec.filled(n, opts.nodata)
+    if !any_target {
+        return RasterBuffer {
+            width: w
+            height: h
+            band_count: 1
+            pixel_type: .F32
+            compression: buf.compression
+            is_tiled: buf.is_tiled
+            tile_width: buf.tile_width
+            tile_length: buf.tile_length
+            is_bigtiff: buf.is_bigtiff
+            overview_count: 0
+            transform: buf.transform
+            crs_spec: buf.crs_spec.clone()
+            nodata: .Some(opts.nodata)
+            mask: .None
+            data: out
+        }
+    }
+
+    let sx = if opts.geo_units { std.f64.hypot(buf.transform.a, buf.transform.d) } else { 1.0 }
+    let sy = if opts.geo_units { std.f64.hypot(buf.transform.b, buf.transform.e) } else { 1.0 }
+    let sx2 = sx * sx
+    let sy2 = sy * sy
+
+    // Pass 1: transform each column along y
+    let col_in: Vec<f64> = Vec.filled(h, inf)
+    for c in 0u64..w {
+        for r in 0u64..h {
+            col_in[r] = grid[r * w + c]
+        }
+        let col_out = edt_1d(col_in, sy2)
+        for r in 0u64..h {
+            grid[r * w + c] = col_out[r]
+        }
+    }
+
+    // Pass 2: transform each row along x and take sqrt
+    let row_in: Vec<f64> = Vec.filled(w, inf)
+    for r in 0u64..h {
+        for c in 0u64..w {
+            row_in[c] = grid[r * w + c]
+        }
+        let row_out = edt_1d(row_in, sx2)
+        for c in 0u64..w {
+            let d = std.f64.sqrt(std.f64.max(0.0, row_out[c]))
+            if opts.max_distance is .Some(md) && d > md {
+                out[r * w + c] = opts.nodata
+            } else {
+                out[r * w + c] = d
+            }
+        }
+    }
+
+    RasterBuffer {
+        width: w
+        height: h
+        band_count: 1
+        pixel_type: .F32
+        compression: buf.compression
+        is_tiled: buf.is_tiled
+        tile_width: buf.tile_width
+        tile_length: buf.tile_length
+        is_bigtiff: buf.is_bigtiff
+        overview_count: 0
+        transform: buf.transform
+        crs_spec: buf.crs_spec.clone()
+        nodata: .Some(opts.nodata)
+        mask: .None
+        data: out
+    }
+}
+
+// ============================================================================
+// 7. Viewshed (line-of-sight analysis with curvature & refraction)
+// ============================================================================
+
+/// Options for viewshed visibility calculation from an observer location.
+@derive(Show)
+pub struct ViewshedOptions {
+    pub observer_x: f64
+    pub observer_y: f64
+    pub observer_height: f64
+    pub target_height: f64
+    pub max_distance: f64
+    /// Earth curvature & atmospheric refraction factor (standard 0.85714, 0.0 to disable).
+    pub curvature_coeff: f64
+    /// Earth radius in horizontal CRS units (default 6_371_000.0 m).
+    pub earth_radius: f64
+    pub visible_value: f64
+    pub invisible_value: f64
+    pub out_of_range_value: f64
+}
+
+pub fn ViewshedOptions.at(ox: f64, oy: f64) -> ViewshedOptions {
+    ViewshedOptions {
+        observer_x: ox
+        observer_y: oy
+        observer_height: 1.75
+        target_height: 0.0
+        max_distance: 0.0
+        curvature_coeff: 0.85714
+        earth_radius: 6_371_000.0
+        visible_value: 255.0
+        invisible_value: 0.0
+        out_of_range_value: 0.0
+    }
+}
+
+/// Compute binary line-of-sight viewshed from an observer position over a single-band DEM.
+pub fn viewshed_raster(buf: RasterBuffer, opts: ViewshedOptions) -> RasterBuffer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "DEM raster is empty" }
+    }
+    let w = buf.width
+    let h = buf.height
+    let op = GeoTransform.world_to_pixel(buf.transform, opts.observer_x, opts.observer_y)?
+    let oc_i = std.f64.floor(op.x).to_i64()
+    let or_i = std.f64.floor(op.y).to_i64()
+    if oc_i < 0 || or_i < 0 || oc_i.to_u64() >= w || or_i.to_u64() >= h {
+        fail TerrioError.InvalidArgument { message: "observer (${opts.observer_x}, ${opts.observer_y}) is outside DEM extent" }
+    }
+    let oc = oc_i.to_u64()
+    let or_ = or_i.to_u64()
+    let o_idx = or_ * w + oc
+    if !ra_is_valid(buf, 0, o_idx) {
+        fail TerrioError.InvalidArgument { message: "observer cell is nodata" }
+    }
+    let z_obs = buf.data[o_idx] + opts.observer_height
+    let dx_cell = std.f64.hypot(buf.transform.a, buf.transform.d)
+    let dy_cell = std.f64.hypot(buf.transform.b, buf.transform.e)
+    let curv_k = if opts.earth_radius > 0.0 { opts.curvature_coeff / (2.0 * opts.earth_radius) } else { 0.0 }
+
+    let out: Vec<f64> = Vec.filled(w * h, opts.out_of_range_value)
+    out[o_idx] = opts.visible_value
+
+    for r in 0u64..h {
+        for c in 0u64..w {
+            if r == or_ && c == oc { continue }
+            let idx = r * w + c
+            if !ra_is_valid(buf, 0, idx) {
+                out[idx] = opts.out_of_range_value
+                continue
+            }
+            let dcx = (c.to_i64() - oc.to_i64()).to_f64()
+            let dry = (r.to_i64() - or_.to_i64()).to_f64()
+            let dist = std.f64.hypot(dcx * dx_cell, dry * dy_cell)
+            if opts.max_distance > 0.0 && dist > opts.max_distance {
+                out[idx] = opts.out_of_range_value
+                continue
+            }
+            let z_tgt = buf.data[idx] + opts.target_height - curv_k * dist * dist
+            let target_slope = (z_tgt - z_obs) / dist
+
+            let steps = std.f64.ceil(std.f64.max(std.f64.abs(dcx), std.f64.abs(dry))).to_u64()
+            let visible = true
+            if steps > 1 {
+                let sf = steps.to_f64()
+                for s in 1u64..steps {
+                    let t = s.to_f64() / sf
+                    let sc = std.f64.round(oc.to_f64() + dcx * t).to_u64()
+                    let sr = std.f64.round(or_.to_f64() + dry * t).to_u64()
+                    let sidx = sr * w + sc
+                    if ra_is_valid(buf, 0, sidx) {
+                        let sd = dist * t
+                        let zs = buf.data[sidx] - curv_k * sd * sd
+                        let slope_s = (zs - z_obs) / sd
+                        if slope_s > target_slope {
+                            visible = false
+                            break
+                        }
+                    }
+                }
+            }
+            out[idx] = if visible { opts.visible_value } else { opts.invisible_value }
+        }
+    }
+
+    RasterBuffer {
+        width: w
+        height: h
+        band_count: 1
+        pixel_type: .U8
+        compression: buf.compression
+        is_tiled: buf.is_tiled
+        tile_width: buf.tile_width
+        tile_length: buf.tile_length
+        is_bigtiff: buf.is_bigtiff
+        overview_count: 0
+        transform: buf.transform
+        crs_spec: buf.crs_spec.clone()
+        nodata: .None
+        mask: .None
+        data: out
+    }
+}
+
+// ============================================================================
+// 8. Weighted Brovey Pansharpen
+// ============================================================================
+
+/// Weighted Brovey pansharpening fusing a high-resolution panchromatic band with a multispectral raster.
+pub fn pansharpen_brovey(
+    pan: RasterBuffer,
+    ms: RasterBuffer,
+    weights: Vec<f64> = [],
+    resampling: Resampling = .Bilinear,
+) -> RasterBuffer fails { TerrioError } {
+    if pan.band_count == 0 || pan.width == 0 || pan.height == 0 {
+        fail TerrioError.InvalidArgument { message: "panchromatic raster is empty" }
+    }
+    if ms.band_count == 0 || ms.width == 0 || ms.height == 0 {
+        fail TerrioError.InvalidArgument { message: "multispectral raster is empty" }
+    }
+    let ms_hi = if ms.width == pan.width && ms.height == pan.height {
+        ms
+    } else {
+        resample_raster(ms, pan.width, pan.height, resampling)?
+    }
+    let nb = ms_hi.band_count
+    let wts: Vec<f64> = if weights.len() == nb {
+        weights.clone()
+    } else if weights.len() == 0 {
+        Vec.filled(nb, 1.0 / nb.to_f64())
+    } else {
+        fail TerrioError.InvalidArgument { message: "pansharpen weights length (${weights.len()}) must match multispectral band count ($nb)" }
+    }
+    let n = pan.width * pan.height
+    let out: Vec<f64> = Vec.filled(n * nb, pan.nodata ?? 0.0)
+    for px in 0u64..n {
+        if !ra_is_valid(pan, 0, px) { continue }
+        let pval = pan.data[px]
+        let pseudo = 0.0
+        let all_ok = for b in 0u64..nb {
+            if !ra_is_valid(ms_hi, b, px) {
+                break false
+            }
+            pseudo += ms_hi.data[b * n + px] * wts[b]
+        } else {
+            true
+        }
+        if !all_ok { continue }
+        let ratio = if std.f64.abs(pseudo) > 1e-12 { pval / pseudo } else { 0.0 }
+        for b in 0u64..nb {
+            let v = ms_hi.data[b * n + px] * ratio
+            out[b * n + px] = match ms.pixel_type {
+                .U8 => std.f64.clamp(std.f64.round(v), 0.0, 255.0)
+                .U16 => std.f64.clamp(std.f64.round(v), 0.0, 65535.0)
+                _ => v
+            }
+        }
+    }
+    RasterBuffer {
+        width: pan.width
+        height: pan.height
+        band_count: nb
+        pixel_type: ms.pixel_type
+        compression: pan.compression
+        is_tiled: pan.is_tiled
+        tile_width: pan.tile_width
+        tile_length: pan.tile_length
+        is_bigtiff: pan.is_bigtiff
+        overview_count: 0
+        transform: pan.transform
+        crs_spec: pan.crs_spec.clone()
+        nodata: ms.nodata
+        mask: .None
+        data: out
+    }
+}
+
+// ============================================================================
+// 9. Radiometric Enhancement (percentile stretch, linear, gamma, histogram eq)
+// ============================================================================
+
+/// Radiometric enhancement method for `enhance_raster`.
+@derive(Copy, Show, Eq)
+pub enum EnhanceMethod {
+    /// Linear percentile stretch mapped to `0..255` U8 (e.g. 2%-98%).
+    PercentileStretch
+    /// Min-max linear stretch mapped to `0..255` U8.
+    MinMaxStretch
+    /// Gamma correction (`255 * ((v - min)/(max - min))^(1/gamma)`).
+    Gamma
+    /// 256-bin histogram equalization mapped to `0..255` U8.
+    HistEq
+}
+
+/// Apply radiometric enhancement across every band of `buf`, returning a U8 raster (`0..255`).
+pub fn enhance_raster(
+    buf: RasterBuffer,
+    method: EnhanceMethod = .PercentileStretch,
+    p_low: f64 = 2.0,
+    p_high: f64 = 98.0,
+    gamma: f64 = 1.0,
+) -> RasterBuffer fails { TerrioError } {
+    if buf.band_count == 0 || buf.width == 0 || buf.height == 0 {
+        fail TerrioError.InvalidArgument { message: "raster is empty" }
+    }
+    if gamma <= 0.0 || !std.f64.is_finite(gamma) {
+        fail TerrioError.InvalidArgument { message: "gamma must be positive and finite" }
+    }
+    let n = buf.width * buf.height
+    let out: Vec<f64> = Vec.filled(n * buf.band_count, 0.0)
+    let inv_gamma = 1.0 / gamma
+
+    for b in 0u64..buf.band_count {
+        let off = b * n
+        let vals: Vec<f64> = []
+        for i in 0u64..n {
+            if ra_is_valid(buf, b, i) {
+                vals.push(buf.data[off + i])
+            }
+        }
+        if vals.len() == 0 { continue }
+        vals.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+        let lo = match method {
+            .PercentileStretch => {
+                let idx = std.f64.clamp(p_low / 100.0 * (vals.len() - 1).to_f64(), 0.0, (vals.len() - 1).to_f64()).to_u64()
+                vals[idx]
+            }
+            _ => vals[0]
+        }
+        let hi = match method {
+            .PercentileStretch => {
+                let idx = std.f64.clamp(p_high / 100.0 * (vals.len() - 1).to_f64(), 0.0, (vals.len() - 1).to_f64()).to_u64()
+                vals[idx]
+            }
+            _ => vals[vals.len() - 1]
+        }
+        let span = hi - lo
+
+        if method is .HistEq {
+            let hist: Vec<u64> = Vec.filled(256, 0)
+            for v in vals {
+                let norm = if span > 0.0 { std.f64.clamp((v - lo) / span, 0.0, 1.0) } else { 0.0 }
+                let bin = std.f64.round(norm * 255.0).to_u64()
+                hist[bin] += 1
+            }
+            let cdf: Vec<u64> = Vec.filled(256, 0)
+            let acc: u64 = 0
+            let cdf_min: u64 = 0
+            for k in 0u64..256 {
+                acc += hist[k]
+                cdf[k] = acc
+                if cdf_min == 0 && acc > 0 { cdf_min = acc }
+            }
+            let denom = if vals.len() > cdf_min { (vals.len() - cdf_min).to_f64() } else { 1.0 }
+            for i in 0u64..n {
+                if !ra_is_valid(buf, b, i) { continue }
+                let v = buf.data[off + i]
+                let norm = if span > 0.0 { std.f64.clamp((v - lo) / span, 0.0, 1.0) } else { 0.0 }
+                let bin = std.f64.round(norm * 255.0).to_u64()
+                let eq = std.f64.clamp((cdf[bin] - cdf_min).to_f64() / denom, 0.0, 1.0)
+                out[off + i] = std.f64.round(eq * 255.0)
+            }
+        } else {
+            for i in 0u64..n {
+                if !ra_is_valid(buf, b, i) { continue }
+                let v = buf.data[off + i]
+                let norm = if span > 0.0 { std.f64.clamp((v - lo) / span, 0.0, 1.0) } else { 0.0 }
+                let adj = if method is .Gamma { std.f64.pow(norm, inv_gamma) } else { norm }
+                out[off + i] = std.f64.round(adj * 255.0)
+            }
+        }
+    }
+
+    RasterBuffer {
+        width: buf.width
+        height: buf.height
+        band_count: buf.band_count
+        pixel_type: .U8
+        compression: buf.compression
+        is_tiled: buf.is_tiled
+        tile_width: buf.tile_width
+        tile_length: buf.tile_length
+        is_bigtiff: buf.is_bigtiff
+        overview_count: 0
+        transform: buf.transform
+        crs_spec: buf.crs_spec.clone()
+        nodata: .None
+        mask: .None
+        data: out
+    }
+}
+
+// ============================================================================
+// 10. Raster Tiling (XYZ/TMS), Retiling, and Tile Index
+// ============================================================================
+
+/// One rendered Web Mercator XYZ/TMS tile produced from a georeferenced raster.
+pub struct XyzTile {
+    pub z: u32
+    pub x: u64
+    pub y: u64
+    pub raster: RasterBuffer
+}
+
+priv const WEB_MERCATOR_HALF: f64 = 20_037_508.342789244
+
+priv fn lonlat_to_tile_xy(lon: f64, lat: f64, z: u32) -> (u64, u64) {
+    let n = std.f64.pow(2.0, z.to_f64())
+    let x_f = (lon + 180.0) / 360.0 * n
+    let lat_c = std.f64.clamp(lat, -85.05112878, 85.05112878)
+    let lat_r = lat_c * std.f64.PI / 180.0
+    let y_f = (1.0 - std.f64.ln(std.f64.tan(lat_r) + 1.0 / std.f64.cos(lat_r)) / std.f64.PI) * 0.5 * n
+    let max_idx = (n - 1.0)
+    (
+        std.f64.clamp(std.f64.floor(x_f), 0.0, max_idx).to_u64(),
+        std.f64.clamp(std.f64.floor(y_f), 0.0, max_idx).to_u64(),
+    )
+}
+
+/// Generate Web Mercator (EPSG:3857) XYZ or TMS tiles covering `buf` at zoom `z`.
+pub fn raster_xyz_tiles(
+    buf: RasterBuffer,
+    z: u32,
+    tile_size: u64 = 256,
+    tms: bool = false,
+    resampling: Resampling = .Bilinear,
+) -> Vec<XyzTile> fails { TerrioError } {
+    if z > 22 {
+        fail TerrioError.InvalidArgument { message: "zoom level $z out of range (0..=22)" }
+    }
+    if tile_size == 0 || tile_size > 2048 {
+        fail TerrioError.InvalidArgument { message: "tile_size must be in 1..=2048" }
+    }
+    let src_crs = buf.crs_spec ?? "EPSG:4326"
+    let b_src = RasterBuffer.bounds(buf)
+    let b_4326 = if src_crs == "EPSG:4326" {
+        b_src
+    } else {
+        reproject_bounds(src_crs, "EPSG:4326", b_src)?
+    }
+    let (x0, y0) = lonlat_to_tile_xy(b_4326.min_x, b_4326.max_y, z)
+    let (x1, y1) = lonlat_to_tile_xy(b_4326.max_x, b_4326.min_y, z)
+    let x_min = if x0 < x1 { x0 } else { x1 }
+    let x_max = if x0 > x1 { x0 } else { x1 }
+    let y_min = if y0 < y1 { y0 } else { y1 }
+    let y_max = if y0 > y1 { y0 } else { y1 }
+
+    let n_tiles = std.f64.pow(2.0, z.to_f64())
+    let tile_span = 2.0 * WEB_MERCATOR_HALF / n_tiles
+    let tf_inv = make_transform("EPSG:3857", src_crs)?
+    let tiles: Vec<XyzTile> = []
+
+    for ty in y_min..=y_max {
+        for tx in x_min..=x_max {
+            let min_x = -WEB_MERCATOR_HALF + tx.to_f64() * tile_span
+            let max_y = WEB_MERCATOR_HALF - ty.to_f64() * tile_span
+            let px_size = tile_span / tile_size.to_f64()
+            let gt = GeoTransform.north_up(min_x, max_y, px_size, px_size)?
+            let plane = tile_size * tile_size
+            let nd_val = buf.nodata ?? 0.0
+            let data: Vec<f64> = Vec.filled(plane * buf.band_count, nd_val)
+            let any_valid = false
+            for r in 0u64..tile_size {
+                for c in 0u64..tile_size {
+                    let wp = GeoTransform.pixel_to_world(gt, c.to_f64() + 0.5, r.to_f64() + 0.5)
+                    let sp = terrio_crs.Transform.transform_2d(tf_inv, wp.x, wp.y) catch { terrio_crs.proj.CrsError { .. } => continue }
+                    let pp = GeoTransform.world_to_pixel(buf.transform, sp.x, sp.y) catch { TerrioError.InvalidArgument { .. } | TerrioError.Format { .. } | TerrioError.Crs { .. } | TerrioError.Io { .. } | TerrioError.Unsupported { .. } => continue }
+                    if pp.x < 0.0 || pp.y < 0.0 || pp.x >= buf.width.to_f64() || pp.y >= buf.height.to_f64() {
+                        continue
+                    }
+                    let sc = std.f64.clamp(std.f64.floor(pp.x), 0.0, (buf.width - 1).to_f64()).to_u64()
+                    let sr = std.f64.clamp(std.f64.floor(pp.y), 0.0, (buf.height - 1).to_f64()).to_u64()
+                    let sidx = sr * buf.width + sc
+                    for b in 0u64..buf.band_count {
+                        if ra_is_valid(buf, b, sidx) {
+                            let val = if resampling is .Nearest {
+                                buf.data[b * buf.width * buf.height + sidx]
+                            } else {
+                                // Bilinear sample
+                                let fx = std.f64.clamp(pp.x - 0.5, 0.0, (buf.width - 1).to_f64())
+                                let fy = std.f64.clamp(pp.y - 0.5, 0.0, (buf.height - 1).to_f64())
+                                let c0 = std.f64.floor(fx).to_u64()
+                                let r0 = std.f64.floor(fy).to_u64()
+                                let c1 = if c0 + 1 < buf.width { c0 + 1 } else { c0 }
+                                let r1 = if r0 + 1 < buf.height { r0 + 1 } else { r0 }
+                                let tc = fx - c0.to_f64()
+                                let tr = fy - r0.to_f64()
+                                let b_off = b * buf.width * buf.height
+                                let v00 = buf.data[b_off + r0 * buf.width + c0]
+                                let v10 = buf.data[b_off + r0 * buf.width + c1]
+                                let v01 = buf.data[b_off + r1 * buf.width + c0]
+                                let v11 = buf.data[b_off + r1 * buf.width + c1]
+                                let top = v00 + (v10 - v00) * tc
+                                let bot = v01 + (v11 - v01) * tc
+                                top + (bot - top) * tr
+                            }
+                            data[b * plane + r * tile_size + c] = val
+                            any_valid = true
+                        }
+                    }
+                }
+            }
+            if any_valid {
+                let y_out = if tms { (n_tiles.to_u64() - 1) - ty } else { ty }
+                tiles.push(XyzTile {
+                    z
+                    x: tx
+                    y: y_out
+                    raster: RasterBuffer {
+                        width: tile_size
+                        height: tile_size
+                        band_count: buf.band_count
+                        pixel_type: buf.pixel_type
+                        compression: buf.compression
+                        is_tiled: false
+                        tile_width: 0
+                        tile_length: 0
+                        is_bigtiff: false
+                        overview_count: 0
+                        transform: gt
+                        crs_spec: .Some("EPSG:3857")
+                        nodata: buf.nodata
+                        mask: .None
+                        data
+                    }
+                })
+            }
+        }
+    }
+    tiles
+}
+
+/// One grid tile produced by `raster_retile`.
+pub struct RetileTile {
+    pub col_idx: u64
+    pub row_idx: u64
+    pub raster: RasterBuffer
+}
+
+/// Split `buf` into a regular grid of `(tile_w x tile_h)` tiles with `overlap` pixels.
+pub fn raster_retile(
+    buf: RasterBuffer,
+    tile_w: u64,
+    tile_h: u64,
+    overlap: u64 = 0,
+) -> Vec<RetileTile> fails { TerrioError } {
+    if tile_w == 0 || tile_h == 0 {
+        fail TerrioError.InvalidArgument { message: "retile dimensions must be positive" }
+    }
+    if overlap >= tile_w || overlap >= tile_h {
+        fail TerrioError.InvalidArgument { message: "retile overlap must be smaller than tile dimensions" }
+    }
+    let step_x = tile_w - overlap
+    let step_y = tile_h - overlap
+    let tiles: Vec<RetileTile> = []
+    let row_idx: u64 = 0
+    let r_off: u64 = 0
+    while r_off < buf.height {
+        let h_cur = if r_off + tile_h <= buf.height { tile_h } else { buf.height - r_off }
+        let col_idx: u64 = 0
+        let c_off: u64 = 0
+        while c_off < buf.width {
+            let w_cur = if c_off + tile_w <= buf.width { tile_w } else { buf.width - c_off }
+            let sub = clip_window(buf, Window { col_off: c_off, row_off: r_off, width: w_cur, height: h_cur })?
+            tiles.push(RetileTile { col_idx, row_idx, raster: sub })
+            if c_off + tile_w >= buf.width { break }
+            c_off += step_x
+            col_idx += 1
+        }
+        if r_off + tile_h >= buf.height { break }
+        r_off += step_y
+        row_idx += 1
+    }
+    tiles
+}
+
+/// Metadata entry for building a raster footprint tile index (`gdaltindex`).
+pub struct TileIndexEntry {
+    pub location: str
+    pub bounds: Bounds2
+    pub crs_spec: Option<str>
+    pub width: u64
+    pub height: u64
+}
+
+/// Build a polygon `VectorLayer` tile index from raster footprint entries.
+pub fn build_tile_index_layer(entries: Vec<TileIndexEntry>, field_name: str = "location") -> VectorLayer {
+    let features: Vec<Feature> = Vec.with_capacity(entries.len())
+    let crs: Option<str> = if entries.len() > 0 { entries[0].crs_spec.clone() } else { .None }
+    let fname = if field_name.is_empty() { "location" } else { field_name.clone() }
+    let fid: i64 = 1
+    for e in entries {
+        let b = e.bounds
+        let ring: Vec<Point2> = [
+            Point2 { x: b.min_x, y: b.min_y },
+            Point2 { x: b.max_x, y: b.min_y },
+            Point2 { x: b.max_x, y: b.max_y },
+            Point2 { x: b.min_x, y: b.max_y },
+            Point2 { x: b.min_x, y: b.min_y },
+        ]
+        let props: Map<str, FieldValue> = Map.new()
+        props.insert(fname.clone(), .Text(e.location.clone()))
+        props.insert("width", .Int(e.width.to_i64()))
+        props.insert("height", .Int(e.height.to_i64()))
+        features.push(Feature { id: .Some(fid), geometry: .Some(.Polygon([ring])), properties: props })
+        fid += 1
+    }
+    VectorLayer {
+        name: "tile_index"
+        crs_spec: crs
+        features
+    }
+}

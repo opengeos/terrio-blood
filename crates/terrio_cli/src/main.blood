@@ -17,6 +17,22 @@ priv fn usage_text() -> str {
       terrio mosaic <IN...> -o D  Mosaic multiple GeoTIFFs (`--to <CRS>`, `--resampling`, `--cog`)
       terrio reproject <S> <D>    Reproject vector layer (`--to <CRS>`)
       terrio filter <SRC> <DST>   Filter vector features (`--where KEY=VALUE`)
+      terrio dem <MODE> <S> <D>   DEM derivatives (hillshade, slope, aspect, tri, tpi, roughness, color-relief, contours)
+      terrio calc ...             Band math expression engine (`--expr <EXPR> -A <SRC> [-B <SRC>] -o <DST>`)
+      terrio rasterize <S> <D>    Burn vector geometries into a raster (`--width`, `--height`, `--burn`, `--attribute`)
+      terrio polygonize <S> <D>   Convert connected raster pixel regions to vector polygons
+      terrio footprint <S> <D>    Extract exact valid-data raster footprint polygon (with holes)
+      terrio pixel-info <SRC>     Sample per-band raster values at `--x X --y Y` or `--col C --row R`
+      terrio compare <A> <B>      Compare two rasters (`--tolerance`, `--diff-out`)
+      terrio fill-nodata <S> <D>  Fill nodata holes via IDW interpolation (`--max-distance`, `--smoothing`)
+      terrio sieve <S> <D>        Merge small connected pixel patches (`--threshold`, `--8-connected`)
+      terrio proximity <S> <D>    Exact Euclidean distance transform (`--values`, `--geo`, `--max-distance`)
+      terrio viewshed <S> <D>     Line-of-sight viewshed (`--ox`, `--oy`, `--oz`, `--max-distance`)
+      terrio pansharpen <P> <M> D Weighted Brovey pansharpening (`--weights`)
+      terrio enhance <S> <D>      Radiometric enhancement (`--method percentile|minmax|gamma|histeq`)
+      terrio raster-tile <S> <D>  Generate Web Mercator XYZ/TMS raster tiles (`--zoom`, `--tile-size`, `--tms`)
+      terrio raster-retile <S> D  Retile raster into overlapping grid tiles (`--tile-width`, `--tile-height`, `--overlap`)
+      terrio tile-index <IN...>   Create vector footprint tile index (`-o <OUT>`)
       terrio cog validate <PATH>  Validate Cloud-Optimized GeoTIFF layout
       terrio stac info <FILE|URL> Inspect a STAC Item or FeatureCollection JSON
       terrio stac search <URL>    Query a STAC API endpoint (`--collections`, `--bbox`, `--datetime`, `--limit`)
@@ -114,6 +130,54 @@ pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     }
     if cmd == "buffer" {
         return run_buffer_cmd(sub_args)
+    }
+    if cmd == "dem" {
+        return run_dem_cmd(sub_args)
+    }
+    if cmd == "calc" {
+        return run_calc_cmd(sub_args)
+    }
+    if cmd == "rasterize" {
+        return run_rasterize_cmd(sub_args)
+    }
+    if cmd == "polygonize" {
+        return run_polygonize_cmd(sub_args)
+    }
+    if cmd == "footprint" {
+        return run_footprint_cmd(sub_args)
+    }
+    if cmd == "pixel-info" {
+        return run_pixel_info_cmd(sub_args)
+    }
+    if cmd == "compare" {
+        return run_compare_cmd(sub_args)
+    }
+    if cmd == "fill-nodata" {
+        return run_fill_nodata_cmd(sub_args)
+    }
+    if cmd == "sieve" {
+        return run_sieve_cmd(sub_args)
+    }
+    if cmd == "proximity" {
+        return run_proximity_cmd(sub_args)
+    }
+    if cmd == "viewshed" {
+        return run_viewshed_cmd(sub_args)
+    }
+    if cmd == "pansharpen" {
+        return run_pansharpen_cmd(sub_args)
+    }
+    if cmd == "enhance" {
+        return run_enhance_cmd(sub_args)
+    }
+    if cmd == "raster-tile" {
+        return run_raster_tile_cmd(sub_args)
+    }
+    if cmd == "raster-retile" {
+        return run_raster_retile_cmd(sub_args)
+    }
+    if cmd == "tile-index" {
+        return run_tile_index_cmd(sub_args)
     }
     if cmd == "cog" {
         return run_cog_cmd(sub_args)
