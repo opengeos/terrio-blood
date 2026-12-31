@@ -230,7 +230,8 @@ test "MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and st
             "http://0177.0.0.1/a.tif",
             "http://0x7f.0.0.1/a.tif",
             "http://[0::1]/a.tif",
-            "http://x@safe.example@169.254.169.254/a.tif"
+            "http://x@safe.example@169.254.169.254/a.tif",
+            "http://169.254.169.254\\\\foo/a.tif"
         ]
         for u in bad_urls {
             let req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"terrio_info\",\"arguments\":{\"path\":\"$u\"}}}"

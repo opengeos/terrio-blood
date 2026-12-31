@@ -8,7 +8,7 @@ The `wasm/` workspace member (`terrio_wasm`) compiles to a standalone `wasm32-un
 blood build terrio_wasm --target wasm32-unknown-unknown --emit cdylib -o web/terrio.wasm
 ```
 
-Typical binary size: **1.1 MiB** raw (**532 KiB** gzipped), with **0 WebAssembly imports**.
+Typical binary size: **1.0 MiB** raw (**505 KiB** gzipped), with **0 WebAssembly imports**.
 
 ## Exported C ABI Functions
 

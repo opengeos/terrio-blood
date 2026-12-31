@@ -174,12 +174,12 @@ priv fn mcp_validate_remote_url(uri: str) fails { terrio.TerrioError } {
     }
     let rest_v: view str = url[scheme_end..]
     let rest = rest_v.to_owned()
-    // Authority ends at '/', '?', or '#'
+    // Authority ends at '/', '?', '#', or '\' (WHATWG URL separator)
     let auth_end = rest.len()
     let rb = std.bytes.of_str(rest)
     for i in 0..rb.len() {
         let ch = rb[i]
-        if ch == 47 || ch == 63 || ch == 35 {
+        if ch == 47 || ch == 63 || ch == 35 || ch == 92 {
             auth_end = i
             break
         }
