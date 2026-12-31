@@ -127,21 +127,21 @@ test "VFS URI resolution, LRU block-cached Range reader, and STAC API search via
     let cfg = cfg2.with_route(http.StubRoute.ok(.Get, .Exact { path: "/grid.nc" }, 200, http.ClientHeaders.new(), nc_bytes))
 
     provide { http.Client.Stub(move cfg) } {
-        // Block-cached range reader (block_size = 32 -> reading 10..50 fetches blocks 0 and 1)
+        // Block-cached range reader (block_size = 32; 200 response caches all blocks in 1 request)
         let vfs = CachedHttpVfs.new("https://example.org/data.bin", 32, 8)?
         let slice1 = CachedHttpVfs.read_range(mut vfs, 10, 40)?
         assert slice1.len() == 40
         assert slice1[0] == 10
         assert slice1[39] == 49
-        assert vfs.range_requests == 2
-        assert vfs.cache_hits == 0
+        assert vfs.range_requests == 1
+        assert vfs.cache_hits == 1
 
         // Re-reading overlapping range hits LRU cache without extra HTTP calls
         let slice2 = CachedHttpVfs.read_range(mut vfs, 16, 20)?
         assert slice2.len() == 20
         assert slice2[0] == 16
-        assert vfs.range_requests == 2
-        assert vfs.cache_hits == 2
+        assert vfs.range_requests == 1
+        assert vfs.cache_hits == 3
 
         // Live STAC API search client
         let b = terrio.Bounds2.new(-122.5, 37.5, -122.0, 38.0)?

@@ -1,10 +1,16 @@
-// Pure-Blood LAZ (LASzip VLR, chunk table, Point10 v2 arithmetic range coder) and COPC (octree info & hierarchy).
+// Pure-Blood LAZ (LASzip VLR, chunk table, terrio-blood Point10 arithmetic range coder)
+// and COPC (Cloud-Optimized Point Cloud octree info & hierarchy).
+// Note: LAS/LAZ header, VLR CRS, and COPC octree metadata parsers support all standard LAS 1.2-1.4,
+// LAZ, and COPC files. Point10 chunk compression/decompression uses a terrio-blood Point10 codec
+// tagged in `LazVlr.options` so third-party LASzip streams are rejected explicitly instead of misparsed.
 
 namespace terrio
 
 priv const LAZ_MAX_POINTS: u64 = 10_000_000
 priv const LAZ_MAX_CHUNKS: u64 = 1_000_000
 priv const COPC_MAX_ENTRIES: u64 = 1_000_000
+priv const COPC_MAX_PAGES: u64 = 1024
+priv const TERRIO_LAZ_PT10_OPT: u32 = 0x5442_0001
 
 // -----------------------------------------------------------------------------
 // COPC (Cloud-Optimized Point Cloud) VLR 1 (info) and EVLR 1000 (hierarchy)
@@ -118,10 +124,17 @@ priv fn read_copc_hier_page(
     offset: u64,
     size: u64,
     depth: u64,
+    mut visited: Set<u64>,
     mut out: Vec<CopcEntry>,
 ) fails { TerrioError } {
     if depth > 16 {
         fail TerrioError.Format { message: "COPC hierarchy page recursion limit exceeded" }
+    }
+    if visited.len() >= COPC_MAX_PAGES {
+        fail TerrioError.Format { message: "COPC hierarchy page budget exceeded" }
+    }
+    if !visited.insert(offset) {
+        fail TerrioError.Format { message: "COPC hierarchy contains cyclic or duplicate page offset $offset" }
     }
     if offset > b.len() || size > b.len() - offset || size % 32 != 0 {
         fail TerrioError.Format { message: "COPC hierarchy page out of bounds or misaligned" }
@@ -140,7 +153,7 @@ priv fn read_copc_hier_page(
             if esize <= 0 {
                 fail TerrioError.Format { message: "COPC child hierarchy page has non-positive size" }
             }
-            read_copc_hier_page(b, eoff, esize.to_u64(), depth + 1, mut out)?
+            read_copc_hier_page(b, eoff, esize.to_u64(), depth + 1, mut visited, mut out)?
         } else {
             if out.len() >= COPC_MAX_ENTRIES {
                 fail TerrioError.Format { message: "COPC hierarchy entry count exceeds limit" }
@@ -156,7 +169,8 @@ pub fn read_copc_hierarchy(b: [u8], info: CopcInfo) -> Vec<CopcEntry> fails { Te
     if info.root_hier_size == 0 {
         return out
     }
-    read_copc_hier_page(b, info.root_hier_offset, info.root_hier_size, 0, mut out)?
+    let visited: Set<u64> = Set.new()
+    read_copc_hier_page(b, info.root_hier_offset, info.root_hier_size, 0, mut visited, mut out)?
     out
 }
 
@@ -242,8 +256,8 @@ pub fn parse_laz_vlr(b: [u8]) -> Option<LazVlr> fails { TerrioError } {
 }
 
 // -----------------------------------------------------------------------------
-// LASzip 32-bit Arithmetic Range Coder + Adaptive Symbol Model + IntCompressor
-// (Matches LASzip / Martin Isenburg's arithmeticcoder + integercompressor)
+// 32-bit Arithmetic Range Coder + Adaptive Symbol Model + IntegerCompressor
+// for terrio-blood's chunked Point10 LAZ codec.
 // -----------------------------------------------------------------------------
 
 priv const AC_MIN_LEN: u32 = 0x0100_0000
@@ -788,6 +802,7 @@ priv fn pt0_read_raw(b: [u8], pos: u64) -> RawPt0 fails { TerrioError } {
     }
 }
 
+@overflow(wrap)
 priv fn laz_compress_chunk_pt0(pts: [RawPt0]) -> Vec<u8> {
     if pts.len() == 0 { return [] }
     let out = std.bytes.Bytes.new()
@@ -846,6 +861,7 @@ priv fn laz_compress_chunk_pt0(pts: [RawPt0]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+@overflow(wrap)
 priv fn laz_decompress_chunk_pt0(chunk: [u8], count: u64) -> Vec<RawPt0> fails { TerrioError } {
     if count == 0 { return [] }
     let first = pt0_read_raw(chunk, 0)?
@@ -929,7 +945,7 @@ pub fn write_laz_bytes(pts: Vec<LasPoint>, crs_spec: Option<str>, chunk_size: u3
     laz_vlr.push_byte(2)    // version major
     laz_vlr.push_byte(2)    // version minor
     laz_vlr.push_u16_le(0)  // version revision
-    laz_vlr.push_u32_le(0)  // options
+    laz_vlr.push_u32_le(TERRIO_LAZ_PT10_OPT) // options: terrio-blood Point10 stream marker
     laz_vlr.push_u32_le(chunk_size)
     laz_vlr.push_u64_le((-1i64).to_u64()) // num_special_evlrs
     laz_vlr.push_u64_le((-1i64).to_u64()) // offset_to_special_evlrs
@@ -992,8 +1008,15 @@ pub fn read_laz_bytes(b: [u8]) -> LasCloud fails { TerrioError } {
     if hdr.point_count > LAZ_MAX_POINTS {
         fail TerrioError.Format { message: "LAZ point count ${hdr.point_count} exceeds cap" }
     }
-    if vlr.items.len() == 0 || vlr.items[0].item_type != 6 {
-        fail TerrioError.Unsupported { feature: "LAZ item schema (Point10 format 0 supported; header and COPC metadata are always readable)" }
+    if vlr.compressor != 2
+        || vlr.coder != 0
+        || vlr.options != TERRIO_LAZ_PT10_OPT
+        || vlr.items.len() != 1
+        || vlr.items[0].item_type != 6
+    {
+        fail TerrioError.Unsupported {
+            feature: "LAZ point stream (compressor=${vlr.compressor}, coder=${vlr.coder}, items=${vlr.items.len()}); header and COPC metadata remain readable via parse_las_header / parse_copc_info"
+        }
     }
     let p_off = hdr.offset_to_points.to_u64()
     if p_off + 8 > b.len() {

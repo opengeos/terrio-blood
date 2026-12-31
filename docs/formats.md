@@ -17,7 +17,7 @@
 | **Vector** | KML 2.2 (`.kml`) & GML 3.2 (`.gml`) | Yes | Yes | Streaming XML parser and escaped serializer via `xml` (homogeneous MultiGeometry; heterogeneous GeometryCollections return `Unsupported`) |
 | **Vector** | CSV (WKT or `lon`/`lat` columns) | Yes | Yes | Automatic coordinate or WKT column detection |
 | **Geometry** | OGC WKT & ISO/EWKB WKB | Yes | Yes | Point, LineString, Polygon, MultiPoint, MultiLineString, MultiPolygon |
-| **Point Cloud** | LAS 1.2 to 1.4 & LAZ / COPC | Yes | Yes | Header, VLR CRS (WKT 2112 & GeoKeys 34735-34737), Point10 arithmetic-coded LAZ chunks, COPC info/octree hierarchy, `LasCloud.to_vector_layer` |
+| **Point Cloud** | LAS 1.2 to 1.4 & LAZ / COPC | Yes | Yes | Header, VLR CRS (WKT 2112 & GeoKeys 34735-34737), and COPC info/octree hierarchy for standard files; Point10 arithmetic-coded LAZ chunks use a tagged `terrio-blood` Point10 codec |
 | **Multidim** | Zarr v2 (`.zarray`) & Zarr v3 (`zarr.json`) | Yes | Yes | Multi-chunk 2D arrays across `zstd`, `zlib`, `gzip`, `bytes`/`none` and `f32`/`f64`/`i16`/`u16`/`u8` |
 | **Multidim** | NetCDF-3 (`.nc`, Classic & 64-bit Offset) | Yes | Yes | Dimensions, global/variable attributes, numeric variable decoding, and 2D `f32` NetCDF-3 Classic writer |
 | **Catalog / VFS** | STAC 1.0 / 1.1 & HTTP/S3/GCS/Azure VFS | Yes | No | Local/remote STAC info, live STAC API `/search`, and LRU block-cached HTTP Range VFS |

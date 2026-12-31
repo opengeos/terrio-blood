@@ -771,4 +771,10 @@ test "LAZ Point10 compression, COPC octree hierarchy, multi-chunk Zarr v2/v3, an
     let nc_rt = read_netcdf_var_f64(nc_bytes.view_of(), nc_meta, "elev")?
     assert nc_rt.len() == 6
     for i in 0u64..6 { assert_near(nc_rt[i], nc_vals[i], 1e-5) }
+
+    // 5. Zarr v2 order="F" and non-empty filters are rejected cleanly
+    let bad_order = parse_zarr_v2_meta("{\"zarr_format\":2,\"shape\":[2,2],\"chunks\":[2,2],\"dtype\":\"<f4\",\"compressor\":null,\"order\":\"F\",\"filters\":null}")?
+    assert bad_order.unsupported_codec is .Some(_)
+    let bad_filter = parse_zarr_v2_meta("{\"zarr_format\":2,\"shape\":[2,2],\"chunks\":[2,2],\"dtype\":\"<f4\",\"compressor\":null,\"order\":\"C\",\"filters\":[{\"id\":\"delta\"}]}")?
+    assert bad_filter.unsupported_codec is .Some(_)
 }

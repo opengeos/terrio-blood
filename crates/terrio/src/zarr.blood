@@ -57,6 +57,18 @@ pub fn parse_zarr_v2_meta(text: str) -> ZarrMeta fails { TerrioError } {
     let sep = (try c.str_or("dimension_separator", ".")).ok() ?? "."
     let codec = "none"
     let unsupported_codec: Option<str> = .None
+    let order = (try c.str_or("order", "C")).ok() ?? "C"
+    if order != "C" {
+        unsupported_codec = .Some("order=$order")
+    }
+    if (c.get_field("filters") catch { e => fail TerrioError.Format { message: "Zarr v2 filters error: $e" } }) is .Some(fc) {
+        if (try fc.kind()) is .Ok(.Array) {
+            let fcur = fc
+            if (try fcur.next_elem()) is .Ok(.Some(_)) {
+                unsupported_codec = .Some("zarr v2 filters")
+            }
+        }
+    }
     if (c.get_field("compressor") catch { e => fail TerrioError.Format { message: "Zarr v2 compressor error: $e" } }) is .Some(comp_c) {
         if (try comp_c.kind()) is .Ok(.Object) {
             codec = (try comp_c.str_or("id", "none")).ok() ?? "none"

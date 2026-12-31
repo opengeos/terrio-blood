@@ -150,12 +150,24 @@ pub fn CachedHttpVfs.fetch_block(mut vfs: CachedHttpVfs, blk_idx: u64) -> Vec<u8
     let start = blk_idx * vfs.block_size
     let end = start + vfs.block_size - 1
     let range_hdr = "bytes=$start-$end"
-    let req0 = http.ClientRequest.get(vfs.url)
+    let max_resp = std.num.max(vfs.block_size * 4, 4_194_304)
+    let req0 = http.ClientRequest {
+        method: .Get
+        url: vfs.url.clone()
+        max_response_bytes: max_resp
+    }
     let req = req0.with_header("Range", range_hdr) catch {
         e => fail terrio.TerrioError.Io { path: vfs.url.clone(), message: "VFS Range header error: $e" }
     }
     let resp = http.Client.execute(req) catch {
         e => fail terrio.TerrioError.Io { path: vfs.url.clone(), message: "VFS HTTP Range fetch failed: $e" }
+    }
+    // HTTP 416 Range Not Satisfiable at/past EOF yields an empty block (short read)
+    if resp.status == 416 {
+        vfs.range_requests += 1
+        let empty: Vec<u8> = []
+        let _ = vfs.blocks.put(blk_idx, empty.clone())
+        return empty
     }
     if resp.status != 206 && resp.status != 200 {
         fail terrio.TerrioError.Io { path: vfs.url.clone(), message: "VFS HTTP status ${resp.status}" }
@@ -172,19 +184,32 @@ pub fn CachedHttpVfs.fetch_block(mut vfs: CachedHttpVfs, blk_idx: u64) -> Vec<u8
     } else if resp.status == 200 {
         vfs.total_size = .Some(resp.body.len())
     }
-    let block_data: Vec<u8> = if resp.status == 200 {
-        // Server ignored Range and returned the whole resource; slice the requested block
-        if start >= resp.body.len() {
-            []
-        } else {
-            let slice_end = std.num.min(start + vfs.block_size, resp.body.len())
-            let v: Vec<u8> = Vec.with_capacity(slice_end - start)
-            v.push_bytes(resp.body.view_of()[start..slice_end])
-            v
+    if resp.status == 200 {
+        // Server ignored Range and returned the full resource; populate all blocks in cache once
+        let total = resp.body.len()
+        let nblks = if total == 0 { 1 } else { (total + vfs.block_size - 1) / vfs.block_size }
+        let cap_blks = std.num.min(nblks, vfs.blocks.capacity())
+        let req_blk: Vec<u8> = []
+        for bi in 0u64..cap_blks {
+            let s = bi * vfs.block_size
+            let e = std.num.min(s + vfs.block_size, total)
+            let v: Vec<u8> = Vec.with_capacity(e - s)
+            if e > s {
+                v.push_bytes(resp.body.view_of()[s..e])
+            }
+            if bi == blk_idx {
+                req_blk = v.clone()
+            }
+            let _ = vfs.blocks.put(bi, move v)
         }
-    } else {
-        resp.body
+        if blk_idx >= cap_blks && start < total {
+            let e = std.num.min(start + vfs.block_size, total)
+            req_blk.push_bytes(resp.body.view_of()[start..e])
+            let _ = vfs.blocks.put(blk_idx, req_blk.clone())
+        }
+        return req_blk
     }
+    let block_data = resp.body
     let _ = vfs.blocks.put(blk_idx, block_data.clone())
     block_data
 }

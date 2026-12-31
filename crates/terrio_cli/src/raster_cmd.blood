@@ -59,12 +59,13 @@ pub fn run_info_cmd(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Cli
             }
         }
         let hfmt = terrio.detect_format(path, head.view_of())
-        let needs_full = if tot is .Some(t) && t <= head.len() {
-            false
+        let head_is_complete = tot is .Some(t) && t <= head.len()
+        let cog_head_ok = if hfmt is .GeoTiff | .BigTiff {
+            (try terrio.read_geotiff_meta_bytes(head.view_of())).is_ok()
         } else {
-            // Vector/SQLite/NetCDF formats may need full payload; COG/LAS headers often fit in 64 KiB
-            !(hfmt is .Las | .Laz)
+            false
         }
+        let needs_full = !head_is_complete && !(hfmt is .Las | .Laz) && !cog_head_ok
         if needs_full {
             let full = vfs_read_all(path) catch {
                 e => {

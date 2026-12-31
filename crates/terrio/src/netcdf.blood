@@ -368,15 +368,31 @@ pub fn read_netcdf_var_f64(b: [u8], nc: NetCdfFile, var_name: str) -> Vec<f64> f
         total *= d
     }
     let esz = NetCdfType.elem_size(v.nc_type)
+    if v.begin > b.len() {
+        fail TerrioError.Format { message: "NetCDF variable `$var_name` data offset ${v.begin} out of bounds" }
+    }
+    let avail = b.len() - v.begin
     let out: Vec<f64> = Vec.with_capacity(std.num.min(total, 65536))
     if !v.is_record {
+        if total > avail / esz {
+            fail TerrioError.Format { message: "NetCDF variable `$var_name` data truncated" }
+        }
         for i in 0u64..total {
             out.push(nc_decode_scalar(b, v.begin + i * esz, v.nc_type)?)
         }
     } else {
         let per_rec: u64 = 1
         for di in 1u64..v.shape.len() {
+            if v.shape[di] > 0 && per_rec > NC_MAX_ELEMS / v.shape[di] {
+                fail TerrioError.Format { message: "NetCDF record variable `$var_name` exceeds element limit" }
+            }
             per_rec *= v.shape[di]
+        }
+        if per_rec > avail / esz {
+            fail TerrioError.Format { message: "NetCDF record variable `$var_name` truncated" }
+        }
+        if nc.num_recs > 0 && nc.rec_size > 0 && (nc.num_recs - 1) > (avail - per_rec * esz) / nc.rec_size {
+            fail TerrioError.Format { message: "NetCDF record stride exceeds file length" }
         }
         for r in 0u64..nc.num_recs {
             let rec_base = v.begin + r * nc.rec_size

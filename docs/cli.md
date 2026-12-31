@@ -75,3 +75,5 @@ terrio stac info items.json
 terrio stac search https://earth-search.aws.element84.com/v1/search --collections sentinel-2-l2a --bbox -122.5,37.5,-122.0,38.0 --limit 5
 terrio bench
 ```
+
+> **Note on HTTPS TLS:** Remote `https://`, `s3://`, `gs://`, and `az://` requests use Blood's pure-Blood `tls.Unaudited` layer (with system trust-store certificate and hostname verification enabled, pending an independent third-party cryptographic audit). Local file commands never open network connections.
