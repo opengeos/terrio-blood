@@ -438,10 +438,15 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64, mu
     if fb_field_pos(buf, tbl, 1)? is .Some(xyp) {
         let vp = fb_indirect(buf, xyp)?
         let ncoords = fb_u32(buf, vp)?.to_u64()
-        if ncoords > FGB_MAX_ITEMS || ncoords * 8 > buf.len() - (vp + 4) {
+        if vp + 4 > buf.len() || ncoords > FGB_MAX_ITEMS || ncoords * 8 > buf.len() - (vp + 4) {
             fail TerrioError.Format { message: "FlatGeobuf xy array out of bounds" }
         }
         let npts = ncoords / 2
+        let cost = std.num.max(1u64, npts)
+        if cost > budget {
+            fail TerrioError.Format { message: "FlatGeobuf geometry coordinate budget exceeded" }
+        }
+        budget -= cost
         xy = Vec.with_capacity(npts)
         for i in 0u64..npts {
             let x = fb_f64(buf, vp + 4 + i * 16)?

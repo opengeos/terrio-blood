@@ -33,3 +33,11 @@ test "Phase 11: VSI chained path parsing and ZIP/TAR/GZIP archive round-trips" {
     let txt = std.text.from_utf8(unwrapped)?
     assert txt.contains("ncols 2")
 }
+
+test "Audit Batch 3: TAR empty-target extraction skips non-regular headers" {
+    // Build a 2-entry TAR: first entry is a PAX extended header (typeflag 'x'), second is a regular file
+    let tar_b = make_tar_bytes([("pax_hdr", std.bytes.of_str("20 path=real.txt\n")), ("real.txt", std.bytes.of_str("PAYLOAD"))])
+    tar_b[156] = 'x' // Mark first entry as PAX metadata header
+    let got = extract_tar_entry(tar_b.view_of(), "")?
+    assert std.text.from_utf8(got)? == "PAYLOAD"
+}

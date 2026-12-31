@@ -740,12 +740,15 @@ priv fn clip_ring_bounds(ring: Vec<Point2>, b: Bounds2) -> Option<Vec<Point2>> {
 priv fn clip_polygon_bounds(rings: Vec<Vec<Point2>>, b: Bounds2) -> Option<Vec<Vec<Point2>>> {
     if rings.len() == 0 { return .None }
     let .Some(ext) = clip_ring_bounds(rings[0], b) else { return .None }
+    let net_area = std.f64.abs(ring_signed_area(ext))
     let out: Vec<Vec<Point2>> = [ext]
     for i in 1u64..rings.len() {
         if clip_ring_bounds(rings[i], b) is .Some(hole) {
+            net_area -= std.f64.abs(ring_signed_area(hole))
             out.push(hole)
         }
     }
+    if net_area <= 1e-15 { return .None }
     .Some(out)
 }
 

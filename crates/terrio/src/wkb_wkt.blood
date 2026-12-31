@@ -86,7 +86,7 @@ pub fn to_wkt_geom(g: Geometry) -> str {
 
 priv fn parse_coord_pair(tok: str) -> Point2 fails { TerrioError } {
     let parts: Vec<str> = []
-    for raw in tok.trim().split(" ") {
+    for raw in tok.trim().replace("\t", " ").replace("\r", " ").replace("\n", " ").split(" ") {
         let t = raw.trim()
         if !t.is_empty() { parts.push(t) }
     }
@@ -349,16 +349,25 @@ priv fn wkb_parse_at(b: [u8], start: u64, depth: u64) -> (Geometry, u64) fails {
     let has_z = (raw_type & 0x8000_0000) != 0
     let has_m = (raw_type & 0x4000_0000) != 0
     if (raw_type & 0x2000_0000) != 0 {
+        if pos > b.len() || b.len() - pos < 4 {
+            fail TerrioError.Format { message: "EWKB SRID truncated" }
+        }
         pos += 4
     }
     let base_masked = raw_type & 0x0FFF_FFFF
     let iso_dim = base_masked / 1000
+    if iso_dim > 3 {
+        fail TerrioError.Format { message: "WKB unsupported ISO dimension prefix $iso_dim" }
+    }
     let gtype = base_masked % 1000
     let dims: u64 = 2
         + (if has_z || iso_dim == 1 || iso_dim == 3 { 1u64 } else { 0u64 })
         + (if has_m || iso_dim == 2 || iso_dim == 3 { 1u64 } else { 0u64 })
     match gtype {
         1 => {
+            if pos > b.len() || dims * 8 > b.len() - pos {
+                fail TerrioError.Format { message: "WKB point truncated" }
+            }
             let x = wkb_f64(b, pos, le)?
             let y = wkb_f64(b, pos + 8, le)?
             (.Point(Point2 { x, y }), pos + dims * 8)

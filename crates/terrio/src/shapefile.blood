@@ -143,24 +143,27 @@ pub fn parse_shapefile_bytes(
                     let n_parts = shp_le_u32(shp, pos + 36).to_u64()
                     let n_pts = shp_le_u32(shp, pos + 40).to_u64()
                     let parts_off = pos + 44
-                    let pts_off = parts_off + n_parts * 4
-                    if pts_off + n_pts * 16 > pos + content_bytes {
+                    let avail = content_bytes - 44
+                    if n_parts > avail / 4 || n_pts > (avail - n_parts * 4) / 16 {
                         .None
                     } else {
+                        let pts_off = parts_off + n_parts * 4
                         let part_starts: Vec<u64> = Vec.with_capacity(n_parts)
                         for pi in 0u64..n_parts {
-                            part_starts.push(shp_le_u32(shp, parts_off + pi * 4).to_u64())
+                            let ps = shp_le_u32(shp, parts_off + pi * 4).to_u64()
+                            if ps > n_pts || (pi > 0 && ps < part_starts[pi - 1]) {
+                                fail TerrioError.Format { message: "Shapefile part_starts out of order or out of bounds" }
+                            }
+                            part_starts.push(ps)
                         }
                         let rings: Vec<Vec<Point2>> = []
                         for pi in 0u64..n_parts {
                             let s0 = part_starts[pi]
                             let s1 = if pi + 1 < n_parts { part_starts[pi + 1] } else { n_pts }
                             let pts: Vec<Point2> = []
-                            if s1 >= s0 && s1 <= n_pts {
-                                for k in s0..s1 {
-                                    let po = pts_off + k * 16
-                                    pts.push(Point2 { x: shp_le_f64(shp, po), y: shp_le_f64(shp, po + 8) })
-                                }
+                            for k in s0..s1 {
+                                let po = pts_off + k * 16
+                                pts.push(Point2 { x: shp_le_f64(shp, po), y: shp_le_f64(shp, po + 8) })
                             }
                             rings.push(pts)
                         }
@@ -300,23 +303,57 @@ priv fn orient_ring(pts: Vec<Point2>, want_cw: bool) -> Vec<Point2> {
     }
 }
 
+priv fn shp_point_in_ring(p: Point2, ring: Vec<Point2>) -> bool {
+    if ring.len() < 3 { return false }
+    let inside = false
+    let n = ring.len()
+    let j = n - 1
+    for i in 0u64..n {
+        let pi = ring[i]
+        let pj = ring[j]
+        if (pi.y > p.y) != (pj.y > p.y) {
+            let x_int = (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y) + pi.x
+            if p.x < x_int { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
 /// Classify ESRI Shapefile polygon rings into `Polygon` or `MultiPolygon` by winding order
-/// (clockwise = outer ring, counter-clockwise = hole per ESRI Shapefile spec).
+/// (clockwise = outer ring, counter-clockwise = hole per ESRI Shapefile spec) and point-in-ring containment.
 priv fn classify_shp_polygon_parts(rings: Vec<Vec<Point2>>) -> Geometry {
     if rings.len() <= 1 {
         return .Polygon(rings.clone())
     }
     let polys: Vec<Vec<Vec<Point2>>> = []
+    let holes: Vec<Vec<Point2>> = []
     for r in rings {
         let sa = shp_ring_signed_area(r)
-        if sa <= 0.0 || polys.len() == 0 {
-            // Clockwise outer ring (or first ring fallback) starts a new polygon
+        if sa <= 0.0 || (polys.len() == 0 && holes.len() == 0 && rings.len() == 1) {
             polys.push([r.clone()])
         } else {
-            // Counter-clockwise hole attaches to the most recent outer ring
-            let idx = polys.len() - 1
-            polys[idx].push(r.clone())
+            holes.push(r.clone())
         }
+    }
+    if polys.len() == 0 {
+        // Fallback when all rings were CCW
+        return .Polygon(holes)
+    }
+    for hole in holes {
+        let ha = std.f64.abs(shp_ring_signed_area(hole))
+        let hp = if hole.len() > 0 { hole[0] } else { Point2 { x: 0.0, y: 0.0 } }
+        let best_i: Option<u64> = .None
+        let best_area = std.f64.INFINITY
+        for oi in 0u64..polys.len() {
+            let oa = std.f64.abs(shp_ring_signed_area(polys[oi][0]))
+            if oa > ha + 1e-10 && shp_point_in_ring(hp, polys[oi][0]) && oa < best_area {
+                best_area = oa
+                best_i = .Some(oi)
+            }
+        }
+        let target = best_i ?? (polys.len() - 1)
+        polys[target].push(hole.clone())
     }
     if polys.len() == 1 {
         .Polygon(polys[0].clone())

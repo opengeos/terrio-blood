@@ -228,3 +228,98 @@ test "Phase 8: true polygon overlay (intersection, union, difference, dissolve, 
     let sub = lineref_substring(line, 5.0, 15.0)?
     assert sub.len() == 3 && std.f64.abs(Geometry.length(.LineString(sub)) - 10.0) < 1e-9
 }
+
+test "Audit Batch 3: vector overlay, curves, WKB/WKT, and vector driver hardening" {
+    // 1. Disconnected interior hole in multipoly_boolean: [0,10]^2 \ [3,7]^2 = area 84 with 1 hole
+    let big = make_p8_square(0.0, 0.0, 10.0, 10.0)
+    let inner = make_p8_square(3.0, 3.0, 7.0, 7.0)
+    let donut_opt = geometry_difference(big, inner)
+    assert donut_opt is .Some(_)
+    if donut_opt is .Some(donut) {
+        assert std.f64.abs(Geometry.area(donut) - 84.0) < 1e-4
+        assert donut is .Polygon(rs) && rs.len() == 2
+        // 2. Island inside hole: donut U [4,6]^2 = area 84 + 4 = 88 (hole must stay on big outer, not small island)
+        let island = make_p8_square(4.0, 4.0, 6.0, 6.0)
+        let donut_island_opt = geometry_union(donut, island)
+        assert donut_island_opt is .Some(di) && std.f64.abs(Geometry.area(di) - 88.0) < 1e-4
+        // 3. Clipping donut strictly inside its hole [4,6]^2 must return .None
+        let hole_box = Bounds2.new(4.0, 4.0, 6.0, 6.0)?
+        assert Geometry.clip_bounds(donut, hole_box).is_none()
+    }
+
+    // 4. Bowtie / pinch vertex union of [0,5]^2 and [5,10]^2 touching at (5,5)
+    let bl = make_p8_square(0.0, 0.0, 5.0, 5.0)
+    let tr = make_p8_square(5.0, 5.0, 10.0, 10.0)
+    let bow_opt = geometry_union(bl, tr)
+    assert bow_opt is .Some(bow) && std.f64.abs(Geometry.area(bow) - 50.0) < 1e-4
+
+    // 5. Spatial join Contains must reject a LineString whose endpoints extend outside outer square
+    let sq_layer = VectorLayer {
+        name: "sq"
+        crs_spec: .None
+        features: [Feature { id: .Some(1), geometry: .Some(big), properties: Map.new() }]
+    }
+    let long_line_layer = VectorLayer {
+        name: "ln"
+        crs_spec: .None
+        features: [Feature {
+            id: .Some(1)
+            geometry: .Some(.LineString([Point2 { x: -50.0, y: 5.0 }, Point2 { x: 60.0, y: 5.0 }]))
+            properties: Map.new()
+        }]
+    }
+    let sj_bad = layer_spatial_join(sq_layer, long_line_layer, .Contains, false)
+    assert sj_bad.features.len() == 0
+
+    // 6. ISO WKB ext hostile count (0xFFFFFFFF points) must fail cleanly without OOM
+    let bad_wkb: Vec<u8> = [1, 2, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]
+    assert (try parse_wkb_ext(bad_wkb.view_of())) is .Err(_)
+
+    // 7. Closed 3-point circle in stroke_circular_arc + M dim propagation in CURVEPOLYGON
+    let circ = stroke_circular_arc(Coord4.xy(0.0, 0.0), Coord4.xy(2.0, 0.0), Coord4.xy(0.0, 0.0), 8)
+    assert circ.len() >= 33
+    let cp_m = parse_wkt_ext("CURVEPOLYGON M (CIRCULARSTRING (0 0 10, 2 0 20, 0 0 30))")?
+    if cp_m is .CurvePolygon(rings) {
+        assert rings.len() == 1 && rings[0].len() == 1 && rings[0][0].1[0].m == .Some(10.0) && rings[0][0].1[0].z.is_none()
+    } else {
+        assert false
+    }
+
+    // 8. Truncated MapInfo MIF with huge counts must not hang
+    let hostile_mif = "Version 300\nColumns 999999999999\nData\nPline 999999999999\n"
+    let mif_res = parse_mapinfo_mif_mid(hostile_mif, "")
+    assert mif_res.features.len() <= 1
+
+    // 9. OSM XML attribute boundary: `uid` must not shadow `id`
+    let osm_xml = "<osm><node uid=\"999\" id=\"42\" lat=\"35.0\" lon=\"-84.0\"><tag k=\"name\" v=\"ok\"/></node></osm>"
+    let osm_l = parse_osm_xml_layer(osm_xml)
+    assert osm_l.features.len() == 1
+    assert osm_l.features[0].properties.lookup("osm_id") is .Some(.Int(oid)) && oid == 42
+
+    // 10. CityJSON MultiSurface with 2 surfaces emits MultiPolygon (not Polygon with hole)
+    let cj_multi = "{\"type\":\"CityJSON\",\"version\":\"2.0\",\"vertices\":[[0,0,0],[1,0,0],[1,1,0],[0,1,0],[5,5,0],[6,5,0],[6,6,0],[5,6,0]],\"CityObjects\":{\"b1\":{\"type\":\"Building\",\"geometry\":[{\"type\":\"MultiSurface\",\"lod\":\"1\",\"boundaries\":[[[0,1,2,3]],[[4,5,6,7]]]}]}}}"
+    let cj_l = parse_cityjson_layer(cj_multi)?
+    assert cj_l.features.len() == 1
+    assert cj_l.features[0].geometry is .Some(.MultiPolygon(ps)) && ps.len() == 2
+
+    // 11. XLSX column bomb rejection + self-closing cell handling
+    let bad_sheet = "<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\"><c r=\"ZZZZZZ1\" t=\"inlineStr\"><is><t>x</t></is></c></row></sheetData></worksheet>"
+    let bad_xlsx = make_zip_bytes([("xl/worksheets/sheet1.xml", std.bytes.of_str(bad_sheet))])?
+    assert (try parse_xlsx_bytes(bad_xlsx.view_of())) is .Err(_)
+
+    let sc_sheet = "<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>lon</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>lat</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>name</t></is></c></row><row r=\"2\"><c r=\"A2\"><v>10</v></c><c r=\"B2\"/><c r=\"C2\" t=\"inlineStr\"><is><t>kept</t></is></c></row></sheetData></worksheet>"
+    let sc_xlsx = make_zip_bytes([("xl/worksheets/sheet1.xml", std.bytes.of_str(sc_sheet))])?
+    let sc_l = parse_xlsx_bytes(sc_xlsx.view_of())?
+    assert sc_l.features.len() == 1
+    assert sc_l.features[0].properties.lookup("name") is .Some(.Text(nm)) && nm == "kept"
+
+    // 12. ept.json format detection + WKT tab whitespace + WKB truncated Point Z
+    assert detect_format_path("data/ept.json") is .Ept
+    let tab_pt = parse_wkt_geom("POINT(1.5\t2.5)")?
+    assert tab_pt is .Point(p) && std.f64.abs(p.x - 1.5) < 1e-12 && std.f64.abs(p.y - 2.5) < 1e-12
+    // Point Z (type 1001) needs 24 bytes after 5-byte header, give only 16 bytes
+    let trunc_ptz: Vec<u8> = Vec.filled(21, 0)
+    trunc_ptz[0] = 1
+    trunc_ptz[1] = 0xE9; trunc_ptz[2] = 0x03 // 1001 LE
+    assert (try parse_wkb_geom(trunc_ptz.view_of())) is .Err(_)
+}

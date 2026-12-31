@@ -235,13 +235,16 @@ pub fn extract_tar_entry(raw: [u8], target: str) -> Vec<u8> fails { TerrioError 
         let full_name = if !prefix.is_empty() { "$prefix/$name" } else { name }
         let sz = tar_parse_octal(b[(pos + 124)..(pos + 136)])
         let data_off = pos + 512
-        if data_off + sz > b.len() {
+        if sz > b.len() - data_off {
             fail TerrioError.Format { message: "tar entry `$full_name` truncated" }
         }
-        if full_name == want || (want.is_empty() && b[pos + 156] != '5') {
+        let typeflag = b[pos + 156]
+        let is_regular = typeflag == '0' || typeflag == 0
+        if full_name == want || (want.is_empty() && is_regular) {
             return b[data_off..(data_off + sz)].to_vec()
         }
-        let blocks = (sz + 511) / 512
+        let blocks = if sz == 0 { 0u64 } else { (sz - 1) / 512 + 1 }
+        if blocks > (b.len() - data_off) / 512 { break }
         pos = data_off + blocks * 512
     }
     fail TerrioError.Format { message: "entry `$want` not found in tar archive" }
