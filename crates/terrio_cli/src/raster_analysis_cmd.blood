@@ -1,0 +1,954 @@
+// Phase 6 Raster Processing & Analysis CLI subcommands:
+// dem, calc, rasterize, polygonize, footprint, pixel-info, compare,
+// fill-nodata, sieve, proximity, viewshed, pansharpen, enhance,
+// raster-tile, raster-retile, tile-index.
+
+namespace terrio_cli
+
+priv fn ra_parse_f64(s: str, flag: str) -> f64 fails { terrio.TerrioError } {
+    std.num.parse_f64(s) catch {
+        _ => fail terrio.TerrioError.InvalidArgument { message: "invalid numeric value `$s` for $flag" }
+    }
+}
+
+priv fn ra_parse_u64(s: str, flag: str) -> u64 fails { terrio.TerrioError } {
+    std.num.parse_u64(s) catch {
+        _ => fail terrio.TerrioError.InvalidArgument { message: "invalid integer value `$s` for $flag" }
+    }
+}
+
+/// `terrio dem <hillshade|slope|aspect|tri|tpi|roughness|color-relief|contours> <SRC> <DST> [OPTIONS]`
+pub fn run_dem_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("error: usage `terrio dem <hillshade|slope|aspect|tri|tpi|roughness|color-relief|contours> <SRC> <DST> [OPTIONS]`")
+        return 2
+    }
+    let mode = std.text.ascii_lower_str(args[0])
+    let opts = terrio.DemOptions.default()
+    let pos: Vec<str> = []
+    let ramp_path: Option<str> = .None
+    let cr_mode: terrio.ColorReliefMode = .Interpolate
+    let cr_alpha = false
+    let contour_interval = 10.0
+    let contour_offset = 0.0
+    let contour_levels: Vec<f64> = []
+    let elev_field = "elev"
+
+    let res = try {
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--azimuth" && i + 1 < args.len() {
+                opts = terrio.DemOptions { azimuth: ra_parse_f64(args[i + 1], "--azimuth")?, ..opts }
+                i += 2
+            } else if a == "--altitude" && i + 1 < args.len() {
+                opts = terrio.DemOptions { altitude: ra_parse_f64(args[i + 1], "--altitude")?, ..opts }
+                i += 2
+            } else if (a == "--z-factor" || a == "-z") && i + 1 < args.len() {
+                opts = terrio.DemOptions { z_factor: ra_parse_f64(args[i + 1], "--z-factor")?, ..opts }
+                i += 2
+            } else if (a == "--scale" || a == "-s") && i + 1 < args.len() {
+                opts = terrio.DemOptions { scale: ra_parse_f64(args[i + 1], "--scale")?, ..opts }
+                i += 2
+            } else if a == "--multidirectional" {
+                opts = terrio.DemOptions { multidirectional: true, ..opts }
+                i += 1
+            } else if a == "--combined" {
+                opts = terrio.DemOptions { combined: true, ..opts }
+                i += 1
+            } else if a == "--no-edges" {
+                opts = terrio.DemOptions { compute_edges: false, ..opts }
+                i += 1
+            } else if a == "--percent" || a == "-p" {
+                opts = terrio.DemOptions { slope_percent: true, ..opts }
+                i += 1
+            } else if a == "--trigonometric" {
+                opts = terrio.DemOptions { aspect_trigonometric: true, ..opts }
+                i += 1
+            } else if a == "--zero-for-flat" {
+                opts = terrio.DemOptions { zero_for_flat: true, ..opts }
+                i += 1
+            } else if (a == "--color-file" || a == "--ramp") && i + 1 < args.len() {
+                ramp_path = .Some(args[i + 1].clone())
+                i += 2
+            } else if a == "--alpha" {
+                cr_alpha = true
+                i += 1
+            } else if a == "--nearest" {
+                cr_mode = .Nearest
+                i += 1
+            } else if a == "--exact" {
+                cr_mode = .Exact
+                i += 1
+            } else if (a == "--interval" || a == "-i") && i + 1 < args.len() {
+                contour_interval = ra_parse_f64(args[i + 1], "--interval")?
+                i += 2
+            } else if a == "--offset" && i + 1 < args.len() {
+                contour_offset = ra_parse_f64(args[i + 1], "--offset")?
+                i += 2
+            } else if a == "--levels" && i + 1 < args.len() {
+                for tok in args[i + 1].split(",") {
+                    let t = tok.trim()
+                    if !t.is_empty() {
+                        contour_levels.push(ra_parse_f64(t, "--levels")?)
+                    }
+                }
+                i += 2
+            } else if a == "--elev-field" && i + 1 < args.len() {
+                elev_field = args[i + 1].clone()
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() < 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "dem requires <SRC> and <DST>" }
+        }
+        let src_path = pos[0]
+        let dst_path = pos[1]
+        let dem = terrio.read_geotiff_file(src_path)?
+        if mode == "contours" || mode == "contour" {
+            let copts = terrio.ContourOptions {
+                interval: contour_interval
+                offset: contour_offset
+                fixed_levels: contour_levels
+                elev_field
+            }
+            let layer = terrio.dem_contours(dem, copts)?
+            write_any_vector_file(dst_path, layer)?
+            "Wrote ${layer.features.len()} contour features to $dst_path\n"
+        } else if mode == "color-relief" {
+            let rp = match ramp_path {
+                .Some(p) => p
+                .None => {
+                    if pos.len() >= 3 {
+                        // Also accept positional `<SRC> <RAMP> <DST>`
+                        let rpath = pos[1]
+                        let out_p = pos[2]
+                        let ramp_txt = std.sys.Fs.read_text(rpath) catch {
+                            std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: rpath.clone(), message: "failed to read color ramp: $kind" }
+                            std.Malformed { .. } => fail terrio.TerrioError.Format { message: "color ramp is not valid UTF-8" }
+                        }
+                        let (stops, nv) = terrio.parse_color_ramp(ramp_txt)?
+                        let out_buf = terrio.dem_color_relief(dem, stops, cr_mode, cr_alpha, nv)?
+                        terrio.write_geotiff_file(out_p, out_buf, terrio.GeoTiffWriteOptions.default())?
+                        return write_out("Wrote color-relief (${out_buf.width}x${out_buf.height}) to $out_p\n")
+                    }
+                    fail terrio.TerrioError.InvalidArgument { message: "color-relief requires `--color-file <RAMP>`" }
+                }
+            }
+            let ramp_txt = std.sys.Fs.read_text(rp) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: rp.clone(), message: "failed to read color ramp: $kind" }
+                std.Malformed { .. } => fail terrio.TerrioError.Format { message: "color ramp is not valid UTF-8" }
+            }
+            let (stops, nv) = terrio.parse_color_ramp(ramp_txt)?
+            let out_buf = terrio.dem_color_relief(dem, stops, cr_mode, cr_alpha, nv)?
+            terrio.write_geotiff_file(dst_path, out_buf, terrio.GeoTiffWriteOptions.default())?
+            "Wrote color-relief (${out_buf.width}x${out_buf.height}) to $dst_path\n"
+        } else {
+            let out_buf = match mode {
+                "hillshade" => terrio.dem_hillshade(dem, opts)?
+                "slope" => terrio.dem_slope(dem, opts)?
+                "aspect" => terrio.dem_aspect(dem, opts)?
+                "tri" => terrio.dem_tri(dem, opts.compute_edges)?
+                "tpi" => terrio.dem_tpi(dem, opts.compute_edges)?
+                "roughness" => terrio.dem_roughness(dem, opts.compute_edges)?
+                _ => fail terrio.TerrioError.InvalidArgument { message: "unknown dem mode `$mode`" }
+            }
+            terrio.write_geotiff_file(dst_path, out_buf, terrio.GeoTiffWriteOptions.default())?
+            "Wrote $mode (${out_buf.width}x${out_buf.height}) to $dst_path\n"
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio calc --expr <EXPR> -A <FILE> [-B <FILE> ...] -o <DST>` (or `<EXPR> <SRC> <DST>`)
+pub fn run_calc_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let expr: Option<str> = .None
+    let out_path: Option<str> = .None
+    let named_paths: Vec<(str, str, u64)> = []
+    let pos: Vec<str> = []
+    let nd: Option<f64> = .Some(-9999.0)
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--expr" || a == "--calc" || a == "-e") && i + 1 < args.len() {
+                expr = .Some(args[i + 1].clone())
+                i += 2
+            } else if (a == "-o" || a == "--output") && i + 1 < args.len() {
+                out_path = .Some(args[i + 1].clone())
+                i += 2
+            } else if a == "--nodata" && i + 1 < args.len() {
+                nd = .Some(ra_parse_f64(args[i + 1], "--nodata")?)
+                i += 2
+            } else if a.len() == 2 && a.starts_with("-") && i + 1 < args.len() {
+                let letter_v: view str = a[1..2]
+                let letter = letter_v.to_owned()
+                if letter != "h" {
+                    named_paths.push((letter, args[i + 1].clone(), 0))
+                    i += 2
+                } else {
+                    i += 1
+                }
+            } else if a == "--input" && i + 1 < args.len() {
+                let spec = args[i + 1]
+                let eq = spec.find("=") catch { NotFound => fail terrio.TerrioError.InvalidArgument { message: "--input must be NAME=PATH" } }
+                let k: view str = spec[0..eq]
+                let v: view str = spec[(eq + 1)..spec.len()]
+                named_paths.push((k.to_owned(), v.to_owned(), 0))
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if expr is .None && pos.len() == 3 {
+            expr = .Some(pos[0].clone())
+            named_paths.push(("A", pos[1].clone(), 0))
+            out_path = .Some(pos[2].clone())
+        }
+        let ex = match expr {
+            .Some(s) => s
+            .None => fail terrio.TerrioError.InvalidArgument { message: "usage `terrio calc --expr <EXPR> -A <SRC> [-B <SRC>] -o <DST>`" }
+        }
+        let dst = match out_path {
+            .Some(s) => s
+            .None => fail terrio.TerrioError.InvalidArgument { message: "calc requires `-o <DST>`" }
+        }
+        if named_paths.len() == 0 {
+            fail terrio.TerrioError.InvalidArgument { message: "calc requires at least one raster input (`-A <FILE>`)" }
+        }
+        let inputs: Vec<terrio.CalcInput> = []
+        for np in named_paths {
+            let r = terrio.read_geotiff_file(np.1)?
+            inputs.push(terrio.CalcInput { name: np.0.clone(), raster: r, band: np.2 })
+        }
+        let out_buf = terrio.eval_raster_calc(ex, inputs, .F32, nd)?
+        terrio.write_geotiff_file(dst, out_buf, terrio.GeoTiffWriteOptions.default())?
+        "Wrote calc result (${out_buf.width}x${out_buf.height}) to $dst\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio rasterize <SRC_VEC> <DST_TIF> --width W --height H [--burn V] [--attribute F] [--bounds ...]`
+pub fn run_rasterize_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let width: u64 = 256
+    let height: u64 = 256
+    let burn = 1.0
+    let init_v = 0.0
+    let attr: Option<str> = .None
+    let bounds: Option<terrio.Bounds2> = .None
+    let all_touched = false
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--width" && i + 1 < args.len() {
+                width = ra_parse_u64(args[i + 1], "--width")?
+                i += 2
+            } else if a == "--height" && i + 1 < args.len() {
+                height = ra_parse_u64(args[i + 1], "--height")?
+                i += 2
+            } else if a == "--burn" && i + 1 < args.len() {
+                burn = ra_parse_f64(args[i + 1], "--burn")?
+                i += 2
+            } else if a == "--init" && i + 1 < args.len() {
+                init_v = ra_parse_f64(args[i + 1], "--init")?
+                i += 2
+            } else if (a == "--attribute" || a == "-a") && i + 1 < args.len() {
+                attr = .Some(args[i + 1].clone())
+                i += 2
+            } else if a == "--all-touched" {
+                all_touched = true
+                i += 1
+            } else if a == "--bounds" && i + 4 < args.len() {
+                let b0 = ra_parse_f64(args[i + 1], "--bounds")?
+                let b1 = ra_parse_f64(args[i + 2], "--bounds")?
+                let b2 = ra_parse_f64(args[i + 3], "--bounds")?
+                let b3 = ra_parse_f64(args[i + 4], "--bounds")?
+                bounds = .Some(terrio.Bounds2.new(b0, b1, b2, b3)?)
+                i += 5
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio rasterize <SRC> <DST> [--width W] [--height H] [--burn V] [--attribute F]`" }
+        }
+        let layer = read_any_vector_file(pos[0])?
+        let opts = terrio.RasterizeOptions {
+            width
+            height
+            bounds
+            burn_value: burn
+            attribute: attr
+            init_value: init_v
+            nodata: .Some(init_v)
+            pixel_type: .F32
+            all_touched
+        }
+        let out_buf = terrio.rasterize_layer(layer, opts)?
+        terrio.write_geotiff_file(pos[1], out_buf, terrio.GeoTiffWriteOptions.default())?
+        "Rasterized ${layer.features.len()} features to ${pos[1]} (${width}x${height})\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio polygonize <SRC_TIF> <DST_VEC> [--band 1] [--8-connected] [--field DN] [--ignore-zero]`
+pub fn run_polygonize_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let band: u64 = 0
+    let opts = terrio.PolygonizeOptions.default()
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--band" && i + 1 < args.len() {
+                let b1 = ra_parse_u64(args[i + 1], "--band")?
+                if b1 == 0 { fail terrio.TerrioError.InvalidArgument { message: "--band is 1-based" } }
+                band = b1 - 1
+                i += 2
+            } else if a == "--8-connected" || a == "-8" {
+                opts = terrio.PolygonizeOptions { connectedness_8: true, ..opts }
+                i += 1
+            } else if a == "--ignore-zero" {
+                opts = terrio.PolygonizeOptions { ignore_zero: true, ..opts }
+                i += 1
+            } else if a == "--field" && i + 1 < args.len() {
+                opts = terrio.PolygonizeOptions { field_name: args[i + 1].clone(), ..opts }
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio polygonize <SRC> <DST> [--band N] [--8-connected] [--field NAME]`" }
+        }
+        let buf = terrio.read_geotiff_file(pos[0])?
+        let layer = terrio.polygonize_raster(buf, band, opts)?
+        write_any_vector_file(pos[1], layer)?
+        "Polygonized ${layer.features.len()} regions to ${pos[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio footprint <SRC_TIF> <DST_VEC> [--convex-hull]`
+pub fn run_footprint_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let convex = false
+    let pos: Vec<str> = []
+    for a in args {
+        if a == "--convex-hull" { convex = true } else { pos.push(a.clone()) }
+    }
+    if pos.len() != 2 {
+        std.sys.Stdio.eprintln("error: usage `terrio footprint <SRC> <DST> [--convex-hull]`")
+        return 2
+    }
+    let res = try {
+        let buf = terrio.read_geotiff_file(pos[0])?
+        let layer = terrio.raster_footprint(buf, terrio.FootprintOptions { convex_hull: convex })?
+        write_any_vector_file(pos[1], layer)?
+        "Wrote footprint (${layer.features.len()} feature(s)) to ${pos[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio pixel-info <SRC_TIF> (--x X --y Y | --col C --row R)`
+pub fn run_pixel_info_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let x_opt: Option<f64> = .None
+    let y_opt: Option<f64> = .None
+    let col_opt: Option<u64> = .None
+    let row_opt: Option<u64> = .None
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--x" && i + 1 < args.len() {
+                x_opt = .Some(ra_parse_f64(args[i + 1], "--x")?)
+                i += 2
+            } else if a == "--y" && i + 1 < args.len() {
+                y_opt = .Some(ra_parse_f64(args[i + 1], "--y")?)
+                i += 2
+            } else if a == "--col" && i + 1 < args.len() {
+                col_opt = .Some(ra_parse_u64(args[i + 1], "--col")?)
+                i += 2
+            } else if a == "--row" && i + 1 < args.len() {
+                row_opt = .Some(ra_parse_u64(args[i + 1], "--row")?)
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 1 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio pixel-info <SRC> (--x X --y Y | --col C --row R)`" }
+        }
+        let buf = terrio.read_geotiff_file(pos[0])?
+        let sample = if col_opt is .Some(c) && row_opt is .Some(r) {
+            terrio.sample_pixel_at_col_row(buf, c, r)?
+        } else if x_opt is .Some(x) && y_opt is .Some(y) {
+            terrio.sample_pixel_at_xy(buf, x, y)?
+        } else {
+            fail terrio.TerrioError.InvalidArgument { message: "pixel-info requires either `--x X --y Y` or `--col C --row R`" }
+        }
+        let xs = fmt_f64_trim(sample.x, 6)
+        let ys = fmt_f64_trim(sample.y, 6)
+        let out = "Pixel: (${sample.col}, ${sample.row})\nWorld: ($xs, $ys)\n"
+        for b in 0u64..sample.values.len() {
+            let bnum = b + 1
+            let vs = if sample.values[b] is .Some(v) { fmt_f64_trim(v, 6) } else { "nodata" }
+            out.push("Band $bnum: $vs\n")
+        }
+        out
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio compare <A> <B> [--tolerance 1e-6] [--diff-out DIFF.tif]`
+pub fn run_compare_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let tol = 1e-6
+    let diff_out: Option<str> = .None
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--tolerance" && i + 1 < args.len() {
+                tol = ra_parse_f64(args[i + 1], "--tolerance")?
+                i += 2
+            } else if a == "--diff-out" && i + 1 < args.len() {
+                diff_out = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio compare <A> <B> [--tolerance T] [--diff-out PATH]`" }
+        }
+        let ra = terrio.read_geotiff_file(pos[0])?
+        let rb = terrio.read_geotiff_file(pos[1])?
+        let (rep, dbuf) = terrio.compare_rasters(ra, rb, tol, diff_out.is_some())
+        if diff_out is .Some(dp) && dbuf is .Some(db) {
+            terrio.write_geotiff_file(dp, db, terrio.GeoTiffWriteOptions.default())?
+        }
+        let status = if rep.equal { "EQUAL" } else { "DIFFER" }
+        let out = "Result: $status\n"
+        for note in rep.notes {
+            out.push("Note:   $note\n")
+        }
+        for bd in rep.band_diffs {
+            let bnum = bd.band + 1
+            let mx = fmt_f64_trim(bd.max_abs_diff, 6)
+            let mae = fmt_f64_trim(bd.mae, 6)
+            let rmse = fmt_f64_trim(bd.rmse, 6)
+            out.push("Band $bnum: max_diff=$mx mae=$mae rmse=$rmse changed=${bd.changed_pixels} nodata_mismatch=${bd.nodata_mismatch}\n")
+        }
+        (rep.equal, out)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    let rc = write_out(res.1)
+    if rc != 0 { rc } else if res.0 { 0 } else { 1 }
+}
+
+/// `terrio fill-nodata <SRC> <DST> [--max-distance 100] [--smoothing 0] [--band 1]`
+pub fn run_fill_nodata_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let max_d: u64 = 100
+    let smooth: u64 = 0
+    let band: u64 = 0
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--max-distance" || a == "-md") && i + 1 < args.len() {
+                max_d = ra_parse_u64(args[i + 1], "--max-distance")?
+                i += 2
+            } else if (a == "--smoothing" || a == "-si") && i + 1 < args.len() {
+                smooth = ra_parse_u64(args[i + 1], "--smoothing")?
+                i += 2
+            } else if a == "--band" && i + 1 < args.len() {
+                let b1 = ra_parse_u64(args[i + 1], "--band")?
+                if b1 == 0 { fail terrio.TerrioError.InvalidArgument { message: "--band is 1-based" } }
+                band = b1 - 1
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio fill-nodata <SRC> <DST> [--max-distance N] [--smoothing N]`" }
+        }
+        let buf = terrio.read_geotiff_file(pos[0])?
+        let out_buf = terrio.fill_nodata(buf, band, max_d, smooth)?
+        terrio.write_geotiff_file(pos[1], out_buf, terrio.GeoTiffWriteOptions.default())?
+        "Filled nodata into ${pos[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio sieve <SRC> <DST> [--threshold 4] [--8-connected] [--band 1]`
+pub fn run_sieve_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let thresh: u64 = 4
+    let conn8 = false
+    let band: u64 = 0
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--threshold" || a == "-st") && i + 1 < args.len() {
+                thresh = ra_parse_u64(args[i + 1], "--threshold")?
+                i += 2
+            } else if a == "--8-connected" || a == "-8" {
+                conn8 = true
+                i += 1
+            } else if a == "--band" && i + 1 < args.len() {
+                let b1 = ra_parse_u64(args[i + 1], "--band")?
+                if b1 == 0 { fail terrio.TerrioError.InvalidArgument { message: "--band is 1-based" } }
+                band = b1 - 1
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio sieve <SRC> <DST> [--threshold N] [--8-connected]`" }
+        }
+        let buf = terrio.read_geotiff_file(pos[0])?
+        let out_buf = terrio.sieve_raster(buf, band, thresh, conn8)?
+        terrio.write_geotiff_file(pos[1], out_buf, terrio.GeoTiffWriteOptions.default())?
+        "Sieved ${pos[0]} (threshold=$thresh) into ${pos[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio proximity <SRC> <DST> [--values V1,V2] [--geo] [--max-distance D] [--band 1]`
+pub fn run_proximity_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let opts = terrio.ProximityOptions.default()
+    let band: u64 = 0
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--values" && i + 1 < args.len() {
+                let vs: Vec<f64> = []
+                for tok in args[i + 1].split(",") {
+                    let t = tok.trim()
+                    if !t.is_empty() { vs.push(ra_parse_f64(t, "--values")?) }
+                }
+                opts = terrio.ProximityOptions { target_values: vs, ..opts }
+                i += 2
+            } else if a == "--geo" || a == "--geo-units" {
+                opts = terrio.ProximityOptions { geo_units: true, ..opts }
+                i += 1
+            } else if a == "--max-distance" && i + 1 < args.len() {
+                let md = ra_parse_f64(args[i + 1], "--max-distance")?
+                opts = terrio.ProximityOptions { max_distance: .Some(md), ..opts }
+                i += 2
+            } else if a == "--band" && i + 1 < args.len() {
+                let b1 = ra_parse_u64(args[i + 1], "--band")?
+                if b1 == 0 { fail terrio.TerrioError.InvalidArgument { message: "--band is 1-based" } }
+                band = b1 - 1
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio proximity <SRC> <DST> [--values V1,V2] [--geo] [--max-distance D]`" }
+        }
+        let buf = terrio.read_geotiff_file(pos[0])?
+        let out_buf = terrio.proximity_raster(buf, band, opts)?
+        terrio.write_geotiff_file(pos[1], out_buf, terrio.GeoTiffWriteOptions.default())?
+        "Computed proximity raster into ${pos[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio viewshed <SRC_DEM> <DST> --ox X --oy Y [--oz H] [--tz H] [--max-distance D]`
+pub fn run_viewshed_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let ox_opt: Option<f64> = .None
+    let oy_opt: Option<f64> = .None
+    let oz = 1.75
+    let tz = 0.0
+    let max_d = 0.0
+    let curv: f64 = 0.85714
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--ox" || a == "-ox") && i + 1 < args.len() {
+                ox_opt = .Some(ra_parse_f64(args[i + 1], "--ox")?)
+                i += 2
+            } else if (a == "--oy" || a == "-oy") && i + 1 < args.len() {
+                oy_opt = .Some(ra_parse_f64(args[i + 1], "--oy")?)
+                i += 2
+            } else if (a == "--oz" || a == "--observer-height") && i + 1 < args.len() {
+                oz = ra_parse_f64(args[i + 1], "--oz")?
+                i += 2
+            } else if (a == "--tz" || a == "--target-height") && i + 1 < args.len() {
+                tz = ra_parse_f64(args[i + 1], "--tz")?
+                i += 2
+            } else if a == "--max-distance" && i + 1 < args.len() {
+                max_d = ra_parse_f64(args[i + 1], "--max-distance")?
+                i += 2
+            } else if a == "--no-curvature" {
+                curv = 0.0
+                i += 1
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio viewshed <DEM> <DST> --ox X --oy Y [--oz H] [--max-distance D]`" }
+        }
+        let ox = match ox_opt { .Some(v) => v, .None => fail terrio.TerrioError.InvalidArgument { message: "viewshed requires --ox" } }
+        let oy = match oy_opt { .Some(v) => v, .None => fail terrio.TerrioError.InvalidArgument { message: "viewshed requires --oy" } }
+        let dem = terrio.read_geotiff_file(pos[0])?
+        let base = terrio.ViewshedOptions.at(ox, oy)
+        let opts = terrio.ViewshedOptions {
+            observer_height: oz
+            target_height: tz
+            max_distance: max_d
+            curvature_coeff: curv
+            ..base
+        }
+        let out_buf = terrio.viewshed_raster(dem, opts)?
+        terrio.write_geotiff_file(pos[1], out_buf, terrio.GeoTiffWriteOptions.default())?
+        "Computed viewshed into ${pos[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio pansharpen <PAN> <MS> <DST> [--weights W1,W2,...]`
+pub fn run_pansharpen_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let weights: Vec<f64> = []
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--weights" && i + 1 < args.len() {
+                for tok in args[i + 1].split(",") {
+                    let t = tok.trim()
+                    if !t.is_empty() { weights.push(ra_parse_f64(t, "--weights")?) }
+                }
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 3 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio pansharpen <PAN> <MS> <DST> [--weights W1,W2,...]`" }
+        }
+        let pan = terrio.read_geotiff_file(pos[0])?
+        let ms = terrio.read_geotiff_file(pos[1])?
+        let out_buf = terrio.pansharpen_brovey(pan, ms, weights, .Bilinear)?
+        terrio.write_geotiff_file(pos[2], out_buf, terrio.GeoTiffWriteOptions.default())?
+        "Pansharpened (${out_buf.width}x${out_buf.height}, ${out_buf.band_count} bands) into ${pos[2]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio enhance <SRC> <DST> [--method percentile|minmax|gamma|histeq] [--low 2] [--high 98] [--gamma 1.0]`
+pub fn run_enhance_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let method: terrio.EnhanceMethod = .PercentileStretch
+    let p_low = 2.0
+    let p_high = 98.0
+    let gamma = 1.0
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--method" && i + 1 < args.len() {
+                let m = std.text.ascii_lower_str(args[i + 1])
+                method = match m {
+                    "percentile" | "stretch" => .PercentileStretch
+                    "minmax" | "linear" => .MinMaxStretch
+                    "gamma" => .Gamma
+                    "histeq" | "hist-eq" => .HistEq
+                    _ => fail terrio.TerrioError.InvalidArgument { message: "unknown enhance method `$m`" }
+                }
+                i += 2
+            } else if a == "--low" && i + 1 < args.len() {
+                p_low = ra_parse_f64(args[i + 1], "--low")?
+                i += 2
+            } else if a == "--high" && i + 1 < args.len() {
+                p_high = ra_parse_f64(args[i + 1], "--high")?
+                i += 2
+            } else if a == "--gamma" && i + 1 < args.len() {
+                gamma = ra_parse_f64(args[i + 1], "--gamma")?
+                method = .Gamma
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio enhance <SRC> <DST> [--method percentile|minmax|gamma|histeq]`" }
+        }
+        let buf = terrio.read_geotiff_file(pos[0])?
+        let out_buf = terrio.enhance_raster(buf, method, p_low, p_high, gamma)?
+        terrio.write_geotiff_file(pos[1], out_buf, terrio.GeoTiffWriteOptions.default())?
+        "Enhanced ${pos[0]} into ${pos[1]}\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio raster-tile <SRC> <OUT_DIR> --zoom Z [--min-zoom Z0 --max-zoom Z1] [--tile-size 256] [--tms]`
+pub fn run_raster_tile_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let min_z: u32 = 0
+    let max_z: u32 = 0
+    let tile_size: u64 = 256
+    let tms = false
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--zoom" || a == "-z") && i + 1 < args.len() {
+                let z = ra_parse_u64(args[i + 1], "--zoom")?.to_u32()
+                min_z = z
+                max_z = z
+                i += 2
+            } else if a == "--min-zoom" && i + 1 < args.len() {
+                min_z = ra_parse_u64(args[i + 1], "--min-zoom")?.to_u32()
+                i += 2
+            } else if a == "--max-zoom" && i + 1 < args.len() {
+                max_z = ra_parse_u64(args[i + 1], "--max-zoom")?.to_u32()
+                i += 2
+            } else if a == "--tile-size" && i + 1 < args.len() {
+                tile_size = ra_parse_u64(args[i + 1], "--tile-size")?
+                i += 2
+            } else if a == "--tms" {
+                tms = true
+                i += 1
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio raster-tile <SRC> <OUT_DIR> --zoom Z [--tile-size 256] [--tms]`" }
+        }
+        if max_z < min_z {
+            fail terrio.TerrioError.InvalidArgument { message: "--max-zoom must be >= --min-zoom" }
+        }
+        let buf = terrio.read_geotiff_file(pos[0])?
+        let out_dir = pos[1]
+        let total: u64 = 0
+        for z in min_z..=max_z {
+            let tiles = terrio.raster_xyz_tiles(buf, z, tile_size, tms, .Bilinear)?
+            for tile in tiles {
+                let dir = "$out_dir/${tile.z}/${tile.x}"
+                std.sys.Fs.make_dir_all(dir) catch {
+                    std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: dir.clone(), message: "mkdir failed: $kind" }
+                }
+                let tpath = "$dir/${tile.y}.tif"
+                terrio.write_geotiff_file(tpath, tile.raster, terrio.GeoTiffWriteOptions.default())?
+                total += 1
+            }
+        }
+        "Wrote $total XYZ tiles under $out_dir\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio raster-retile <SRC> <OUT_DIR> [--tile-width 256] [--tile-height 256] [--overlap 0]`
+pub fn run_raster_retile_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let tw: u64 = 256
+    let th: u64 = 256
+    let overlap: u64 = 0
+    let pos: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--tile-width" && i + 1 < args.len() {
+                tw = ra_parse_u64(args[i + 1], "--tile-width")?
+                i += 2
+            } else if a == "--tile-height" && i + 1 < args.len() {
+                th = ra_parse_u64(args[i + 1], "--tile-height")?
+                i += 2
+            } else if a == "--overlap" && i + 1 < args.len() {
+                overlap = ra_parse_u64(args[i + 1], "--overlap")?
+                i += 2
+            } else {
+                pos.push(a.clone())
+                i += 1
+            }
+        }
+        if pos.len() != 2 {
+            fail terrio.TerrioError.InvalidArgument { message: "usage `terrio raster-retile <SRC> <OUT_DIR> [--tile-width W] [--tile-height H] [--overlap N]`" }
+        }
+        let buf = terrio.read_geotiff_file(pos[0])?
+        let tiles = terrio.raster_retile(buf, tw, th, overlap)?
+        let out_dir = pos[1]
+        std.sys.Fs.make_dir_all(out_dir) catch {
+            std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: out_dir.clone(), message: "mkdir failed: $kind" }
+        }
+        for t in tiles {
+            let tpath = "$out_dir/tile_${t.row_idx}_${t.col_idx}.tif"
+            terrio.write_geotiff_file(tpath, t.raster, terrio.GeoTiffWriteOptions.default())?
+        }
+        "Retiled into ${tiles.len()} tiles under $out_dir\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}
+
+/// `terrio tile-index <IN1> [IN2...] -o <OUT_VEC> [--field location]`
+pub fn run_tile_index_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let out_path: Option<str> = .None
+    let field = "location"
+    let inputs: Vec<str> = []
+
+    let res = try {
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if (a == "-o" || a == "--output") && i + 1 < args.len() {
+                out_path = .Some(args[i + 1].clone())
+                i += 2
+            } else if a == "--field" && i + 1 < args.len() {
+                field = args[i + 1].clone()
+                i += 2
+            } else {
+                inputs.push(a.clone())
+                i += 1
+            }
+        }
+        let dst = match out_path {
+            .Some(s) => s
+            .None => fail terrio.TerrioError.InvalidArgument { message: "usage `terrio tile-index <IN1> [IN2...] -o <OUT_VEC>`" }
+        }
+        if inputs.len() == 0 {
+            fail terrio.TerrioError.InvalidArgument { message: "tile-index requires at least one input raster" }
+        }
+        let entries: Vec<terrio.TileIndexEntry> = []
+        for p in inputs {
+            let raw = std.sys.Fs.read(p) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: p.clone(), message: "failed to read $p: $kind" }
+            }
+            let meta = terrio.read_geotiff_meta_bytes(raw.view_of())?
+            entries.push(terrio.TileIndexEntry {
+                location: p.clone()
+                bounds: terrio.RasterBuffer.bounds(meta)
+                crs_spec: meta.crs_spec.clone()
+                width: meta.width
+                height: meta.height
+            })
+        }
+        let layer = terrio.build_tile_index_layer(entries, field)
+        write_any_vector_file(dst, layer)?
+        "Wrote tile index with ${layer.features.len()} footprints to $dst\n"
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1
+        }
+    }
+    write_out(res)
+}

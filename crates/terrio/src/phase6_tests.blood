@@ -1,0 +1,265 @@
+// Phase 6 unit and integration tests: DEM derivatives, band math calc, rasterize,
+// polygonize, exact footprint with holes, pixel-info, compare, fill-nodata, sieve,
+// proximity EDT, viewshed, Brovey pansharpen, enhance, raster-tile/retile, tile-index.
+
+namespace terrio
+
+priv fn make_test_dem(w: u64, h: u64, data: Vec<f64>, nd: Option<f64> = .Some(-9999.0)) -> RasterBuffer {
+    let gt = GeoTransform { c: 0.0, a: 10.0, b: 0.0, f: h.to_f64() * 10.0, d: 0.0, e: -10.0 }
+    RasterBuffer {
+        width: w
+        height: h
+        band_count: 1
+        pixel_type: .F32
+        compression: 8
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: gt
+        crs_spec: .Some("EPSG:3857")
+        nodata: nd
+        mask: .None
+        data: data.clone()
+    }
+}
+
+test "Phase 6: DEM derivatives (hillshade, slope, aspect, TRI, TPI, roughness, color-relief, contours)" {
+    // 7x7 inclined ramp sloping down toward East: z = 100 - 10 * col (45 degree slope, aspect = 90 deg East)
+    let w: u64 = 7
+    let h: u64 = 7
+    let data: Vec<f64> = Vec.with_capacity(w * h)
+    for r in 0u64..h {
+        for c in 0u64..w {
+            data.push(100.0 - 10.0 * c.to_f64())
+        }
+    }
+    let dem = make_test_dem(w, h, data)
+    let opts = DemOptions.default()
+
+    let slope = dem_slope(dem, opts)?
+    // Center cell (3,3): dz/dx = -1.0, dz/dy = 0.0 => slope = 45 deg
+    let s_center = slope.data[3 * w + 3]
+    assert(std.f64.abs(s_center - 45.0) < 0.01)
+
+    let slope_pct = dem_slope(dem, DemOptions { slope_percent: true, ..opts })?
+    assert(std.f64.abs(slope_pct.data[3 * w + 3] - 100.0) < 0.01)
+
+    let aspect = dem_aspect(dem, opts)?
+    let a_center = aspect.data[3 * w + 3]
+    assert(std.f64.abs(a_center - 90.0) < 0.01)
+
+    let hs = dem_hillshade(dem, opts)?
+    assert(hs.pixel_type == .U8)
+    assert(hs.data[3 * w + 3] >= 1.0 && hs.data[3 * w + 3] <= 255.0)
+
+    let hs_multi = dem_hillshade(dem, DemOptions { multidirectional: true, ..opts })?
+    assert(hs_multi.data[3 * w + 3] >= 1.0 && hs_multi.data[3 * w + 3] <= 255.0)
+
+    let tri = dem_tri(dem, true)?
+    assert(tri.data[3 * w + 3] > 20.0)
+
+    let tpi = dem_tpi(dem, true)?
+    // Linear ramp has TPI = 0 at interior
+    assert(std.f64.abs(tpi.data[3 * w + 3]) < 1e-6)
+
+    let rough = dem_roughness(dem, true)?
+    assert(std.f64.abs(rough.data[3 * w + 3] - 20.0) < 1e-6)
+
+    let (stops, nv) = parse_color_ramp("0 0 0 255\n100 255 0 0\nnv 0 0 0 0\n")?
+    let cr = dem_color_relief(dem, stops, .Interpolate, true, nv)?
+    assert(cr.band_count == 4)
+    // At col 0, z=100 => red=255, blue=0
+    assert(cr.data[0] == 255.0 && cr.data[2 * w * h] == 0.0)
+
+    let contours = dem_contours(dem, ContourOptions.with_interval(20.0))?
+    assert(contours.features.len() >= 2)
+}
+
+test "Phase 6: band math calc (NDVI, where, nodata propagation)" {
+    // 2x2 red & nir bands
+    let red = make_test_dem(2, 2, [10.0, 20.0, 0.0, -9999.0])
+    let nir = make_test_dem(2, 2, [30.0, 20.0, 0.0, 50.0])
+    let ndvi = eval_raster_calc(
+        "where(nir + red > 0, (nir - red) / (nir + red), -1)",
+        [
+            CalcInput { name: "red", raster: red, band: 0 },
+            CalcInput { name: "nir", raster: nir, band: 0 },
+        ],
+    )?
+    // (30-10)/(30+10) = 0.5; (20-20)/40 = 0.0; 0+0 not >0 => -1.0; nodata propagates => -9999
+    assert(std.f64.abs(ndvi.data[0] - 0.5) < 1e-6)
+    assert(std.f64.abs(ndvi.data[1] - 0.0) < 1e-6)
+    assert(std.f64.abs(ndvi.data[2] - (-1.0)) < 1e-6)
+    assert(std.f64.abs(ndvi.data[3] - (-9999.0)) < 1e-6)
+}
+
+test "Phase 6: rasterize, polygonize, and exact valid-data footprint with holes" {
+    // Square polygon with a square hole in the middle
+    let outer: Vec<Point2> = [
+        Point2 { x: 1.0, y: 1.0 },
+        Point2 { x: 9.0, y: 1.0 },
+        Point2 { x: 9.0, y: 9.0 },
+        Point2 { x: 1.0, y: 9.0 },
+        Point2 { x: 1.0, y: 1.0 },
+    ]
+    let hole: Vec<Point2> = [
+        Point2 { x: 4.0, y: 4.0 },
+        Point2 { x: 6.0, y: 4.0 },
+        Point2 { x: 6.0, y: 6.0 },
+        Point2 { x: 4.0, y: 6.0 },
+        Point2 { x: 4.0, y: 4.0 },
+    ]
+    let props: Map<str, FieldValue> = Map.new()
+    props.insert("cls", .Int(7))
+    let layer = VectorLayer {
+        name: "donut"
+        crs_spec: .Some("EPSG:3857")
+        features: [Feature { id: .Some(1), geometry: .Some(.Polygon([outer, hole])), properties: props }]
+    }
+    let ropts = RasterizeOptions {
+        width: 10
+        height: 10
+        bounds: .Some(Bounds2.new(0.0, 0.0, 10.0, 10.0)?)
+        burn_value: 1.0
+        attribute: .Some("cls")
+        init_value: 0.0
+        nodata: .Some(0.0)
+        pixel_type: .U8
+        all_touched: false
+    }
+    let r = rasterize_layer(layer, ropts)?
+    // Outer ring covers 8x8 = 64 pixels minus 2x2 = 4 hole pixels => 60 valid pixels with value 7
+    let st = compute_band_stats(r, 0)?
+    assert(st.valid_count == 60)
+    assert(st.min == 7.0 && st.max == 7.0)
+
+    // Polygonize back -> 1 polygon with 2 rings (outer + hole)
+    let poly_layer = polygonize_raster(r, 0, PolygonizeOptions.default())?
+    assert(poly_layer.features.len() == 1)
+    let g0 = poly_layer.features[0].geometry.clone()
+    if g0 is .Some(.Polygon(rings)) {
+        assert(rings.len() == 2)
+    } else {
+        assert(false)
+    }
+
+    // Exact valid-data footprint also preserves the interior hole!
+    let fp = raster_footprint(r)?
+    assert(fp.features.len() == 1)
+    if fp.features[0].geometry is .Some(.Polygon(rings)) {
+        assert(rings.len() == 2)
+    } else {
+        assert(false)
+    }
+}
+
+test "Phase 6: pixel-info, compare, fill-nodata, sieve, proximity EDT, viewshed" {
+    // 5x5 raster with a single nodata hole at center (2,2)
+    let data: Vec<f64> = Vec.filled(25, 10.0)
+    data[2 * 5 + 2] = -9999.0
+    let r = make_test_dem(5, 5, data)
+
+    let sample = sample_pixel_at_col_row(r, 0, 0)?
+    assert(sample.values[0] is .Some(v) && std.f64.abs(v - 10.0) < 1e-6)
+    let sample_nd = sample_pixel_at_col_row(r, 2, 2)?
+    assert(sample_nd.values[0] is .None)
+
+    // Fill nodata should recover 10.0 at center
+    let filled = fill_nodata(r, 0, 10, 1)?
+    assert(std.f64.abs(filled.data[2 * 5 + 2] - 10.0) < 1e-6)
+
+    // Compare original vs filled -> differs on nodata_mismatch == 1
+    let (rep, dbuf) = compare_rasters(r, filled, 1e-6, true)
+    assert(!rep.equal)
+    assert(rep.band_diffs[0].nodata_mismatch == 1)
+    assert(dbuf.is_some())
+
+    // Sieve: single isolated pixel of value 99 inside background of 1 -> absorbed into 1
+    let sdata: Vec<f64> = Vec.filled(25, 1.0)
+    sdata[12] = 99.0
+    let sr = make_test_dem(5, 5, sdata, .None)
+    let sieved = sieve_raster(sr, 0, 4, false)?
+    assert(std.f64.abs(sieved.data[12] - 1.0) < 1e-6)
+
+    // Proximity: single target pixel at (0,0) -> pixel (3,4) has exact Euclidean distance 5.0
+    let pdata: Vec<f64> = Vec.filled(25, 0.0)
+    pdata[0] = 1.0
+    let pr = make_test_dem(5, 5, pdata, .None)
+    let prox = proximity_raster(pr, 0, ProximityOptions.default())?
+    assert(std.f64.abs(prox.data[0]) < 1e-6)
+    assert(std.f64.abs(prox.data[4 * 5 + 3] - 5.0) < 1e-5)
+
+    // Viewshed: observer at (0,2), high wall at col 2 blocks col 4
+    let vdata: Vec<f64> = Vec.filled(25, 10.0)
+    for r_i in 0u64..5 {
+        vdata[r_i * 5 + 2] = 100.0
+    }
+    let vdem = make_test_dem(5, 5, vdata, .None)
+    let obs_world = GeoTransform.pixel_to_world(vdem.transform, 0.5, 2.5)
+    let vs = viewshed_raster(vdem, ViewshedOptions.at(obs_world.x, obs_world.y))?
+    assert(vs.data[2 * 5 + 0] == 255.0)
+    assert(vs.data[2 * 5 + 2] == 255.0)
+    assert(vs.data[2 * 5 + 4] == 0.0)
+}
+
+test "Phase 6: Brovey pansharpen, enhance, retile, and tile-index" {
+    // 4x4 panchromatic + 2x2 3-band multispectral
+    let pan = make_test_dem(4, 4, Vec.filled(16, 120.0), .None)
+    let ms_data: Vec<f64> = [
+        40.0, 40.0, 40.0, 40.0,
+        60.0, 60.0, 60.0, 60.0,
+        80.0, 80.0, 80.0, 80.0,
+    ]
+    let ms = RasterBuffer {
+        width: 2
+        height: 2
+        band_count: 3
+        pixel_type: .U8
+        compression: 8
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: GeoTransform { c: 0.0, a: 20.0, b: 0.0, f: 40.0, d: 0.0, e: -20.0 }
+        crs_spec: .Some("EPSG:3857")
+        nodata: .None
+        mask: .None
+        data: ms_data
+    }
+    let ps = pansharpen_brovey(pan, ms)?
+    assert(ps.width == 4 && ps.height == 4 && ps.band_count == 3)
+    // Mean of (40,60,80)=60, ratio=120/60=2 => (80, 120, 160)
+    assert(std.f64.abs(ps.data[0] - 80.0) < 1.0)
+    assert(std.f64.abs(ps.data[16] - 120.0) < 1.0)
+    assert(std.f64.abs(ps.data[32] - 160.0) < 1.0)
+
+    // Enhance (MinMaxStretch + HistEq)
+    let grad: Vec<f64> = []
+    for k in 0u64..16 { grad.push(k.to_f64() * 10.0) }
+    let gr = make_test_dem(4, 4, grad, .None)
+    let enh = enhance_raster(gr, .MinMaxStretch)?
+    assert(enh.data[0] == 0.0 && enh.data[15] == 255.0)
+    let eq = enhance_raster(gr, .HistEq)?
+    assert(eq.data[0] == 0.0 && eq.data[15] == 255.0)
+
+    // Retile 4x4 into 2x2 tiles -> 4 tiles
+    let rtiles = raster_retile(gr, 2, 2, 0)?
+    assert(rtiles.len() == 4)
+
+    // Tile index
+    let entries: Vec<TileIndexEntry> = []
+    for rt in rtiles {
+        entries.push(TileIndexEntry {
+            location: "tile_${rt.row_idx}_${rt.col_idx}.tif"
+            bounds: RasterBuffer.bounds(rt.raster)
+            crs_spec: rt.raster.crs_spec.clone()
+            width: rt.raster.width
+            height: rt.raster.height
+        })
+    }
+    let idx_layer = build_tile_index_layer(entries)
+    assert(idx_layer.features.len() == 4)
+}

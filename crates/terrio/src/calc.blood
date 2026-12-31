@@ -1,0 +1,689 @@
+// Raster band math expression engine (`terrio calc`).
+// Supports named raster inputs (`A`, `B`, `C`, ...) and band selectors (`B1`, `B2`, `A1`, ...),
+// arithmetic, comparison, logical, ternary (`cond ? a : b`), and math functions.
+
+namespace terrio
+
+/// Named raster input for band math evaluation.
+pub struct CalcInput {
+    /// Short variable identifier (e.g. `"A"`, `"B"`, `"red"`, `"nir"`).
+    pub name: str
+    /// Source raster buffer (must share dimensions with primary input).
+    pub raster: RasterBuffer
+    /// 0-based band index selected for this variable (default `0`).
+    pub band: u64
+}
+
+priv enum CalcTok {
+    Num(f64)
+    Ident(str)
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Caret
+    LParen
+    RParen
+    Comma
+    Question
+    Colon
+    EqEq
+    NotEq
+    Lt
+    Le
+    Gt
+    Ge
+    AndAnd
+    OrOr
+    Bang
+    Eof
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9') || b == '.'
+}
+
+priv fn lex_calc(src: str) -> Vec<CalcTok> fails { TerrioError } {
+    let toks: Vec<CalcTok> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+            continue
+        }
+        // Numbers (including decimal and scientific notation)
+        if (b >= '0' && b <= '9') || (b == '.' && i + 1 < n && src.byte(i + 1) >= '0' && src.byte(i + 1) <= '9') {
+            let start = i
+            while i < n && ((src.byte(i) >= '0' && src.byte(i) <= '9') || src.byte(i) == '.') {
+                i += 1
+            }
+            if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
+                i += 1
+                if i < n && (src.byte(i) == '+' || src.byte(i) == '-') {
+                    i += 1
+                }
+                while i < n && src.byte(i) >= '0' && src.byte(i) <= '9' {
+                    i += 1
+                }
+            }
+            let slice: view str = src[start..i]
+            let s = slice.to_owned()
+            let v = std.num.parse_f64(s) catch {
+                _ => fail TerrioError.Format { message: "invalid numeric literal `$s` in calc expression" }
+            }
+            toks.push(.Num(v))
+            continue
+        }
+        // Identifiers and keyword operators
+        if is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            let slice: view str = src[start..i]
+            let name = slice.to_owned()
+            let lo = std.text.ascii_lower_str(name)
+            if lo == "and" {
+                toks.push(.AndAnd)
+            } else if lo == "or" {
+                toks.push(.OrOr)
+            } else if lo == "not" {
+                toks.push(.Bang)
+            } else if lo == "pi" {
+                toks.push(.Num(std.f64.PI))
+            } else if lo == "e" && name == "e" {
+                // Keep lowercase `e` as identifier in case a user binds input `-e`, handle in eval
+                toks.push(.Ident(name))
+            } else if lo == "true" {
+                toks.push(.Num(1.0))
+            } else if lo == "false" {
+                toks.push(.Num(0.0))
+            } else {
+                toks.push(.Ident(name))
+            }
+            continue
+        }
+        // Two-character operators
+        if i + 1 < n {
+            let b2 = src.byte(i + 1)
+            if b == '*' && b2 == '*' {
+                toks.push(.Caret)
+                i += 2
+                continue
+            }
+            if b == '=' && b2 == '=' {
+                toks.push(.EqEq)
+                i += 2
+                continue
+            }
+            if b == '!' && b2 == '=' {
+                toks.push(.NotEq)
+                i += 2
+                continue
+            }
+            if b == '<' && b2 == '=' {
+                toks.push(.Le)
+                i += 2
+                continue
+            }
+            if b == '>' && b2 == '=' {
+                toks.push(.Ge)
+                i += 2
+                continue
+            }
+            if b == '&' && b2 == '&' {
+                toks.push(.AndAnd)
+                i += 2
+                continue
+            }
+            if b == '|' && b2 == '|' {
+                toks.push(.OrOr)
+                i += 2
+                continue
+            }
+        }
+        // Single-character tokens
+        match b {
+            '+' => toks.push(.Plus)
+            '-' => toks.push(.Minus)
+            '*' => toks.push(.Star)
+            '/' => toks.push(.Slash)
+            '%' => toks.push(.Percent)
+            '^' => toks.push(.Caret)
+            '(' => toks.push(.LParen)
+            ')' => toks.push(.RParen)
+            ',' => toks.push(.Comma)
+            '?' => toks.push(.Question)
+            ':' => toks.push(.Colon)
+            '<' => toks.push(.Lt)
+            '>' => toks.push(.Gt)
+            '!' => toks.push(.Bang)
+            '&' => toks.push(.AndAnd)
+            '|' => toks.push(.OrOr)
+            _ => fail TerrioError.Format { message: "unexpected character byte $b in calc expression" }
+        }
+        i += 1
+    }
+    toks.push(.Eof)
+    toks
+}
+
+@derive(Copy, Show, Eq)
+priv enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+}
+
+@derive(Copy, Show, Eq)
+priv enum UnaryOp {
+    Neg
+    Not
+}
+
+/// Flat arena AST node (avoids recursive enum overhead).
+priv enum CalcNode {
+    Lit(f64)
+    /// Index into resolved flat band planes array.
+    Var(u64)
+    Unary { op: UnaryOp, arg: u64 }
+    Binary { op: BinOp, lhs: u64, rhs: u64 }
+    Ternary { cond: u64, then_idx: u64, else_idx: u64 }
+    Call { func: str, args: Vec<u64> }
+}
+
+priv struct CalcParser {
+    toks: Vec<CalcTok>
+    pos: u64
+    nodes: Vec<CalcNode>
+    var_names: Vec<str>
+}
+
+priv fn CalcParser.peek(p: CalcParser) -> CalcTok {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { .Eof }
+}
+
+priv fn CalcParser.push_node(mut p: CalcParser, move node: CalcNode) -> u64 {
+    let idx = p.nodes.len()
+    p.nodes.push(move node)
+    idx
+}
+
+priv fn CalcParser.intern_var(mut p: CalcParser, name: str) -> u64 {
+    for i in 0u64..p.var_names.len() {
+        if p.var_names[i] == name {
+            return i
+        }
+    }
+    let idx = p.var_names.len()
+    p.var_names.push(name.clone())
+    idx
+}
+
+priv fn parse_expr(mut p: CalcParser) -> u64 fails { TerrioError } {
+    parse_ternary(mut p)?
+}
+
+priv fn parse_ternary(mut p: CalcParser) -> u64 fails { TerrioError } {
+    let cond = parse_or(mut p)?
+    if p.peek() is .Question {
+        p.pos += 1
+        let t_idx = parse_expr(mut p)?
+        if !(p.peek() is .Colon) {
+            fail TerrioError.Format { message: "expected `:` in ternary expression" }
+        }
+        p.pos += 1
+        let e_idx = parse_ternary(mut p)?
+        return p.push_node(.Ternary { cond, then_idx: t_idx, else_idx: e_idx })
+    }
+    cond
+}
+
+priv fn parse_or(mut p: CalcParser) -> u64 fails { TerrioError } {
+    let lhs = parse_and(mut p)?
+    while p.peek() is .OrOr {
+        p.pos += 1
+        let rhs = parse_and(mut p)?
+        lhs = p.push_node(.Binary { op: .Or, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_and(mut p: CalcParser) -> u64 fails { TerrioError } {
+    let lhs = parse_cmp(mut p)?
+    while p.peek() is .AndAnd {
+        p.pos += 1
+        let rhs = parse_cmp(mut p)?
+        lhs = p.push_node(.Binary { op: .And, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_cmp(mut p: CalcParser) -> u64 fails { TerrioError } {
+    let lhs = parse_add(mut p)?
+    while true {
+        let op: Option<BinOp> = match p.peek() {
+            .EqEq => .Some(.Eq)
+            .NotEq => .Some(.Ne)
+            .Lt => .Some(.Lt)
+            .Le => .Some(.Le)
+            .Gt => .Some(.Gt)
+            .Ge => .Some(.Ge)
+            _ => .None
+        }
+        if op is .Some(bop) {
+            p.pos += 1
+            let rhs = parse_add(mut p)?
+            lhs = p.push_node(.Binary { op: bop, lhs, rhs })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_add(mut p: CalcParser) -> u64 fails { TerrioError } {
+    let lhs = parse_mul(mut p)?
+    while true {
+        let op: Option<BinOp> = match p.peek() {
+            .Plus => .Some(.Add)
+            .Minus => .Some(.Sub)
+            _ => .None
+        }
+        if op is .Some(bop) {
+            p.pos += 1
+            let rhs = parse_mul(mut p)?
+            lhs = p.push_node(.Binary { op: bop, lhs, rhs })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_mul(mut p: CalcParser) -> u64 fails { TerrioError } {
+    let lhs = parse_unary(mut p)?
+    while true {
+        let op: Option<BinOp> = match p.peek() {
+            .Star => .Some(.Mul)
+            .Slash => .Some(.Div)
+            .Percent => .Some(.Mod)
+            _ => .None
+        }
+        if op is .Some(bop) {
+            p.pos += 1
+            let rhs = parse_unary(mut p)?
+            lhs = p.push_node(.Binary { op: bop, lhs, rhs })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_unary(mut p: CalcParser) -> u64 fails { TerrioError } {
+    match p.peek() {
+        .Plus => {
+            p.pos += 1
+            parse_unary(mut p)?
+        }
+        .Minus => {
+            p.pos += 1
+            let arg = parse_unary(mut p)?
+            p.push_node(.Unary { op: .Neg, arg })
+        }
+        .Bang => {
+            p.pos += 1
+            let arg = parse_unary(mut p)?
+            p.push_node(.Unary { op: .Not, arg })
+        }
+        _ => parse_pow(mut p)?
+    }
+}
+
+priv fn parse_pow(mut p: CalcParser) -> u64 fails { TerrioError } {
+    let base = parse_primary(mut p)?
+    if p.peek() is .Caret {
+        p.pos += 1
+        let exp = parse_unary(mut p)?
+        return p.push_node(.Binary { op: .Pow, lhs: base, rhs: exp })
+    }
+    base
+}
+
+priv fn parse_primary(mut p: CalcParser) -> u64 fails { TerrioError } {
+    match p.peek() {
+        .Num(v) => {
+            p.pos += 1
+            p.push_node(.Lit(v))
+        }
+        .Ident(name) => {
+            p.pos += 1
+            if p.peek() is .LParen {
+                p.pos += 1
+                let args: Vec<u64> = []
+                if !(p.peek() is .RParen) {
+                    args.push(parse_expr(mut p)?)
+                    while p.peek() is .Comma {
+                        p.pos += 1
+                        args.push(parse_expr(mut p)?)
+                    }
+                }
+                if !(p.peek() is .RParen) {
+                    fail TerrioError.Format { message: "expected `)` after arguments to `$name`" }
+                }
+                p.pos += 1
+                p.push_node(.Call { func: std.text.ascii_lower_str(name), args })
+            } else {
+                let vid = p.intern_var(name)
+                p.push_node(.Var(vid))
+            }
+        }
+        .LParen => {
+            p.pos += 1
+            let inner = parse_expr(mut p)?
+            if !(p.peek() is .RParen) {
+                fail TerrioError.Format { message: "expected closing `)` in calc expression" }
+            }
+            p.pos += 1
+            inner
+        }
+        _ => fail TerrioError.Format { message: "unexpected token in calc expression" }
+    }
+}
+
+@derive(Copy)
+priv struct ResolvedVar {
+    input_idx: u64
+    band_idx: u64
+    const_val: Option<f64>
+}
+
+priv fn resolve_var(name: str, inputs: Vec<CalcInput>) -> ResolvedVar fails { TerrioError } {
+    // 1. Exact match on input name (case-sensitive then case-insensitive)
+    for i in 0u64..inputs.len() {
+        if inputs[i].name == name {
+            return ResolvedVar { input_idx: i, band_idx: inputs[i].band, const_val: .None }
+        }
+    }
+    let lo = std.text.ascii_lower_str(name)
+    for i in 0u64..inputs.len() {
+        if std.text.ascii_lower_str(inputs[i].name) == lo {
+            return ResolvedVar { input_idx: i, band_idx: inputs[i].band, const_val: .None }
+        }
+    }
+    // 2. Band selector like `B1`, `b2`, `band1` on input 0, or `<name>.<band>` (1-based)
+    if lo.starts_with("band") && lo.len() > 4 {
+        let rest: view str = lo[4..lo.len()]
+        let b1_opt: Option<u64> = try std.num.parse_u64(rest.to_owned())
+        if b1_opt is .Some(b1) && b1 >= 1 && b1 <= inputs[0].raster.band_count {
+            return ResolvedVar { input_idx: 0, band_idx: b1 - 1, const_val: .None }
+        }
+    }
+    if (lo.starts_with("b") || lo.starts_with("a")) && lo.len() > 1 {
+        let rest: view str = lo[1..lo.len()]
+        let b1_opt: Option<u64> = try std.num.parse_u64(rest.to_owned())
+        if b1_opt is .Some(b1) && b1 >= 1 {
+            // Check if prefix matches an input name first (e.g. `A2` -> input A band 2)
+            let pfx: view str = name[0..1]
+            let pfx_lo = std.text.ascii_lower_str(pfx.to_owned())
+            for i in 0u64..inputs.len() {
+                if std.text.ascii_lower_str(inputs[i].name) == pfx_lo && b1 <= inputs[i].raster.band_count {
+                    return ResolvedVar { input_idx: i, band_idx: b1 - 1, const_val: .None }
+                }
+            }
+            if b1 <= inputs[0].raster.band_count {
+                return ResolvedVar { input_idx: 0, band_idx: b1 - 1, const_val: .None }
+            }
+        }
+    }
+    if name.contains(".") {
+        let parts = name.split(".")
+        if parts.len() == 2 {
+            let b1_opt: Option<u64> = try std.num.parse_u64(parts[1])
+            if b1_opt is .Some(b1) && b1 >= 1 {
+                let pfx_lo = std.text.ascii_lower_str(parts[0])
+                for i in 0u64..inputs.len() {
+                    if std.text.ascii_lower_str(inputs[i].name) == pfx_lo && b1 <= inputs[i].raster.band_count {
+                        return ResolvedVar { input_idx: i, band_idx: b1 - 1, const_val: .None }
+                    }
+                }
+            }
+        }
+    }
+    if lo == "e" {
+        return ResolvedVar { input_idx: 0, band_idx: 0, const_val: .Some(std.f64.E) }
+    }
+    if lo == "nan" || lo == "nodata" {
+        return ResolvedVar { input_idx: 0, band_idx: 0, const_val: .Some(std.f64.NAN) }
+    }
+    fail TerrioError.InvalidArgument { message: "unknown variable `$name` in calc expression" }
+}
+
+priv fn eval_node(nodes: Vec<CalcNode>, idx: u64, var_vals: Vec<f64>) -> f64 fails { TerrioError } {
+    match nodes[idx] {
+        .Lit(v) => v
+        .Var(vid) => var_vals[vid]
+        .Unary { op, arg } => {
+            let v = eval_node(nodes, arg, var_vals)?
+            if !std.f64.is_finite(v) { return std.f64.NAN }
+            match op {
+                .Neg => -v
+                .Not => if v == 0.0 { 1.0 } else { 0.0 }
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            let a = eval_node(nodes, lhs, var_vals)?
+            let b = eval_node(nodes, rhs, var_vals)?
+            if !std.f64.is_finite(a) || !std.f64.is_finite(b) {
+                return std.f64.NAN
+            }
+            match op {
+                .Add => a + b
+                .Sub => a - b
+                .Mul => a * b
+                .Div => if std.f64.abs(b) < 1e-18 { std.f64.NAN } else { a / b }
+                .Mod => if std.f64.abs(b) < 1e-18 { std.f64.NAN } else { a - std.f64.trunc(a / b) * b }
+                .Pow => std.f64.pow(a, b)
+                .Eq => if std.f64.abs(a - b) <= 1e-12 { 1.0 } else { 0.0 }
+                .Ne => if std.f64.abs(a - b) > 1e-12 { 1.0 } else { 0.0 }
+                .Lt => if a < b { 1.0 } else { 0.0 }
+                .Le => if a <= b { 1.0 } else { 0.0 }
+                .Gt => if a > b { 1.0 } else { 0.0 }
+                .Ge => if a >= b { 1.0 } else { 0.0 }
+                .And => if a != 0.0 && b != 0.0 { 1.0 } else { 0.0 }
+                .Or => if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 }
+            }
+        }
+        .Ternary { cond, then_idx, else_idx } => {
+            let c = eval_node(nodes, cond, var_vals)?
+            if !std.f64.is_finite(c) {
+                std.f64.NAN
+            } else if c != 0.0 {
+                eval_node(nodes, then_idx, var_vals)?
+            } else {
+                eval_node(nodes, else_idx, var_vals)?
+            }
+        }
+        .Call { func, args } => {
+            if func == "where" || func == "if" {
+                if args.len() != 3 {
+                    fail TerrioError.InvalidArgument { message: "`$func` requires 3 arguments" }
+                }
+                let c = eval_node(nodes, args[0], var_vals)?
+                if !std.f64.is_finite(c) {
+                    return std.f64.NAN
+                }
+                return if c != 0.0 { eval_node(nodes, args[1], var_vals)? } else { eval_node(nodes, args[2], var_vals)? }
+            }
+            if func == "isnan" || func == "isnodata" {
+                if args.len() != 1 {
+                    fail TerrioError.InvalidArgument { message: "`$func` requires 1 argument" }
+                }
+                let v = eval_node(nodes, args[0], var_vals)?
+                return if !std.f64.is_finite(v) { 1.0 } else { 0.0 }
+            }
+            if func == "isvalid" {
+                if args.len() != 1 {
+                    fail TerrioError.InvalidArgument { message: "`isvalid` requires 1 argument" }
+                }
+                let v = eval_node(nodes, args[0], var_vals)?
+                return if std.f64.is_finite(v) { 1.0 } else { 0.0 }
+            }
+            if func == "nodata" && args.len() == 0 {
+                return std.f64.NAN
+            }
+            let vals: Vec<f64> = Vec.with_capacity(args.len())
+            for a_idx in args {
+                let v = eval_node(nodes, a_idx, var_vals)?
+                if !std.f64.is_finite(v) {
+                    return std.f64.NAN
+                }
+                vals.push(v)
+            }
+            if vals.len() == 1 {
+                let x = vals[0]
+                return match func {
+                    "abs" => std.f64.abs(x)
+                    "sqrt" => if x < 0.0 { std.f64.NAN } else { std.f64.sqrt(x) }
+                    "cbrt" => std.f64.cbrt(x)
+                    "sin" => std.f64.sin(x)
+                    "cos" => std.f64.cos(x)
+                    "tan" => std.f64.tan(x)
+                    "asin" => std.f64.asin(x)
+                    "acos" => std.f64.acos(x)
+                    "atan" => std.f64.atan(x)
+                    "exp" => std.f64.exp(x)
+                    "ln" | "log" => if x <= 0.0 { std.f64.NAN } else { std.f64.ln(x) }
+                    "log10" => if x <= 0.0 { std.f64.NAN } else { std.f64.log10(x) }
+                    "log2" => if x <= 0.0 { std.f64.NAN } else { std.f64.log2(x) }
+                    "floor" => std.f64.floor(x)
+                    "ceil" => std.f64.ceil(x)
+                    "round" => std.f64.round(x)
+                    "trunc" => std.f64.trunc(x)
+                    "sign" | "signum" => std.f64.signum(x)
+                    _ => fail TerrioError.InvalidArgument { message: "unknown 1-arg function `$func`" }
+                }
+            }
+            if vals.len() == 2 {
+                let a = vals[0]
+                let b = vals[1]
+                return match func {
+                    "min" => std.f64.min(a, b)
+                    "max" => std.f64.max(a, b)
+                    "pow" => std.f64.pow(a, b)
+                    "atan2" => std.f64.atan2(a, b)
+                    "hypot" => std.f64.hypot(a, b)
+                    _ => fail TerrioError.InvalidArgument { message: "unknown 2-arg function `$func`" }
+                }
+            }
+            if vals.len() == 3 && func == "clamp" {
+                let lo = std.f64.min(vals[1], vals[2])
+                let hi = std.f64.max(vals[1], vals[2])
+                return std.f64.clamp(vals[0], lo, hi)
+            }
+            if vals.len() >= 2 && (func == "min" || func == "max") {
+                let acc = vals[0]
+                for k in 1u64..vals.len() {
+                    acc = if func == "min" { std.f64.min(acc, vals[k]) } else { std.f64.max(acc, vals[k]) }
+                }
+                return acc
+            }
+            fail TerrioError.InvalidArgument { message: "unsupported function `$func` with ${vals.len()} arguments" }
+        }
+    }
+}
+
+/// Evaluate a band-math expression across one or more aligned `CalcInput` rasters.
+pub fn eval_raster_calc(
+    expr: str,
+    inputs: Vec<CalcInput>,
+    out_pixel_type: PixelType = .F32,
+    out_nodata: Option<f64> = .Some(-9999.0),
+) -> RasterBuffer fails { TerrioError } {
+    if inputs.len() == 0 {
+        fail TerrioError.InvalidArgument { message: "calc requires at least one input raster" }
+    }
+    let primary = inputs[0].raster
+    let w = primary.width
+    let h = primary.height
+    if w == 0 || h == 0 {
+        fail TerrioError.InvalidArgument { message: "calc input raster is empty" }
+    }
+    for inp in inputs {
+        if inp.raster.width != w || inp.raster.height != h {
+            fail TerrioError.InvalidArgument { message: "calc input `${inp.name}` dimensions (${inp.raster.width}x${inp.raster.height}) do not match primary (${w}x${h})" }
+        }
+        if inp.band >= inp.raster.band_count {
+            fail TerrioError.InvalidArgument { message: "calc input `${inp.name}` band ${inp.band} out of range" }
+        }
+    }
+    let toks = lex_calc(expr)?
+    let parser = CalcParser { toks, pos: 0, nodes: [], var_names: [] }
+    let root = parse_expr(mut parser)?
+    if !(parser.peek() is .Eof) {
+        fail TerrioError.Format { message: "unexpected trailing tokens in calc expression" }
+    }
+    let resolved: Vec<ResolvedVar> = Vec.with_capacity(parser.var_names.len())
+    for vn in parser.var_names {
+        resolved.push(resolve_var(vn, inputs)?)
+    }
+
+    let n = w * h
+    let nd_fill = out_nodata ?? std.f64.NAN
+    let out: Vec<f64> = Vec.filled(n, nd_fill)
+    let var_vals: Vec<f64> = Vec.filled(resolved.len(), 0.0)
+
+    for px in 0u64..n {
+        for v_idx in 0u64..resolved.len() {
+            let rv = resolved[v_idx]
+            if rv.const_val is .Some(cv) {
+                var_vals[v_idx] = cv
+            } else {
+                let rbuf = inputs[rv.input_idx].raster
+                let val = rbuf.data[rv.band_idx * n + px]
+                let is_nd = !std.f64.is_finite(val) || (rbuf.mask is .Some(m) && px < m.len() && m[px] == 0) || (rbuf.nodata is .Some(nd) && (if std.f64.is_nan(nd) { std.f64.is_nan(val) } else { std.f64.abs(val - nd) <= 1e-12 }))
+                var_vals[v_idx] = if is_nd { std.f64.NAN } else { val }
+            }
+        }
+        let res = eval_node(parser.nodes, root, var_vals)?
+        out[px] = if std.f64.is_finite(res) { res } else { nd_fill }
+    }
+
+    RasterBuffer {
+        width: w
+        height: h
+        band_count: 1
+        pixel_type: out_pixel_type
+        compression: primary.compression
+        is_tiled: primary.is_tiled
+        tile_width: primary.tile_width
+        tile_length: primary.tile_length
+        is_bigtiff: primary.is_bigtiff
+        overview_count: 0
+        transform: primary.transform
+        crs_spec: primary.crs_spec.clone()
+        nodata: out_nodata
+        mask: .None
+        data: out
+    }
+}
