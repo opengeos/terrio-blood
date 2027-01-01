@@ -1259,3 +1259,57 @@ test "GeometryCollection round-trips across WKT, WKB, GeoJSON, FlatGeobuf, KML, 
         assert (try write_shapefile("/gc.shp", layer)).is_err()
     }
 }
+
+test "GML non-WGS84 axis-order symmetry and OGC EMPTY WKT parsing/formatting" {
+    // 1. GML 3.2 round-trip for non-WGS84 geographic CRS with north-east axis order (EPSG:4269 NAD83 & EPSG:4258 ETRS89)
+    for crs_code in ["EPSG:4269", "EPSG:4258"] {
+        let lon = -83.9207
+        let lat = 35.9606
+        let layer = VectorLayer {
+            name: "sites"
+            crs_spec: .Some(crs_code.clone())
+            features: [Feature {
+                id: .Some(1)
+                geometry: .Some(.Point(Point2 { x: lon, y: lat }))
+                properties: Map.new()
+            }]
+        }
+        let xml = to_gml_layer(layer)
+        // GML 3.2 north-east CRS emits lat lon order inside <gml:pos>
+        assert xml.contains("<gml:pos>35.9606 -83.9207</gml:pos>")
+        let rt = parse_gml_layer(xml, "sites")?
+        assert rt.features.len() == 1
+        assert rt.features[0].geometry is .Some(.Point(p)) && std.f64.abs(p.x - lon) < 1.0e-6 && std.f64.abs(p.y - lat) < 1.0e-6
+    }
+
+    // 2. OGC EMPTY WKT parsing, bounds, and formatting for all geometry types
+    let pt_e = parse_wkt_geom("POINT EMPTY")?
+    assert pt_e is .Point(ep) && std.f64.is_nan(ep.x) && std.f64.is_nan(ep.y)
+    assert Geometry.bounds(pt_e).is_none()
+    assert to_wkt_geom(pt_e) == "POINT EMPTY"
+    assert parse_wkt_geom("POINT Z EMPTY")? is .Point(epz) && std.f64.is_nan(epz.x)
+
+    let ls_e = parse_wkt_geom("LINESTRING EMPTY")?
+    assert ls_e is .LineString(lsv) && lsv.is_empty()
+    assert to_wkt_geom(ls_e) == "LINESTRING EMPTY"
+
+    let poly_e = parse_wkt_geom("POLYGON ZM EMPTY")?
+    assert poly_e is .Polygon(pv) && pv.is_empty()
+    assert to_wkt_geom(poly_e) == "POLYGON EMPTY"
+
+    let mp_e = parse_wkt_geom("MULTIPOINT EMPTY")?
+    assert mp_e is .MultiPoint(mpv) && mpv.is_empty()
+    assert to_wkt_geom(mp_e) == "MULTIPOINT EMPTY"
+
+    let mls_e = parse_wkt_geom("MULTILINESTRING M EMPTY")?
+    assert mls_e is .MultiLineString(mlsv) && mlsv.is_empty()
+    assert to_wkt_geom(mls_e) == "MULTILINESTRING EMPTY"
+
+    let mpoly_e = parse_wkt_geom("MULTIPOLYGON EMPTY")?
+    assert mpoly_e is .MultiPolygon(mpolyv) && mpolyv.is_empty()
+    assert to_wkt_geom(mpoly_e) == "MULTIPOLYGON EMPTY"
+
+    let nested_e = parse_wkt_geom("GEOMETRYCOLLECTION (POINT EMPTY, POLYGON EMPTY)")?
+    assert nested_e is .GeometryCollection(nev) && nev.len() == 2
+    assert to_wkt_geom(nested_e) == "GEOMETRYCOLLECTION (POINT EMPTY, POLYGON EMPTY)"
+}

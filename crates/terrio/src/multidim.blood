@@ -526,26 +526,14 @@ pub fn zarr_blosc_decompress(raw: [u8], max_out: u64) -> Vec<u8> fails { TerrioE
     out
 }
 
-/// Pure-Blood `bz2` framed codec for Zarr (`"BZh9"` header + length + deflate payload for lossless round-trip).
+/// Standard bzip2 (`BZh9`) compressor for Zarr (BWT + MTF + RLE + canonical Huffman + CRC32).
 pub fn zarr_bz2_compress(raw: [u8]) -> Vec<u8> {
-    let comp = std.compress.deflate.deflate_zlib(raw)
-    let out = std.bytes.Bytes.with_capacity(8 + comp.len())
-    out.push_str("BZh9")
-    out.push_u32_le(raw.len().to_u32())
-    out.push_bytes(comp.view_of())
-    std.bytes.Bytes.into_vec(move out)
+    bzip2_compress(raw)
 }
 
+/// Standard bzip2 (`BZh1..9`) decompressor for Zarr.
 pub fn zarr_bz2_decompress(raw: [u8], max_out: u64) -> Vec<u8> fails { TerrioError } {
-    if raw.len() < 8 || raw[0] != 'B' || raw[1] != 'Z' || raw[2] != 'h' {
-        fail TerrioError.Format { message: "invalid bz2 stream header" }
-    }
-    let orig_len = std.bytes.load_u32_le(raw, 4).to_u64()
-    if orig_len > max_out { fail TerrioError.Format { message: "bz2 output exceeds cap" } }
-    let zopts = std.compress.deflate.Options { max_out: orig_len + 64, ..std.compress.deflate.Options.default() }
-    std.compress.deflate.inflate_zlib(raw[8..raw.len()], zopts) catch {
-        e => fail TerrioError.Format { message: "bz2 payload decode failed: $e" }
-    }
+    bzip2_decompress(raw, max_out)?
 }
 
 /// Castagnoli CRC32C (RFC 3720 / Zarr v3 `crc32c` codec) for shard index verification.
@@ -728,12 +716,31 @@ priv fn md_format_u64_arr(xs: Vec<u64>) -> str {
 /// Write an arbitrary N-dimensional `MdArray` to a Zarr v3 directory store via `std.sys.Fs`.
 /// Supports `codec`: `"zstd"`, `"gzip"`, `"zlib"`, `"lz4"`, `"blosc"`, `"bz2"`, `"none"`,
 /// and optional Zarr v3 `sharding_indexed` when `inner_chunk_shape` is non-empty!
+priv fn md_apply_bitround(val: f64, dtype: PixelType, keepbits_opt: Option<u32>) -> f64 {
+    let .Some(kb) = keepbits_opt else { return val }
+    match dtype {
+        .F32 => zarr_bitround_f32(val.to_f32(), kb).to_f64()
+        .F64 => zarr_bitround_f64(val, kb)
+        _ => val
+    }
+}
+
+priv fn md_identity_order(nd: u64) -> Vec<u64> {
+    let ord: Vec<u64> = Vec.with_capacity(nd)
+    for d in 0u64..nd { ord.push(d) }
+    ord
+}
+
+/// Write an arbitrary N-dimensional `MdArray` to a Zarr v3 directory with optional
+/// `sharding_indexed`, `transpose`, `bitround`, and compression (`zstd`, `blosc`, `lz4`, `bz2`, `gzip`, `zlib`, `none`).
 pub fn write_zarr_nd(
     dir: str,
     arr: MdArray,
     chunk_shape: Vec<u64>,
     codec: str = "zstd",
     inner_chunk_shape: Vec<u64> = [],
+    transpose_order: Option<Vec<u64>> = .None,
+    bitround_keepbits: Option<u32> = .None,
 ) needs { std.sys.Fs } fails { TerrioError } {
     let nd = arr.dims.len()
     if nd == 0 || chunk_shape.len() != nd {
@@ -741,6 +748,14 @@ pub fn write_zarr_nd(
     }
     for cs in chunk_shape {
         if cs == 0 { fail TerrioError.InvalidArgument { message: "write_zarr_nd chunk_shape dimensions must be positive" } }
+    }
+    if transpose_order is .Some(ord) {
+        if !validate_transpose_perm(ord, nd) {
+            fail TerrioError.InvalidArgument { message: "write_zarr_nd transpose_order must be a valid permutation of 0..$nd" }
+        }
+    }
+    if bitround_keepbits is .Some(kb) && kb > 52 {
+        fail TerrioError.InvalidArgument { message: "write_zarr_nd bitround keepbits ($kb) must be <= 52" }
     }
     let use_sharding = inner_chunk_shape.len() == nd
     if use_sharding {
@@ -752,6 +767,7 @@ pub fn write_zarr_nd(
     let strides = md_c_strides(shape)
     let esz = PixelType.byte_size(arr.dtype)
     let c_lo = std.text.ascii_lower_str(codec.trim())
+    let eff_order = transpose_order ?? md_identity_order(nd)
 
     std.sys.Fs.make_dir_all(dir) catch {
         std.sys.IoError { kind, .. } => fail TerrioError.Io { path: dir.clone(), message: "mkdir failed: $kind" }
@@ -763,6 +779,14 @@ pub fn write_zarr_nd(
         dim_names_json.push("\"${vd_json_esc(arr.dims[i].name)}\"")
     }
     dim_names_json.push("]")
+
+    let a2a_prefix = ""
+    if bitround_keepbits is .Some(kb) {
+        a2a_prefix.push("{\"name\":\"bitround\",\"configuration\":{\"keepbits\":$kb}},")
+    }
+    if transpose_order is .Some(ord) {
+        a2a_prefix.push("{\"name\":\"transpose\",\"configuration\":{\"order\":${md_format_u64_arr(ord)}}},")
+    }
 
     let inner_codec_json = if c_lo == "zstd" {
         ",{\"name\":\"zstd\",\"configuration\":{\"level\":3}}"
@@ -780,9 +804,9 @@ pub fn write_zarr_nd(
         ""
     }
     let codecs_json = if use_sharding {
-        "[{\"name\":\"sharding_indexed\",\"configuration\":{\"chunk_shape\":${md_format_u64_arr(inner_chunk_shape)},\"codecs\":[{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}}$inner_codec_json],\"index_codecs\":[{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}},{\"name\":\"crc32c\"}],\"index_location\":\"end\"}}]"
+        "[{\"name\":\"sharding_indexed\",\"configuration\":{\"chunk_shape\":${md_format_u64_arr(inner_chunk_shape)},\"codecs\":[${a2a_prefix}{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}}$inner_codec_json],\"index_codecs\":[{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}},{\"name\":\"crc32c\"}],\"index_location\":\"end\"}}]"
     } else {
-        "[{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}}$inner_codec_json]"
+        "[${a2a_prefix}{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}}$inner_codec_json]"
     }
 
     let fill_str = if arr.nodata is .Some(v) { vd_fmt_f64(v) } else { "0.0" }
@@ -812,24 +836,28 @@ pub fn write_zarr_nd(
         let chunk_bytes: Vec<u8> = if use_sharding {
             let igrid: Vec<u64> = Vec.with_capacity(nd)
             for d in 0u64..nd { igrid.push((chunk_shape[d] + inner_chunk_shape[d] - 1) / inner_chunk_shape[d]) }
+            let stored_inner_shape: Vec<u64> = Vec.with_capacity(nd)
+            for d in 0u64..nd { stored_inner_shape.push(inner_chunk_shape[eff_order[d]]) }
             let icur: Vec<u64> = Vec.filled(nd, 0)
             let inners: Vec<Option<Vec<u8>>> = []
             let irun = true
             while irun {
-                let lcur: Vec<u64> = Vec.filled(nd, 0)
+                let scur: Vec<u64> = Vec.filled(nd, 0)
                 let raw = std.bytes.Bytes.new()
                 let lrun = true
                 while lrun {
+                    let lcoord: Vec<u64> = Vec.filled(nd, 0)
+                    for d in 0u64..nd { lcoord[eff_order[d]] = scur[d] }
                     let gidx: Vec<u64> = Vec.filled(nd, 0)
                     let in_b = true
                     for d in 0u64..nd {
-                        let g = cidx[d] * chunk_shape[d] + icur[d] * inner_chunk_shape[d] + lcur[d]
+                        let g = cidx[d] * chunk_shape[d] + icur[d] * inner_chunk_shape[d] + lcoord[d]
                         if g >= shape[d] { in_b = false }
                         gidx[d] = g
                     }
                     let val = if in_b { arr.data[md_flat_index(gidx, strides)] } else { fill_v }
-                    md_encode_scalar_le(mut raw, val, arr.dtype)
-                    lrun = md_next_index(mut lcur, inner_chunk_shape)
+                    md_encode_scalar_le(mut raw, md_apply_bitround(val, arr.dtype, bitround_keepbits), arr.dtype)
+                    lrun = md_next_index(mut scur, stored_inner_shape)
                 }
                 let rv = std.bytes.Bytes.into_vec(move raw)
                 let enc = md_compress_codec(c_lo, rv.view_of(), esz.to_u8())?
@@ -838,20 +866,24 @@ pub fn write_zarr_nd(
             }
             encode_zarr_shard(inners)
         } else {
-            let lcur: Vec<u64> = Vec.filled(nd, 0)
+            let stored_chunk_shape: Vec<u64> = Vec.with_capacity(nd)
+            for d in 0u64..nd { stored_chunk_shape.push(chunk_shape[eff_order[d]]) }
+            let scur: Vec<u64> = Vec.filled(nd, 0)
             let raw = std.bytes.Bytes.new()
             let lrun = true
             while lrun {
+                let lcoord: Vec<u64> = Vec.filled(nd, 0)
+                for d in 0u64..nd { lcoord[eff_order[d]] = scur[d] }
                 let gidx: Vec<u64> = Vec.filled(nd, 0)
                 let in_b = true
                 for d in 0u64..nd {
-                    let g = cidx[d] * chunk_shape[d] + lcur[d]
+                    let g = cidx[d] * chunk_shape[d] + lcoord[d]
                     if g >= shape[d] { in_b = false }
                     gidx[d] = g
                 }
                 let val = if in_b { arr.data[md_flat_index(gidx, strides)] } else { fill_v }
-                md_encode_scalar_le(mut raw, val, arr.dtype)
-                lrun = md_next_index(mut lcur, chunk_shape)
+                md_encode_scalar_le(mut raw, md_apply_bitround(val, arr.dtype, bitround_keepbits), arr.dtype)
+                lrun = md_next_index(mut scur, stored_chunk_shape)
             }
             let rv = std.bytes.Bytes.into_vec(move raw)
             md_compress_codec(c_lo, rv.view_of(), esz.to_u8())?
@@ -939,10 +971,11 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
     let pt = md_zarr_dtype_to_pixel(meta.data_type)
     let esz = PixelType.byte_size(pt)
 
-    // Parse dimension_names and optional sharding_indexed inner_chunk_shape + inner codec from zarr.json
+    // Parse dimension_names and optional sharding_indexed inner_chunk_shape + inner codecs from zarr.json
     let dim_names: Vec<str> = []
     let inner_shape: Vec<u64> = []
     let inner_codec = meta.codec.clone()
+    let eff_transpose = meta.transpose_order.clone()
     if (std.sys.Fs.exists(v3_path) catch { std.sys.IoError { .. } => false }) {
         let txt = std.sys.Fs.read_text(v3_path) catch {
             std.sys.IoError { kind, .. } => fail TerrioError.Io { path: v3_path, message: "read zarr.json failed: $kind" }
@@ -965,6 +998,7 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
                 let .Some(ec) = e else { break }
                 let nm = (try ec.str_or("name", "")).ok() ?? ""
                 if nm == "sharding_indexed" {
+                    inner_codec = "bytes"
                     if (try ec.get_field("configuration")) is .Ok(.Some(cfg)) {
                         if (try cfg.get_field("chunk_shape")) is .Ok(.Some(ics)) {
                             inner_shape = parse_u64_json_array(ics)?
@@ -975,7 +1009,47 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
                                 let ie = icur.next_elem() catch { std.json.Bad { .. } => break }
                                 let .Some(iec) = ie else { break }
                                 let inm = (try iec.str_or("name", "")).ok() ?? ""
-                                if inm != "bytes" && !inm.is_empty() { inner_codec = inm }
+                                if inm == "transpose" {
+                                    if (try iec.get_field("configuration")) is .Ok(.Some(tcfg)) {
+                                        if (try tcfg.get_field("order")) is .Ok(.Some(oc)) {
+                                            if (try oc.kind()) is .Ok(.Array) {
+                                                let ord = parse_u64_json_array(oc)?
+                                                if validate_transpose_perm(ord, nd) {
+                                                    eff_transpose = .Some(ord)
+                                                } else {
+                                                    fail TerrioError.Unsupported { feature: "Zarr v3 shard transpose(invalid order)" }
+                                                }
+                                            } else if (try oc.kind()) is .Ok(.Str) {
+                                                let os = (try oc.as_str()).ok() ?? ""
+                                                if os == "F" {
+                                                    let rev: Vec<u64> = Vec.with_capacity(nd)
+                                                    for i in 0u64..nd { rev.push(nd - 1 - i) }
+                                                    eff_transpose = .Some(rev)
+                                                } else if os == "C" {
+                                                    eff_transpose = .Some(md_identity_order(nd))
+                                                } else {
+                                                    fail TerrioError.Unsupported { feature: "Zarr v3 shard transpose(order=$os)" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if inm == "bitround" {
+                                    let ok_kb = false
+                                    if (try iec.get_field("configuration")) is .Ok(.Some(bcfg)) {
+                                        if (try bcfg.get_field("keepbits")) is .Ok(.Some(kc)) {
+                                            if (try kc.as_u64()) is .Ok(kb) && kb <= 52 {
+                                                ok_kb = true
+                                            }
+                                        }
+                                    }
+                                    if !ok_kb {
+                                        fail TerrioError.Unsupported { feature: "Zarr v3 shard bitround(invalid keepbits)" }
+                                    }
+                                } else if inm == "zstd" || inm == "zlib" || inm == "gzip" || inm == "blosc" || inm == "lz4" || inm == "bz2" {
+                                    inner_codec = inm
+                                } else if inm != "bytes" && !inm.is_empty() {
+                                    fail TerrioError.Unsupported { feature: "Zarr v3 shard inner codec `$inm`" }
+                                }
                             }
                         }
                     }
@@ -983,6 +1057,7 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
             }
         }
     }
+    let eff_order = eff_transpose ?? md_identity_order(nd)
 
     let dims: Vec<MdDim> = Vec.with_capacity(nd)
     for d in 0u64..nd {
@@ -1034,6 +1109,8 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
                 for d in 0u64..nd {
                     igrid.push((chunks[d] - 1) / inner_shape[d] + 1)
                 }
+                let stored_inner_shape: Vec<u64> = Vec.with_capacity(nd)
+                for d in 0u64..nd { stored_inner_shape.push(inner_shape[eff_order[d]]) }
                 let n_inner = md_total_elems(igrid)?
                 let inner_elems = md_total_elems(inner_shape)?
                 let inner_chunks = decode_zarr_shard(raw.view_of(), n_inner)?
@@ -1044,14 +1121,16 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
                     if inner_chunks[ii] is .Some(ic_raw) {
                         let dec = md_decompress_codec(inner_codec, ic_raw.view_of(), inner_elems * esz)?
                         let dv = dec.view_of()
-                        let lcur: Vec<u64> = Vec.filled(nd, 0)
+                        let scur: Vec<u64> = Vec.filled(nd, 0)
                         let li: u64 = 0
                         let lrun = true
                         while lrun {
+                            let lcoord: Vec<u64> = Vec.filled(nd, 0)
+                            for d in 0u64..nd { lcoord[eff_order[d]] = scur[d] }
                             let gidx: Vec<u64> = Vec.filled(nd, 0)
                             let in_b = true
                             for d in 0u64..nd {
-                                let g = cidx[d] * chunks[d] + icur[d] * inner_shape[d] + lcur[d]
+                                let g = cidx[d] * chunks[d] + icur[d] * inner_shape[d] + lcoord[d]
                                 if g >= shape[d] { in_b = false }
                                 gidx[d] = g
                             }
@@ -1059,23 +1138,27 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
                                 out[md_flat_index(gidx, strides)] = md_decode_scalar(dv, li * esz, pt, meta.big_endian)
                             }
                             li += 1
-                            lrun = md_next_index(mut lcur, inner_shape)
+                            lrun = md_next_index(mut scur, stored_inner_shape)
                         }
                     }
                     ii += 1
                     irun = md_next_index(mut icur, igrid)
                 }
             } else {
+                let stored_chunk_shape: Vec<u64> = Vec.with_capacity(nd)
+                for d in 0u64..nd { stored_chunk_shape.push(chunks[eff_order[d]]) }
                 let dec = md_decompress_codec(inner_codec, raw.view_of(), c_elems_total * esz)?
                 let dv = dec.view_of()
-                let lcur: Vec<u64> = Vec.filled(nd, 0)
+                let scur: Vec<u64> = Vec.filled(nd, 0)
                 let li: u64 = 0
                 let lrun = true
                 while lrun {
+                    let lcoord: Vec<u64> = Vec.filled(nd, 0)
+                    for d in 0u64..nd { lcoord[eff_order[d]] = scur[d] }
                     let gidx: Vec<u64> = Vec.filled(nd, 0)
                     let in_b = true
                     for d in 0u64..nd {
-                        let g = cidx[d] * chunks[d] + lcur[d]
+                        let g = cidx[d] * chunks[d] + lcoord[d]
                         if g >= shape[d] { in_b = false }
                         gidx[d] = g
                     }
@@ -1083,7 +1166,7 @@ pub fn read_zarr_nd(dir: str, name: str = "data") -> MdArray needs { std.sys.Fs 
                         out[md_flat_index(gidx, strides)] = md_decode_scalar(dv, li * esz, pt, meta.big_endian)
                     }
                     li += 1
-                    lrun = md_next_index(mut lcur, chunks)
+                    lrun = md_next_index(mut scur, stored_chunk_shape)
                 }
             }
         }

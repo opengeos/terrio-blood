@@ -547,61 +547,124 @@ priv fn pts_near(a: Point2, b: Point2) -> bool {
     std.f64.abs(a.x - b.x) <= 1e-9 && std.f64.abs(a.y - b.y) <= 1e-9
 }
 
-/// Chain unordered contour line segments into maximal polylines.
+@derive(Copy, Eq, Hash)
+priv struct ContourCellKey {
+    qx: i64
+    qy: i64
+}
+
+priv fn quantize_contour_coord(v: f64) -> i64 {
+    if !std.f64.is_finite(v) {
+        return 0
+    }
+    let scaled = std.f64.floor(v * 1.0e9)
+    std.f64.clamp(scaled, -4.0e18, 4.0e18).to_i64()
+}
+
+priv fn contour_cell_key(p: Point2) -> ContourCellKey {
+    ContourCellKey { qx: quantize_contour_coord(p.x), qy: quantize_contour_coord(p.y) }
+}
+
+priv fn find_next_contour_seg(
+    tail: Point2,
+    segs: Vec<(Point2, Point2)>,
+    used: Vec<bool>,
+    heads: Map<ContourCellKey, u64>,
+    entry_seg: Vec<u64>,
+    entry_end: Vec<u8>,
+    entry_next: Vec<u64>,
+) -> Option<(u64, Point2)> {
+    let base = contour_cell_key(tail)
+    let best_seg: u64 = std.u64.MAX
+    let best_pt = tail
+    for dy in -1i64..=1 {
+        for dx in -1i64..=1 {
+            let key = ContourCellKey { qx: base.qx + dx, qy: base.qy + dy }
+            if heads.lookup(key) is .Some(head_idx) {
+                let cur = head_idx
+                while cur != std.u64.MAX {
+                    let sidx = entry_seg[cur]
+                    if !used[sidx] && sidx < best_seg {
+                        let e_kind = entry_end[cur]
+                        let matched_pt = if e_kind == 0 { segs[sidx].0 } else { segs[sidx].1 }
+                        if pts_near(tail, matched_pt) {
+                            best_seg = sidx
+                            best_pt = if e_kind == 0 { segs[sidx].1 } else { segs[sidx].0 }
+                        }
+                    }
+                    cur = entry_next[cur]
+                }
+            }
+        }
+    }
+    if best_seg != std.u64.MAX {
+        .Some((best_seg, best_pt))
+    } else {
+        .None
+    }
+}
+
+/// Chain unordered contour line segments into maximal polylines in linear O(S) expected time
+/// using a quantized 1e-9 endpoint spatial hash (checking 3x3 neighbor cells for boundary safety).
 priv fn chain_segments(segs: Vec<(Point2, Point2)>) -> Vec<Vec<Point2>> {
-    let used: Vec<bool> = Vec.filled(segs.len(), false)
+    let n = segs.len()
+    if n == 0 {
+        return []
+    }
+    let heads: Map<ContourCellKey, u64> = Map.new()
+    let entry_seg: Vec<u64> = Vec.with_capacity(n * 2)
+    let entry_end: Vec<u8> = Vec.with_capacity(n * 2)
+    let entry_next: Vec<u64> = Vec.with_capacity(n * 2)
+
+    for i in 0u64..n {
+        let k0 = contour_cell_key(segs[i].0)
+        let prev0 = heads.lookup(k0) ?? std.u64.MAX
+        let id0 = entry_seg.len()
+        entry_seg.push(i)
+        entry_end.push(0)
+        entry_next.push(prev0)
+        heads.insert(k0, id0)
+
+        let k1 = contour_cell_key(segs[i].1)
+        let prev1 = heads.lookup(k1) ?? std.u64.MAX
+        let id1 = entry_seg.len()
+        entry_seg.push(i)
+        entry_end.push(1)
+        entry_next.push(prev1)
+        heads.insert(k1, id1)
+    }
+
+    let used: Vec<bool> = Vec.filled(n, false)
     let lines: Vec<Vec<Point2>> = []
-    for i in 0u64..segs.len() {
+    for i in 0u64..n {
         if used[i] {
             continue
         }
         used[i] = true
         let chain: Vec<Point2> = [segs[i].0, segs[i].1]
         // Extend forward
-        let grew = true
-        while grew {
-            grew = false
+        while true {
             let tail = chain[chain.len() - 1]
-            for j in 0u64..segs.len() {
-                if used[j] { continue }
-                if pts_near(tail, segs[j].0) {
-                    used[j] = true
-                    chain.push(segs[j].1)
-                    grew = true
-                    break
-                } else if pts_near(tail, segs[j].1) {
-                    used[j] = true
-                    chain.push(segs[j].0)
-                    grew = true
-                    break
-                }
+            let .Some((sidx, next_pt)) = find_next_contour_seg(tail, segs, used, heads, entry_seg, entry_end, entry_next) else {
+                break
             }
+            used[sidx] = true
+            chain.push(next_pt)
         }
         // Extend backward
-        let rev: Vec<Point2> = []
+        let rev: Vec<Point2> = Vec.with_capacity(chain.len())
         let k = chain.len()
         while k > 0 {
             k -= 1
             rev.push(chain[k])
         }
-        grew = true
-        while grew {
-            grew = false
+        while true {
             let tail = rev[rev.len() - 1]
-            for j in 0u64..segs.len() {
-                if used[j] { continue }
-                if pts_near(tail, segs[j].0) {
-                    used[j] = true
-                    rev.push(segs[j].1)
-                    grew = true
-                    break
-                } else if pts_near(tail, segs[j].1) {
-                    used[j] = true
-                    rev.push(segs[j].0)
-                    grew = true
-                    break
-                }
+            let .Some((sidx, next_pt)) = find_next_contour_seg(tail, segs, used, heads, entry_seg, entry_end, entry_next) else {
+                break
             }
+            used[sidx] = true
+            rev.push(next_pt)
         }
         // Reverse back to original orientation
         let ordered: Vec<Point2> = Vec.with_capacity(rev.len())

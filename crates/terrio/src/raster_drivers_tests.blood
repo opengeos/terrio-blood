@@ -371,3 +371,49 @@ test "Audit Batch 2: raster drivers & streaming security hardening" {
     assert (try stream_geotiff_convert_bytes(tiny_tif.view_of(), GeoTiffWriteOptions { tiled: true, tile_size: 16, compression: .Webp, ..GeoTiffWriteOptions.default() })) is .Err(_)
     assert (try stream_geotiff_convert_bytes(tiny_tif.view_of(), GeoTiffWriteOptions { tiled: true, tile_size: 16, compression: .Jpeg, ..GeoTiffWriteOptions.default() })) is .Err(_)
 }
+
+test "Streaming GeoTIFF IFD caching and nodata-aware cubic/average warp parity" {
+    let w: u64 = 32
+    let h: u64 = 32
+    let nd = -9999.0
+    let data: Vec<f64> = Vec.with_capacity(w * h)
+    for r in 0u64..h {
+        for c in 0u64..w {
+            if r < 4 && c < 4 {
+                data.push(nd)
+            } else {
+                data.push(100.0 + r.to_f64() * 2.0 + c.to_f64() * 0.5)
+            }
+        }
+    }
+    let gt = GeoTransform.north_up(-10.0, 40.0, 0.25, 0.25)?
+    let src = make_driver_raster(w, h, 1, .F32, gt, .Some("EPSG:4326"), .Some(nd), data)
+    let tif = write_geotiff_bytes(src, GeoTiffWriteOptions { tiled: true, tile_size: 16, compression: .Deflate, ..GeoTiffWriteOptions.default() })?
+
+    // Cached IFD multi-block reading matches full decode
+    let st = StreamingGeoTiff.open(tif.view_of(), 16)?
+    assert StreamingGeoTiff.block_count(st) == 4
+    let b0 = StreamingGeoTiff.read_block(st, tif.view_of(), 0)?
+    let b3 = StreamingGeoTiff.read_block(st, tif.view_of(), 3)?
+    assert b0.data[0] == nd
+    assert std.f64.abs(b3.data[b3.data.len() - 1] - (100.0 + 31.0 * 2.0 + 31.0 * 0.5)) < 1.0e-3
+
+    // Verify stream_geotiff_warp_bytes matches warp_raster across Bilinear, Cubic, and Average (including nodata)
+    let wopts = GeoTiffWriteOptions { tiled: true, tile_size: 16, ..GeoTiffWriteOptions.default() }
+    for method in [Resampling.Bilinear, Resampling.Cubic, Resampling.Average] {
+        let ref_buf = warp_raster(src, "EPSG:3857", 16, 16, method)?
+        let st_bytes = stream_geotiff_warp_bytes(tif.view_of(), "EPSG:3857", .Some(16), .Some(16), method, wopts)?
+        let st_buf = read_geotiff_bytes(st_bytes.view_of())?
+        assert st_buf.width == 16 && st_buf.height == 16
+        assert st_buf.nodata == .Some(nd)
+        for i in 0u64..256 {
+            let rv = ref_buf.data[i]
+            let sv = st_buf.data[i]
+            if rv == nd {
+                assert sv == nd
+            } else {
+                assert std.f64.abs(rv - sv) < 1.0e-2
+            }
+        }
+    }
+}
