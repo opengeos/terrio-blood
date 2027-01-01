@@ -472,6 +472,63 @@ pub struct CloudAuth {
     pub azure_account_key: Option<str> = .None
 }
 
+priv fn vfs_push_pad2(mut out: str, v: u64) {
+    if v < 10 { out.push("0") }
+    std.text.push_u64(mut out, v)
+}
+
+priv fn vfs_push_pad4(mut out: str, v: i32) {
+    let u = if v < 0 { 0u64 } else { v.to_u64() }
+    if u < 1000 { out.push("0") }
+    if u < 100 { out.push("0") }
+    if u < 10 { out.push("0") }
+    std.text.push_u64(mut out, u)
+}
+
+/// Format a UTC `std.time.Timestamp` as AWS SigV4 basic ISO 8601 (`YYYYMMDDTHHMMSSZ`).
+pub fn vfs_format_amz_date(t: std.time.Timestamp) -> str {
+    let dt = std.time.utc(t)
+    let out = ""
+    vfs_push_pad4(mut out, dt.date.year)
+    vfs_push_pad2(mut out, dt.date.month.to_u64())
+    vfs_push_pad2(mut out, dt.date.day.to_u64())
+    out.push("T")
+    vfs_push_pad2(mut out, dt.time.hour.to_u64())
+    vfs_push_pad2(mut out, dt.time.minute.to_u64())
+    vfs_push_pad2(mut out, dt.time.second.to_u64())
+    out.push("Z")
+    out
+}
+
+/// Current UTC wall-clock timestamp formatted for AWS SigV4 `x-amz-date`.
+pub fn vfs_now_amz_date() -> str needs { std.sys.Clock } {
+    vfs_format_amz_date(std.sys.Clock.wall())
+}
+
+/// Format a UTC `std.time.Timestamp` as RFC 1123 HTTP date (`Thu, 01 Jan 2026 00:00:00 GMT`) for Azure `x-ms-date`.
+pub fn vfs_format_rfc1123_utc(t: std.time.Timestamp) -> str {
+    let dt = std.time.utc(t)
+    let wday = std.time.weekday_short(std.time.weekday(dt.date))
+    let mon = std.time.month_short(dt.date.month)
+    let out = "$wday, "
+    vfs_push_pad2(mut out, dt.date.day.to_u64())
+    out.push(" $mon ")
+    vfs_push_pad4(mut out, dt.date.year)
+    out.push(" ")
+    vfs_push_pad2(mut out, dt.time.hour.to_u64())
+    out.push(":")
+    vfs_push_pad2(mut out, dt.time.minute.to_u64())
+    out.push(":")
+    vfs_push_pad2(mut out, dt.time.second.to_u64())
+    out.push(" GMT")
+    out
+}
+
+/// Current UTC wall-clock timestamp formatted as RFC 1123 for Azure `x-ms-date`.
+pub fn vfs_now_rfc1123_utc() -> str needs { std.sys.Clock } {
+    vfs_format_rfc1123_utc(std.sys.Clock.wall())
+}
+
 /// Structured parameters for AWS Signature Version 4 signing.
 pub struct SigV4Request {
     pub method: str
@@ -483,9 +540,11 @@ pub struct SigV4Request {
     pub secret_key: str
     pub aws_region: str = "us-east-1"
     pub service: str = "s3"
+    pub session_token: Option<str> = .None
 }
 
 /// Compute AWS Signature Version 4 headers for an S3 HTTP request.
+/// Signs `x-amz-security-token` automatically whenever `req.session_token` is present.
 /// Returns `(authorization, amz_date, payload_hash)`.
 pub fn aws_sigv4_sign(req: SigV4Request, payload: [u8]) -> (str, str, str) {
     let date_stamp = if req.amz_date.len() >= 8 {
@@ -495,8 +554,17 @@ pub fn aws_sigv4_sign(req: SigV4Request, payload: [u8]) -> (str, str, str) {
         "20260101"
     }
     let payload_hash = vfs_hex_lower(vfs_sha256(payload).view_of())
-    let canon_hdrs = "host:${req.host}\nx-amz-content-sha256:$payload_hash\nx-amz-date:${req.amz_date}\n"
-    let signed_hdrs = "host;x-amz-content-sha256;x-amz-date"
+    let (canon_hdrs, signed_hdrs): (str, str) = if req.session_token is .Some(st) && !st.is_empty() {
+        (
+            "host:${req.host}\nx-amz-content-sha256:$payload_hash\nx-amz-date:${req.amz_date}\nx-amz-security-token:$st\n",
+            "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
+        )
+    } else {
+        (
+            "host:${req.host}\nx-amz-content-sha256:$payload_hash\nx-amz-date:${req.amz_date}\n",
+            "host;x-amz-content-sha256;x-amz-date",
+        )
+    }
     let canon_req = "${req.method}\n${req.canonical_uri}\n${req.canonical_query}\n$canon_hdrs\n$signed_hdrs\n$payload_hash"
     let canon_hash = vfs_hex_lower(vfs_sha256(std.bytes.of_str(canon_req).view_of()).view_of())
 
@@ -542,11 +610,47 @@ priv fn vfs_base64_encode(bytes: [u8]) -> str {
     (try std.text.from_utf8(out)).ok() ?? ""
 }
 
+/// Decode a Base64-encoded Azure Storage account key into raw HMAC key bytes.
+pub fn azure_decode_account_key(account_key_b64: str) -> Vec<u8> fails { terrio.TerrioError } {
+    let trimmed = account_key_b64.trim()
+    if trimmed.is_empty() {
+        fail terrio.TerrioError.InvalidArgument { message: "Azure account key is empty" }
+    }
+    std.enc.base64_decode_vec(std.bytes.of_str(trimmed).view_of(), .Standard) catch {
+        std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "Azure account key is not valid Base64" }
+    }
+}
+
 /// Compute an Azure Blob Storage `Authorization: SharedKey <account>:<sig>` header value.
 pub fn azure_shared_key_auth(account: str, key_bytes: [u8], string_to_sign: str) -> str {
     let mac = vfs_hmac_sha256(key_bytes, std.bytes.of_str(string_to_sign).view_of())
     let b64 = vfs_base64_encode(mac.view_of())
     "SharedKey $account:$b64"
+}
+
+/// Structured parameters for Azure Blob Container SharedKey list authorization.
+pub struct AzureListAuthRequest {
+    pub account: str
+    pub account_key_b64: str
+    pub container: str
+    pub prefix: str = ""
+    pub rfc1123_date: str
+    pub ms_version: str = "2023-11-03"
+}
+
+/// Build complete Azure Storage SharedKey headers (`Authorization`, `x-ms-date`, `x-ms-version`)
+/// for a Blob Container `List Blobs` GET request using a Base64-encoded storage account key.
+pub fn azure_shared_key_list_headers(req: AzureListAuthRequest) -> (str, str, str) fails { terrio.TerrioError } {
+    let raw_key = azure_decode_account_key(req.account_key_b64)?
+    let canon_hdrs = "x-ms-date:${req.rfc1123_date}\nx-ms-version:${req.ms_version}"
+    let canon_res = if req.prefix.is_empty() {
+        "/${req.account}/${req.container}\ncomp:list\nrestype:container"
+    } else {
+        "/${req.account}/${req.container}\ncomp:list\nprefix:${req.prefix}\nrestype:container"
+    }
+    let s2s = "GET\n\n\n\n\n\n\n\n\n\n\n\n$canon_hdrs\n$canon_res"
+    let auth = azure_shared_key_auth(req.account, raw_key.view_of(), s2s)
+    (auth, req.rfc1123_date.clone(), req.ms_version.clone())
 }
 
 /// Parse an S3 ListObjectsV2 XML response into `Vec<terrio.VsiEntry>`.
@@ -640,7 +744,7 @@ pub fn parse_azure_list_xml(xml_text: str) -> Vec<terrio.VsiEntry> {
 }
 
 /// List remote objects under an `s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container@account/prefix` URI.
-pub fn vfs_list(uri: str, auth: CloudAuth = CloudAuth {}) -> Vec<terrio.VsiEntry> needs { http.Client } fails { terrio.TerrioError } {
+pub fn vfs_list(uri: str, auth: CloudAuth = CloudAuth {}) -> Vec<terrio.VsiEntry> needs { http.Client, std.sys.Clock } fails { terrio.TerrioError } {
     let lo = std.text.ascii_lower_str(uri)
     if lo.starts_with("s3://") {
         let rest = { let rv: view str = uri[5..]; rv.to_owned() }
@@ -655,21 +759,23 @@ pub fn vfs_list(uri: str, auth: CloudAuth = CloudAuth {}) -> Vec<terrio.VsiEntry
         let req = http.ClientRequest { method: .Get, url: url.clone(), max_response_bytes: 16_777_216 }
         if auth.aws_access_key is .Some(ak) && auth.aws_secret_key is .Some(sk) {
             let empty_p: [u8; 0] = []
+            let live_amz_date = vfs_now_amz_date()
             let sreq = SigV4Request {
                 method: "GET"
                 host: host.clone()
                 canonical_uri: "/"
                 canonical_query: query.clone()
-                amz_date: "20260101T000000Z"
+                amz_date: live_amz_date
                 access_key: ak.clone()
                 secret_key: sk.clone()
                 aws_region: auth.aws_region.clone()
+                session_token: auth.aws_session_token.clone()
             }
             let (ahdr, adate, phash) = aws_sigv4_sign(sreq, empty_p)
             req = req.with_header("Authorization", ahdr) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "SigV4 header: $e" } }
             req = req.with_header("x-amz-date", adate) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "SigV4 date: $e" } }
             req = req.with_header("x-amz-content-sha256", phash) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "SigV4 hash: $e" } }
-            if auth.aws_session_token is .Some(st) {
+            if auth.aws_session_token is .Some(st) && !st.is_empty() {
                 req = req.with_header("x-amz-security-token", st) catch { e => fail terrio.TerrioError.Io { path: url.clone(), message: "SigV4 token: $e" } }
             }
         }
@@ -724,8 +830,16 @@ pub fn vfs_list(uri: str, auth: CloudAuth = CloudAuth {}) -> Vec<terrio.VsiEntry
         let safe_az = vfs_redact_url(u1)
         let req = http.ClientRequest { method: .Get, url: url.clone(), max_response_bytes: 16_777_216 }
         if auth.azure_account_key is .Some(akey) {
-            let s2s = "GET\n\n\n\n\n\n\n\n\n\n\n\n/$account/$container\ncomp:list\nrestype:container"
-            let sk_hdr = azure_shared_key_auth(account, std.bytes.of_str(akey).view_of(), s2s)
+            let live_date = vfs_now_rfc1123_utc()
+            let (sk_hdr, ms_date, ms_ver) = azure_shared_key_list_headers(AzureListAuthRequest {
+                account: account.clone()
+                account_key_b64: akey.clone()
+                container: container.clone()
+                prefix: prefix.clone()
+                rfc1123_date: live_date
+            })?
+            req = req.with_header("x-ms-date", ms_date) catch { e => fail terrio.TerrioError.Io { path: safe_az.clone(), message: "Azure x-ms-date header: $e" } }
+            req = req.with_header("x-ms-version", ms_ver) catch { e => fail terrio.TerrioError.Io { path: safe_az.clone(), message: "Azure x-ms-version header: $e" } }
             req = req.with_header("Authorization", sk_hdr) catch { e => fail terrio.TerrioError.Io { path: safe_az.clone(), message: "Azure SharedKey header: $e" } }
         }
         let resp = http.Client.execute(req) catch { e => fail terrio.TerrioError.Io { path: safe_az.clone(), message: "Azure list failed: $e" } }

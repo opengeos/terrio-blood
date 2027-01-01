@@ -208,21 +208,137 @@ pub fn ui_handle_request(
     (404, "application/json", "{\"error\":\"not found\"}")
 }
 
-/// CLI entrypoint for `terrio ui [--port 8765] [--dataset PATH] [--print-html] [--route /api/...]`.
-pub fn run_ui_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Client } {
+priv fn ui_status_reason(code: u16) -> str {
+    match code {
+        200 => "OK"
+        400 => "Bad Request"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        _ => "Error"
+    }
+}
+
+/// Parse the HTTP/1.x request line (`METHOD TARGET HTTP/1.x`) from raw TCP bytes.
+pub fn ui_parse_http_request_line(raw: [u8]) -> Option<(str, str)> {
+    let txt = (try std.text.from_utf8_slice(raw)).ok() ?? ""
+    let line_end = (try txt.find("\r\n")).ok() ?? ((try txt.find("\n")).ok() ?? txt.len())
+    let line = { let lv: view str = txt[0..line_end]; lv.to_owned().trim() }
+    if line.is_empty() { return .None }
+    let sp1 = (try line.find(" ")).ok() ?? return .None
+    let method = { let mv: view str = line[0..sp1]; mv.to_owned() }
+    let rest = { let rv: view str = line[(sp1 + 1)..]; rv.to_owned().trim() }
+    let sp2 = (try rest.find(" ")).ok() ?? rest.len()
+    let target = { let tv: view str = rest[0..sp2]; tv.to_owned() }
+    if method.is_empty() || target.is_empty() { return .None }
+    .Some((method, target))
+}
+
+/// Format a complete HTTP/1.1 response with `Content-Type`, `Content-Length`, and `Connection: close`.
+pub fn ui_format_http_response(code: u16, content_type: str, body: str) -> Vec<u8> {
+    let body_bytes = std.bytes.of_str(body)
+    let reason = ui_status_reason(code)
+    let hdr = "HTTP/1.1 $code $reason\r\nContent-Type: $content_type\r\nContent-Length: ${body_bytes.len()}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(hdr.len() + body_bytes.len())
+    out.push_str(hdr)
+    out.push_bytes(body_bytes.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ui_has_header_end(buf: [u8]) -> bool {
+    if buf.len() < 4 { return false }
+    for i in 0u64..(buf.len() - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+/// Serve one accepted TCP client socket as an HTTP/1.1 request/response exchange.
+/// Returns `true` when the response was sent cleanly, `false` if the peer closed or errored.
+pub fn ui_serve_connection(
+    move conn: std.os.Fd,
+    default_dataset: Option<str>,
+) -> bool needs { std.sys.Fs, std.sys.Net, http.Client } {
+    defer std.sys.Net.close_quiet(move conn)
+    let req_buf = std.bytes.Bytes.with_capacity(1024)
+    while req_buf.len() < 16_384 {
+        let got = std.sys.Net.recv_upto(conn, mut req_buf, 4096) catch {
+            std.sys.IoError { .. } => break
+        }
+        if got == 0 || ui_has_header_end(req_buf.view_of()) {
+            break
+        }
+    }
+    let (code, ctype, body) = if ui_parse_http_request_line(req_buf.view_of()) is .Some((method, target)) {
+        ui_handle_request(method, target, default_dataset)
+    } else {
+        (400u16, "application/json", "{\"error\":\"malformed HTTP request\"}")
+    }
+    let resp = ui_format_http_response(code, ctype, body)
+    let sent = try {
+        std.sys.Net.send(conn, resp.view_of())?
+        std.sys.Net.shutdown_write(conn)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    sent
+}
+
+/// Bind and run the live loopback HTTP/1.1 server on `127.0.0.1:<port>`.
+/// When `max_requests > 0`, exits cleanly after serving `max_requests` HTTP connections.
+pub fn ui_serve_tcp(
+    port: u16,
+    default_dataset: Option<str>,
+    max_requests: u64 = 0,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, http.Client } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: failed to listen on 127.0.0.1:$port ($kind)")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = (try std.sys.Net.local_port(listener)).ok() ?? port
+    let ds_msg = if default_dataset is .Some(d) { " (dataset: $d)" } else { "" }
+    let _ = write_out("terrio-blood UI listening on http://127.0.0.1:$bound_port$ds_msg\nEndpoints: /, /api/health, /api/formats, /api/info?path=..., /api/crs?src=...&dst=...&x=...&y=...\n")
+    let handled: u64 = 0
+    while max_requests == 0 || handled < max_requests {
+        let conn = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: accept failed ($kind)")
+                return 1
+            }
+        }
+        let _ = ui_serve_connection(move conn, default_dataset)
+        handled += 1
+    }
+    0
+}
+
+/// CLI entrypoint for `terrio ui [--port 8765] [--dataset PATH] [--max-requests N] [--print-html] [--route /api/...]`.
+pub fn run_ui_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, http.Client } {
     let port: u16 = 8765
     let ds_opt: Option<str> = .None
     let print_html = false
     let route_opt: Option<str> = .None
+    let max_requests: u64 = 0
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
         if a == "--port" && i + 1 < args.len() {
             let po: Option<u64> = try std.num.parse_u64(args[i + 1])
-            if po is .Some(p) && p > 0 && p <= 65535 { port = p.to_u16() }
+            if po is .Some(p) && p <= 65535 { port = p.to_u16() }
             i += 2
         } else if a == "--dataset" && i + 1 < args.len() {
             ds_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--max-requests" && i + 1 < args.len() {
+            let mo: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if mo is .Some(m) { max_requests = m }
             i += 2
         } else if a == "--print-html" {
             print_html = true
@@ -231,7 +347,7 @@ pub fn run_ui_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.
             route_opt = .Some(args[i + 1].clone())
             i += 2
         } else if a == "-h" || a == "--help" {
-            return write_out("Usage: terrio ui [--port 8765] [--dataset PATH] [--print-html] [--route /api/...]\n")
+            return write_out("Usage: terrio ui [--port 8765] [--dataset PATH] [--max-requests N] [--print-html] [--route /api/...]\n")
         } else {
             ds_opt = .Some(a.clone())
             i += 1
@@ -244,6 +360,5 @@ pub fn run_ui_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.
         let (code, ctype, body) = ui_handle_request("GET", rt, ds_opt)
         return write_out("HTTP $code ($ctype)\n$body\n")
     }
-    let ds_msg = if ds_opt is .Some(d) { " (dataset: $d)" } else { "" }
-    write_out("terrio-blood UI configured for http://127.0.0.1:$port$ds_msg\nEndpoints: /, /api/health, /api/formats, /api/info?path=..., /api/crs?src=...&dst=...&x=...&y=...\nTip: pass --print-html or --route /api/health for non-interactive output.\n")
+    ui_serve_tcp(port, ds_opt, max_requests)
 }

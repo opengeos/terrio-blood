@@ -341,6 +341,20 @@ pub fn run_cog_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     1
 }
 
+priv fn parse_compress_arg(raw: str) -> terrio.TiffCompression fails { terrio.TerrioError } {
+    let c = std.text.ascii_lower_str(raw)
+    match c {
+        "none" => .None
+        "deflate" => .Deflate
+        "zstd" => .Zstd
+        "jpeg" | "jpg" => .Jpeg
+        "webp" => .Webp
+        _ => fail terrio.TerrioError.InvalidArgument {
+            message: "unsupported compression `$c` (use none, deflate, zstd, jpeg, or webp)"
+        }
+    }
+}
+
 pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let opts = terrio.GeoTiffWriteOptions.default()
     let streaming = false
@@ -434,34 +448,82 @@ pub fn run_convert_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs }
 }
 
 pub fn run_clip_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    if args.len() != 7 || args[2] != "--bounds" {
-        std.sys.Stdio.eprintln("error: usage `terrio clip <SRC> <DST> --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`")
+    let bounds_strs: Vec<str> = []
+    let streaming = false
+    let wopts = terrio.GeoTiffWriteOptions.default()
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--bounds" && i + 4 < args.len() {
+            bounds_strs = [args[i + 1].clone(), args[i + 2].clone(), args[i + 3].clone(), args[i + 4].clone()]
+            i += 5
+        } else if a == "--streaming" {
+            streaming = true
+            i += 1
+        } else if a == "--cog" {
+            wopts = terrio.GeoTiffWriteOptions { cog: true, tiled: true, ..wopts }
+            i += 1
+        } else if a == "--compress" && i + 1 < args.len() {
+            let c = parse_compress_arg(args[i + 1]) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: $e")
+                    return 2
+                }
+            }
+            wopts = terrio.GeoTiffWriteOptions { compression: c, ..wopts }
+            i += 2
+        } else if a == "--tile-size" && i + 1 < args.len() {
+            let ts = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("error: invalid tile size")
+                    return 2
+                }
+            }
+            wopts = terrio.GeoTiffWriteOptions { tile_size: ts, tiled: true, ..wopts }
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() != 2 || bounds_strs.len() != 4 {
+        std.sys.Stdio.eprintln("error: usage `terrio clip <SRC> <DST> --bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y> [--streaming] [--cog] [--compress none|deflate|zstd|jpeg|webp] [--tile-size N]`")
         return 2
     }
     let res = try {
-        let min_x = std.num.parse_f64(args[3]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid min_x" } }
-        let min_y = std.num.parse_f64(args[4]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid min_y" } }
-        let max_x = std.num.parse_f64(args[5]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid max_x" } }
-        let max_y = std.num.parse_f64(args[6]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid max_y" } }
+        let min_x = std.num.parse_f64(bounds_strs[0]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid min_x" } }
+        let min_y = std.num.parse_f64(bounds_strs[1]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid min_y" } }
+        let max_x = std.num.parse_f64(bounds_strs[2]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid max_x" } }
+        let max_y = std.num.parse_f64(bounds_strs[3]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid max_y" } }
         let b = terrio.Bounds2.new(min_x, min_y, max_x, max_y)?
-        let src_info = terrio.probe_dataset(args[0])?
+        let src_info = terrio.probe_dataset(pos[0])?
         if src_info.format is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .Gpx | .TopoJson | .EsriJson | .EsriPbf | .Osm | .OsmPbf | .MapInfo | .CityJson | .CityGml | .Dxf | .Xlsx | .GeoPackage {
-            let layer = read_any_vector_file(args[0])?
+            let layer = read_any_vector_file(pos[0])?
             let clipped = terrio.VectorLayer.clip_geometry_bounds(layer, b)
-            write_any_vector_file(args[1], clipped)?
-            "Clipped ${clipped.features.len()} features to ${args[1]}\n"
+            write_any_vector_file(pos[1], clipped)?
+            "Clipped ${clipped.features.len()} features to ${pos[1]}\n"
         } else if src_info.format is .GeoTiff | .BigTiff {
-            let raw = std.sys.Fs.read(args[0]) catch {
-                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: args[0].clone(), message: "failed to read file: $kind" }
+            let raw = std.sys.Fs.read(pos[0]) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[0].clone(), message: "failed to read file: $kind" }
             }
-            let clipped = terrio.read_geotiff_bbox_bytes(raw.view_of(), b)?
-            terrio.write_raster_file(args[1], clipped, terrio.GeoTiffWriteOptions.default())?
-            "Clipped to ${args[1]} (${clipped.width}x${clipped.height})\n"
+            if streaming {
+                let out_bytes = terrio.stream_geotiff_clip_bytes(raw.view_of(), b, wopts)?
+                let meta = terrio.read_geotiff_meta_bytes(out_bytes.view_of())?
+                std.sys.Fs.write(pos[1], out_bytes) catch {
+                    std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[1].clone(), message: "failed to write clipped file: $kind" }
+                }
+                "Stream-clipped to ${pos[1]} (${meta.width}x${meta.height})\n"
+            } else {
+                let clipped = terrio.read_geotiff_bbox_bytes(raw.view_of(), b)?
+                terrio.write_raster_file(pos[1], clipped, wopts)?
+                "Clipped to ${pos[1]} (${clipped.width}x${clipped.height})\n"
+            }
         } else {
-            let buf = terrio.read_raster_file(args[0])?
+            let buf = terrio.read_raster_file(pos[0])?
             let clipped = terrio.clip_bounds(buf, b)?
-            terrio.write_raster_file(args[1], clipped, terrio.GeoTiffWriteOptions.default())?
-            "Clipped to ${args[1]} (${clipped.width}x${clipped.height})\n"
+            terrio.write_raster_file(pos[1], clipped, wopts)?
+            "Clipped to ${pos[1]} (${clipped.width}x${clipped.height})\n"
         }
     } catch {
         e => {
@@ -491,6 +553,7 @@ pub fn run_warp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let h: u64 = 0
     let method: terrio.Resampling = .Bilinear
     let wopts = terrio.GeoTiffWriteOptions.default()
+    let streaming = false
     let pos: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
@@ -501,6 +564,27 @@ pub fn run_warp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         } else if a == "--cog" {
             wopts = terrio.GeoTiffWriteOptions { cog: true, tiled: true, ..wopts }
             i += 1
+        } else if a == "--streaming" {
+            streaming = true
+            i += 1
+        } else if a == "--compress" && i + 1 < args.len() {
+            let c = parse_compress_arg(args[i + 1]) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: $e")
+                    return 2
+                }
+            }
+            wopts = terrio.GeoTiffWriteOptions { compression: c, ..wopts }
+            i += 2
+        } else if a == "--tile-size" && i + 1 < args.len() {
+            let ts = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("error: invalid tile size")
+                    return 2
+                }
+            }
+            wopts = terrio.GeoTiffWriteOptions { tile_size: ts, tiled: true, ..wopts }
+            i += 2
         } else if a == "--width" && i + 1 < args.len() {
             w = std.num.parse_u64(args[i + 1]) catch {
                 std.Malformed { .. } | std.Overflow { .. } => {
@@ -531,7 +615,7 @@ pub fn run_warp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
     }
     let .Some(target) = dst_crs else {
-        std.sys.Stdio.eprintln("error: usage `terrio warp <SRC> <DST> --to <CRS> [--width W] [--height H] [--resampling nearest|bilinear|cubic|average] [--cog]`")
+        std.sys.Stdio.eprintln("error: usage `terrio warp <SRC> <DST> --to <CRS> [--width W] [--height H] [--resampling nearest|bilinear|cubic|average] [--cog] [--streaming]`")
         return 2
     }
     if pos.len() != 2 {
@@ -539,10 +623,24 @@ pub fn run_warp_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         return 2
     }
     let res = try {
-        let buf = terrio.read_geotiff_file(pos[0])?
-        let warped = terrio.warp_raster(buf, target, w, h, method)?
-        terrio.write_geotiff_file(pos[1], warped, wopts)?
-        "Warped to ${pos[1]} (${warped.width}x${warped.height}, $target)\n"
+        if streaming {
+            let raw = std.sys.Fs.read(pos[0]) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[0].clone(), message: "failed to read file: $kind" }
+            }
+            let out_w: Option<u64> = if w > 0 { .Some(w) } else { .None }
+            let out_h: Option<u64> = if h > 0 { .Some(h) } else { .None }
+            let out_bytes = terrio.stream_geotiff_warp_bytes(raw.view_of(), target, out_w, out_h, method, wopts)?
+            let meta = terrio.read_geotiff_meta_bytes(out_bytes.view_of())?
+            std.sys.Fs.write(pos[1], out_bytes) catch {
+                std.sys.IoError { kind, .. } => fail terrio.TerrioError.Io { path: pos[1].clone(), message: "failed to write warped file: $kind" }
+            }
+            "Stream-warped to ${pos[1]} (${meta.width}x${meta.height}, $target)\n"
+        } else {
+            let buf = terrio.read_geotiff_file(pos[0])?
+            let warped = terrio.warp_raster(buf, target, w, h, method)?
+            terrio.write_geotiff_file(pos[1], warped, wopts)?
+            "Warped to ${pos[1]} (${warped.width}x${warped.height}, $target)\n"
+        }
     } catch {
         e => {
             std.sys.Stdio.eprintln("error: $e")
