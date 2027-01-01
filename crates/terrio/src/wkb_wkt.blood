@@ -26,47 +26,71 @@ pub fn to_wkt_geom(g: Geometry) -> str {
     let out = ""
     match g {
         .Point(p) => {
-            out.push("POINT (")
-            push_pt_wkt(mut out, p)
-            out.push(")")
+            if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+                out.push("POINT EMPTY")
+            } else {
+                out.push("POINT (")
+                push_pt_wkt(mut out, p)
+                out.push(")")
+            }
         }
         .LineString(pts) => {
-            out.push("LINESTRING ")
-            push_ring_wkt(mut out, pts)
+            if pts.is_empty() {
+                out.push("LINESTRING EMPTY")
+            } else {
+                out.push("LINESTRING ")
+                push_ring_wkt(mut out, pts)
+            }
         }
         .MultiPoint(pts) => {
-            out.push("MULTIPOINT ")
-            push_ring_wkt(mut out, pts)
+            if pts.is_empty() {
+                out.push("MULTIPOINT EMPTY")
+            } else {
+                out.push("MULTIPOINT ")
+                push_ring_wkt(mut out, pts)
+            }
         }
         .Polygon(rings) => {
-            out.push("POLYGON (")
-            for i in 0u64..rings.len() {
-                if i > 0 { out.push(", ") }
-                push_ring_wkt(mut out, rings[i])
-            }
-            out.push(")")
-        }
-        .MultiLineString(lines) => {
-            out.push("MULTILINESTRING (")
-            for i in 0u64..lines.len() {
-                if i > 0 { out.push(", ") }
-                push_ring_wkt(mut out, lines[i])
-            }
-            out.push(")")
-        }
-        .MultiPolygon(polys) => {
-            out.push("MULTIPOLYGON (")
-            for i in 0u64..polys.len() {
-                if i > 0 { out.push(", ") }
-                out.push("(")
-                let rings = polys[i]
-                for j in 0u64..rings.len() {
-                    if j > 0 { out.push(", ") }
-                    push_ring_wkt(mut out, rings[j])
+            if rings.is_empty() {
+                out.push("POLYGON EMPTY")
+            } else {
+                out.push("POLYGON (")
+                for i in 0u64..rings.len() {
+                    if i > 0 { out.push(", ") }
+                    push_ring_wkt(mut out, rings[i])
                 }
                 out.push(")")
             }
-            out.push(")")
+        }
+        .MultiLineString(lines) => {
+            if lines.is_empty() {
+                out.push("MULTILINESTRING EMPTY")
+            } else {
+                out.push("MULTILINESTRING (")
+                for i in 0u64..lines.len() {
+                    if i > 0 { out.push(", ") }
+                    push_ring_wkt(mut out, lines[i])
+                }
+                out.push(")")
+            }
+        }
+        .MultiPolygon(polys) => {
+            if polys.is_empty() {
+                out.push("MULTIPOLYGON EMPTY")
+            } else {
+                out.push("MULTIPOLYGON (")
+                for i in 0u64..polys.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push("(")
+                    let rings = polys[i]
+                    for j in 0u64..rings.len() {
+                        if j > 0 { out.push(", ") }
+                        push_ring_wkt(mut out, rings[j])
+                    }
+                    out.push(")")
+                }
+                out.push(")")
+            }
         }
         .GeometryCollection(geoms) => {
             if geoms.is_empty() {
@@ -152,21 +176,28 @@ priv fn parse_ring_list(inner: str) -> Vec<Vec<Point2>> fails { TerrioError } {
     rings
 }
 
-priv fn is_wkt_empty_collection(s: str) -> bool {
-    let upper = std.text.ascii_upper_str(s.trim())
+priv fn parse_wkt_empty(s: str) -> Option<Geometry> {
+    let norm = std.text.ascii_upper_str(s.trim().replace("\t", " ").replace("\r", " ").replace("\n", " "))
     let toks: Vec<str> = []
-    for part in upper.split(" ") {
+    for part in norm.split(" ") {
         let t = part.trim()
         if !t.is_empty() { toks.push(t) }
     }
-    if toks.len() == 2 && toks[0] == "GEOMETRYCOLLECTION" && toks[1] == "EMPTY" {
-        return true
+    let is_empty_form = (toks.len() == 2 && toks[1] == "EMPTY")
+        || (toks.len() == 3 && toks[2] == "EMPTY" && (toks[1] == "Z" || toks[1] == "M" || toks[1] == "ZM"))
+    if !is_empty_form {
+        return .None
     }
-    if toks.len() == 3 && toks[0] == "GEOMETRYCOLLECTION" && toks[2] == "EMPTY"
-        && (toks[1] == "Z" || toks[1] == "M" || toks[1] == "ZM") {
-        return true
+    match toks[0] {
+        "POINT" => .Some(.Point(Point2 { x: std.f64.NAN, y: std.f64.NAN }))
+        "LINESTRING" => .Some(.LineString([]))
+        "POLYGON" => .Some(.Polygon([]))
+        "MULTIPOINT" => .Some(.MultiPoint([]))
+        "MULTILINESTRING" => .Some(.MultiLineString([]))
+        "MULTIPOLYGON" => .Some(.MultiPolygon([]))
+        "GEOMETRYCOLLECTION" => .Some(.GeometryCollection([]))
+        _ => .None
     }
-    false
 }
 
 priv fn parse_wkt_geom_at(raw: str, depth: u64) -> Geometry fails { TerrioError } {
@@ -174,8 +205,8 @@ priv fn parse_wkt_geom_at(raw: str, depth: u64) -> Geometry fails { TerrioError 
         fail TerrioError.Format { message: "WKT nesting depth exceeded" }
     }
     let s = raw.trim()
-    if is_wkt_empty_collection(s) {
-        return .GeometryCollection([])
+    if parse_wkt_empty(s) is .Some(empty_g) {
+        return empty_g
     }
     let open_pos = match try s.find("(") {
         .Ok(pos) => pos

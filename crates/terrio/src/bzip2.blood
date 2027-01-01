@@ -1,0 +1,721 @@
+// Pure-Blood standard bzip2 (BZh1..9) encoder and decoder:
+// RLE1 + O(N log N) BWT + MTF + RLE2 (RUNA/RUNB) + canonical Huffman + MSB-first CRC32.
+// Fully interoperable with libbz2 / bunzip2 / Python bz2 / Zarr bz2 codecs.
+
+namespace terrio
+
+priv const BZ2_BLOCK_MAGIC_HI: u32 = 0x314159
+priv const BZ2_BLOCK_MAGIC_LO: u32 = 0x265359
+priv const BZ2_EOS_MAGIC_HI: u32 = 0x177245
+priv const BZ2_EOS_MAGIC_LO: u32 = 0x385090
+priv const BZ2_GROUP_SIZE: u64 = 50
+priv const BZ2_MAX_CODE_LEN: u64 = 20
+priv const BZ2_ENC_BLOCK_SIZE: u64 = 100_000
+
+/// MSB-first IEEE CRC32 used by bzip2 (polynomial 0x04C11DB7, init/final XOR 0xFFFFFFFF).
+@overflow(wrap)
+priv fn bz2_crc32_update(crc_in: u32, byte: u8) -> u32 {
+    let crc = crc_in ^ (byte.to_u32() << 24)
+    for _ in 0..8 {
+        if (crc & 0x8000_0000) != 0 {
+            crc = (crc << 1) ^ 0x04C1_1DB7
+        } else {
+            crc = crc << 1
+        }
+    }
+    crc
+}
+
+@overflow(wrap)
+priv fn bz2_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    for b in data {
+        crc = bz2_crc32_update(crc, b)
+    }
+    ~crc
+}
+
+@overflow(wrap)
+priv fn bz2_combine_crc(combined: u32, block_crc: u32) -> u32 {
+    ((combined << 1) | (combined >> 31)) ^ block_crc
+}
+
+// -----------------------------------------------------------------------------
+// MSB-first bit reader and writer
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Bz2BitReader {
+    byte_pos: u64
+    bit_buf: u64
+    bit_cnt: u64
+}
+
+priv fn Bz2BitReader.read_bits(mut br: Bz2BitReader, data: [u8], n: u64) -> u32 fails { TerrioError } {
+    while br.bit_cnt < n {
+        if br.byte_pos >= data.len() {
+            fail TerrioError.Format { message: "bzip2 stream truncated" }
+        }
+        br.bit_buf = (br.bit_buf << 8) | data[br.byte_pos].to_u64()
+        br.byte_pos += 1
+        br.bit_cnt += 8
+    }
+    let shift = br.bit_cnt - n
+    let mask = if n == 32 { 0xFFFF_FFFFu64 } else { (1u64 << n) - 1 }
+    let val = (br.bit_buf >> shift) & mask
+    br.bit_cnt = shift
+    br.bit_buf = if shift == 0 { 0 } else { br.bit_buf & ((1u64 << shift) - 1) }
+    val.to_u32()
+}
+
+priv struct Bz2BitWriter {
+    buf: std.bytes.Bytes
+    bit_buf: u64
+    bit_cnt: u64
+}
+
+priv fn Bz2BitWriter.write_bits(mut bw: Bz2BitWriter, n: u64, val: u32) {
+    if n == 0 { return }
+    let mask = if n == 32 { 0xFFFF_FFFFu64 } else { (1u64 << n) - 1 }
+    bw.bit_buf = (bw.bit_buf << n) | (val.to_u64() & mask)
+    bw.bit_cnt += n
+    while bw.bit_cnt >= 8 {
+        let shift = bw.bit_cnt - 8
+        bw.buf.push_byte(((bw.bit_buf >> shift) & 0xFF).to_u8())
+        bw.bit_cnt = shift
+        bw.bit_buf = if shift == 0 { 0 } else { bw.bit_buf & ((1u64 << shift) - 1) }
+    }
+}
+
+priv fn Bz2BitWriter.flush(mut bw: Bz2BitWriter) {
+    if bw.bit_cnt > 0 {
+        let pad = 8 - bw.bit_cnt
+        bw.buf.push_byte(((bw.bit_buf << pad) & 0xFF).to_u8())
+        bw.bit_buf = 0
+        bw.bit_cnt = 0
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Standard bzip2 decoder
+// -----------------------------------------------------------------------------
+
+priv struct Bz2HuffTable {
+    min_len: u64
+    max_len: u64
+    limit: Vec<i64>
+    base: Vec<i64>
+    perm: Vec<u16>
+}
+
+priv fn bz2_build_decode_table(lens: Vec<u64>, alpha_size: u64) -> Bz2HuffTable fails { TerrioError } {
+    let min_len: u64 = 32
+    let max_len: u64 = 0
+    for s in 0u64..alpha_size {
+        let l = lens[s]
+        if l == 0 || l > BZ2_MAX_CODE_LEN {
+            fail TerrioError.Format { message: "bzip2 invalid Huffman code length $l" }
+        }
+        if l < min_len { min_len = l }
+        if l > max_len { max_len = l }
+    }
+    let perm: Vec<u16> = Vec.with_capacity(alpha_size)
+    let counts: Vec<u64> = Vec.filled(BZ2_MAX_CODE_LEN + 2, 0)
+    for l in min_len..=max_len {
+        for s in 0u64..alpha_size {
+            if lens[s] == l {
+                perm.push(s.to_u16())
+                counts[l] += 1
+            }
+        }
+    }
+    let limit: Vec<i64> = Vec.filled(BZ2_MAX_CODE_LEN + 2, -1)
+    let base: Vec<i64> = Vec.filled(BZ2_MAX_CODE_LEN + 2, 0)
+    let code: i64 = 0
+    let pp: i64 = 0
+    for l in min_len..=max_len {
+        let cnt = counts[l].to_i64()
+        base[l] = pp - code
+        if cnt > 0 {
+            limit[l] = code + cnt - 1
+        } else {
+            limit[l] = -1
+        }
+        code = (code + cnt) << 1
+        pp += cnt
+    }
+    Bz2HuffTable { min_len, max_len, limit, base, perm }
+}
+
+priv fn bz2_decode_symbol(mut br: Bz2BitReader, data: [u8], tbl: Bz2HuffTable) -> u64 fails { TerrioError } {
+    let zn = tbl.min_len
+    let zvec = Bz2BitReader.read_bits(mut br, data, zn)?.to_i64()
+    while zn <= tbl.max_len {
+        if tbl.limit[zn] >= 0 && zvec <= tbl.limit[zn] {
+            let idx = zvec + tbl.base[zn]
+            if idx < 0 || idx.to_u64() >= tbl.perm.len() {
+                fail TerrioError.Format { message: "bzip2 Huffman table index out of range" }
+            }
+            return tbl.perm[idx.to_u64()].to_u64()
+        }
+        zn += 1
+        let bit = Bz2BitReader.read_bits(mut br, data, 1)?.to_i64()
+        zvec = (zvec << 1) | bit
+    }
+    fail TerrioError.Format { message: "bzip2 invalid Huffman codeword" }
+}
+
+/// Decompress a standard bzip2 (`BZh1..9`) stream, verifying block and stream CRCs.
+pub fn bzip2_decompress(raw: [u8], max_out: u64) -> Vec<u8> fails { TerrioError } {
+    if raw.len() < 10 || raw[0] != 'B' || raw[1] != 'Z' || raw[2] != 'h' {
+        fail TerrioError.Format { message: "invalid bzip2 stream header (expected BZh[1-9])" }
+    }
+    let lvl_ch = raw[3]
+    if lvl_ch < '1' || lvl_ch > '9' {
+        fail TerrioError.Format { message: "invalid bzip2 block size level" }
+    }
+    let max_block = (lvl_ch - '0').to_u64() * 100_000
+    let br = Bz2BitReader { byte_pos: 4, bit_buf: 0, bit_cnt: 0 }
+    let out: Vec<u8> = []
+    let combined_crc: u32 = 0
+
+    while true {
+        let m_hi = Bz2BitReader.read_bits(mut br, raw, 24)?
+        let m_lo = Bz2BitReader.read_bits(mut br, raw, 24)?
+        if m_hi == BZ2_EOS_MAGIC_HI && m_lo == BZ2_EOS_MAGIC_LO {
+            let stored_crc = Bz2BitReader.read_bits(mut br, raw, 32)?
+            if stored_crc != combined_crc {
+                fail TerrioError.Format { message: "bzip2 stream CRC32 mismatch" }
+            }
+            return out
+        }
+        if m_hi != BZ2_BLOCK_MAGIC_HI || m_lo != BZ2_BLOCK_MAGIC_LO {
+            fail TerrioError.Format { message: "bzip2 unexpected block magic (not standard bzip2 stream)" }
+        }
+        let block_crc = Bz2BitReader.read_bits(mut br, raw, 32)?
+        let randomized = Bz2BitReader.read_bits(mut br, raw, 1)?
+        if randomized != 0 {
+            fail TerrioError.Unsupported { feature: "bzip2 legacy randomized block" }
+        }
+        let orig_ptr = Bz2BitReader.read_bits(mut br, raw, 24)?.to_u64()
+
+        // Symbol bitmap
+        let used16 = Bz2BitReader.read_bits(mut br, raw, 16)?
+        let seq_to_unseq: Vec<u8> = []
+        for i in 0u64..16 {
+            if (used16 & (1u32 << (15 - i).to_u32())) != 0 {
+                let mask = Bz2BitReader.read_bits(mut br, raw, 16)?
+                for j in 0u64..16 {
+                    if (mask & (1u32 << (15 - j).to_u32())) != 0 {
+                        seq_to_unseq.push((i * 16 + j).to_u8())
+                    }
+                }
+            }
+        }
+        let n_in_use = seq_to_unseq.len()
+        if n_in_use == 0 {
+            fail TerrioError.Format { message: "bzip2 block has zero symbols in use" }
+        }
+        let alpha_size = n_in_use + 2
+        let eob = n_in_use + 1
+
+        // Huffman groups and selectors
+        let n_groups = Bz2BitReader.read_bits(mut br, raw, 3)?.to_u64()
+        let n_selectors = Bz2BitReader.read_bits(mut br, raw, 15)?.to_u64()
+        if n_groups < 2 || n_groups > 6 {
+            fail TerrioError.Format { message: "bzip2 invalid Huffman group count $n_groups" }
+        }
+        if n_selectors == 0 {
+            fail TerrioError.Format { message: "bzip2 zero selectors" }
+        }
+        let sel_mtf: Vec<u8> = Vec.with_capacity(n_groups)
+        for g in 0u64..n_groups { sel_mtf.push(g.to_u8()) }
+        let selectors: Vec<u8> = Vec.with_capacity(n_selectors)
+        for _ in 0u64..n_selectors {
+            let idx: u64 = 0
+            while Bz2BitReader.read_bits(mut br, raw, 1)? != 0 {
+                idx += 1
+                if idx >= n_groups {
+                    fail TerrioError.Format { message: "bzip2 selector MTF index out of bounds" }
+                }
+            }
+            let picked = sel_mtf[idx]
+            let k = idx
+            while k > 0 {
+                sel_mtf[k] = sel_mtf[k - 1]
+                k -= 1
+            }
+            sel_mtf[0] = picked
+            selectors.push(picked)
+        }
+
+        // Read code lengths for each group and build canonical decode tables
+        let tables: Vec<Bz2HuffTable> = Vec.with_capacity(n_groups)
+        for _ in 0u64..n_groups {
+            let curr = Bz2BitReader.read_bits(mut br, raw, 5)?.to_i64()
+            let lens: Vec<u64> = Vec.with_capacity(alpha_size)
+            for _s in 0u64..alpha_size {
+                while true {
+                    if curr < 1 || curr > BZ2_MAX_CODE_LEN.to_i64() {
+                        fail TerrioError.Format { message: "bzip2 Huffman code length out of range" }
+                    }
+                    let cont = Bz2BitReader.read_bits(mut br, raw, 1)?
+                    if cont == 0 { break }
+                    let dir = Bz2BitReader.read_bits(mut br, raw, 1)?
+                    if dir == 0 { curr += 1 } else { curr -= 1 }
+                }
+                lens.push(curr.to_u64())
+            }
+            tables.push(bz2_build_decode_table(lens, alpha_size)?)
+        }
+
+        // Decode symbols with RLE2 + MTF into BWT buffer
+        let mtf: Vec<u8> = seq_to_unseq.clone()
+        let bwt: Vec<u8> = []
+        let group_no: u64 = 0
+        let group_pos: u64 = 0
+        let cur_tbl_idx = selectors[0].to_u64()
+        let run_len: u64 = 0
+        let run_weight: u64 = 1
+
+        while true {
+            if group_pos == BZ2_GROUP_SIZE {
+                group_pos = 0
+                group_no += 1
+                if group_no >= n_selectors {
+                    fail TerrioError.Format { message: "bzip2 ran out of Huffman selectors" }
+                }
+                cur_tbl_idx = selectors[group_no].to_u64()
+            }
+            let sym = bz2_decode_symbol(mut br, raw, tables[cur_tbl_idx])?
+            group_pos += 1
+
+            if sym == 0 || sym == 1 {
+                let add = (sym + 1) * run_weight
+                if run_len > max_block || add > max_block - run_len {
+                    fail TerrioError.Format { message: "bzip2 RLE2 run exceeds block size" }
+                }
+                run_len += add
+                run_weight = run_weight << 1
+                continue
+            }
+            if run_len > 0 {
+                let ch = mtf[0]
+                if bwt.len() + run_len > max_block {
+                    fail TerrioError.Format { message: "bzip2 block exceeds declared size" }
+                }
+                for _ in 0u64..run_len { bwt.push(ch) }
+                run_len = 0
+                run_weight = 1
+            }
+            if sym == eob {
+                break
+            }
+            let mtf_idx = sym - 1
+            if mtf_idx >= n_in_use {
+                fail TerrioError.Format { message: "bzip2 MTF symbol index out of range" }
+            }
+            let ch = mtf[mtf_idx]
+            let k = mtf_idx
+            while k > 0 {
+                mtf[k] = mtf[k - 1]
+                k -= 1
+            }
+            mtf[0] = ch
+            if bwt.len() >= max_block {
+                fail TerrioError.Format { message: "bzip2 block exceeds declared size" }
+            }
+            bwt.push(ch)
+        }
+
+        // Inverse BWT via LF-mapping
+        let n = bwt.len()
+        if orig_ptr >= n {
+            fail TerrioError.Format { message: "bzip2 origPtr out of range" }
+        }
+        let counts: Vec<u64> = Vec.filled(256, 0)
+        for ch in bwt { counts[ch.to_u64()] += 1 }
+        let cftab: Vec<u64> = Vec.filled(256, 0)
+        let acc: u64 = 0
+        for c in 0u64..256 {
+            cftab[c] = acc
+            acc += counts[c]
+        }
+        let tt: Vec<u64> = Vec.filled(n, 0)
+        for i in 0u64..n {
+            let c = bwt[i].to_u64()
+            tt[cftab[c]] = i
+            cftab[c] += 1
+        }
+
+        // Walk inverse BWT + RLE1 decode + block CRC32 verification
+        let pos = orig_ptr
+        let rle_last: u16 = 256
+        let rle_run: u64 = 0
+        let calc_crc: u32 = 0xFFFF_FFFF
+        for _ in 0u64..n {
+            pos = tt[pos]
+            let ch = bwt[pos]
+            if rle_run == 4 {
+                let extra = ch.to_u64()
+                if extra > max_out - out.len() {
+                    fail TerrioError.Format { message: "bzip2 output exceeds cap $max_out" }
+                }
+                let prev = rle_last.to_u8()
+                for _e in 0u64..extra {
+                    out.push(prev)
+                    calc_crc = bz2_crc32_update(calc_crc, prev)
+                }
+                rle_run = 0
+                rle_last = 256
+            } else {
+                if out.len() >= max_out {
+                    fail TerrioError.Format { message: "bzip2 output exceeds cap $max_out" }
+                }
+                out.push(ch)
+                calc_crc = bz2_crc32_update(calc_crc, ch)
+                if ch.to_u16() == rle_last {
+                    rle_run += 1
+                } else {
+                    rle_last = ch.to_u16()
+                    rle_run = 1
+                }
+            }
+        }
+        let final_blk_crc = ~calc_crc
+        if final_blk_crc != block_crc {
+            fail TerrioError.Format { message: "bzip2 block CRC32 mismatch" }
+        }
+        combined_crc = bz2_combine_crc(combined_crc, block_crc)
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------
+// Standard bzip2 encoder (O(N log N) cyclic BWT + canonical Huffman)
+// -----------------------------------------------------------------------------
+
+priv fn bz2_rle1_encode(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let ch = raw[i]
+        let run: u64 = 1
+        while i + run < raw.len() && raw[i + run] == ch && run < 259 {
+            run += 1
+        }
+        if run < 4 {
+            for _ in 0u64..run { out.push(ch) }
+        } else {
+            out.push(ch); out.push(ch); out.push(ch); out.push(ch)
+            out.push((run - 4).to_u8())
+        }
+        i += run
+    }
+    out
+}
+
+/// O(N log N) prefix-doubling cyclic Burrows-Wheeler Transform.
+/// Returns `(bwt_bytes, orig_ptr)`.
+priv fn bz2_bwt_encode(s: [u8]) -> (Vec<u8>, u64) {
+    let n = s.len()
+    if n <= 1 {
+        return (s.to_vec(), 0)
+    }
+    let sa: Vec<u64> = Vec.filled(n, 0)
+    let rank: Vec<u64> = Vec.filled(n, 0)
+    let tmp_sa: Vec<u64> = Vec.filled(n, 0)
+    let tmp_rank: Vec<u64> = Vec.filled(n, 0)
+
+    // Initial counting sort by single byte
+    let cnt: Vec<u64> = Vec.filled(256, 0)
+    for i in 0u64..n { cnt[s[i].to_u64()] += 1 }
+    for c in 1u64..256 { cnt[c] += cnt[c - 1] }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let c = s[i].to_u64()
+        cnt[c] -= 1
+        sa[cnt[c]] = i
+    }
+    rank[sa[0]] = 0
+    let classes: u64 = 1
+    for j in 1u64..n {
+        if s[sa[j]] != s[sa[j - 1]] { classes += 1 }
+        rank[sa[j]] = classes - 1
+    }
+
+    let k: u64 = 1
+    while k < n && classes < n {
+        // Order by second key: shift each position back by k mod n
+        for j in 0u64..n {
+            tmp_sa[j] = if sa[j] >= k { sa[j] - k } else { sa[j] + n - k }
+        }
+        // Counting sort by first key rank[tmp_sa[j]]
+        let c2: Vec<u64> = Vec.filled(classes, 0)
+        for j in 0u64..n { c2[rank[tmp_sa[j]]] += 1 }
+        for c in 1u64..classes { c2[c] += c2[c - 1] }
+        let j = n
+        while j > 0 {
+            j -= 1
+            let pos = tmp_sa[j]
+            let r = rank[pos]
+            c2[r] -= 1
+            sa[c2[r]] = pos
+        }
+        tmp_rank[sa[0]] = 0
+        classes = 1
+        for j2 in 1u64..n {
+            let cur = sa[j2]
+            let prev = sa[j2 - 1]
+            let cur2 = (cur + k) % n
+            let prev2 = (prev + k) % n
+            if rank[cur] != rank[prev] || rank[cur2] != rank[prev2] {
+                classes += 1
+            }
+            tmp_rank[cur] = classes - 1
+        }
+        for j2 in 0u64..n { rank[j2] = tmp_rank[j2] }
+        k = k << 1
+    }
+
+    let bwt: Vec<u8> = Vec.with_capacity(n)
+    let orig_ptr: u64 = 0
+    for j in 0u64..n {
+        let p = sa[j]
+        if p == 0 {
+            orig_ptr = j
+            bwt.push(s[n - 1])
+        } else {
+            bwt.push(s[p - 1])
+        }
+    }
+    (bwt, orig_ptr)
+}
+
+/// Build length-limited (<= 16 bits) canonical Huffman code lengths for `alpha_size` symbols.
+priv fn bz2_build_code_lengths(freqs_in: Vec<u64>, alpha_size: u64) -> Vec<u64> {
+    let freqs: Vec<u64> = Vec.with_capacity(alpha_size)
+    for i in 0u64..alpha_size {
+        freqs.push(if freqs_in[i] == 0 { 1 } else { freqs_in[i] })
+    }
+    let lens: Vec<u64> = Vec.filled(alpha_size, 1)
+
+    while true {
+        // Classic Huffman tree construction using parent pointers (n <= 258)
+        let max_nodes = alpha_size * 2
+        let weight: Vec<u64> = Vec.filled(max_nodes, 0)
+        let parent: Vec<u64> = Vec.filled(max_nodes, std.u64.MAX)
+        let active: Vec<bool> = Vec.filled(max_nodes, false)
+        for i in 0u64..alpha_size {
+            weight[i] = freqs[i]
+            active[i] = true
+        }
+        let next_node = alpha_size
+        let remaining = alpha_size
+        while remaining > 1 {
+            // Pick two minimum-weight active nodes
+            let m1: u64 = std.u64.MAX
+            let m2: u64 = std.u64.MAX
+            for idx in 0u64..next_node {
+                if !active[idx] { continue }
+                if m1 == std.u64.MAX || weight[idx] < weight[m1] {
+                    m2 = m1
+                    m1 = idx
+                } else if m2 == std.u64.MAX || weight[idx] < weight[m2] {
+                    m2 = idx
+                }
+            }
+            active[m1] = false
+            active[m2] = false
+            weight[next_node] = weight[m1] + weight[m2]
+            parent[m1] = next_node
+            parent[m2] = next_node
+            active[next_node] = true
+            next_node += 1
+            remaining -= 1
+        }
+
+        let too_long = false
+        for i in 0u64..alpha_size {
+            let depth: u64 = 0
+            let cur = i
+            while parent[cur] != std.u64.MAX {
+                depth += 1
+                cur = parent[cur]
+            }
+            lens[i] = if depth == 0 { 1 } else { depth }
+            if lens[i] > 16 { too_long = true }
+        }
+        if !too_long {
+            break
+        }
+        // Standard libbz2 frequency scaling to reduce max depth
+        for i in 0u64..alpha_size {
+            freqs[i] = (freqs[i] >> 1) + 1
+        }
+    }
+    lens
+}
+
+priv fn bz2_assign_canonical_codes(lens: Vec<u64>, alpha_size: u64) -> Vec<u32> {
+    let min_l: u64 = 32
+    let max_l: u64 = 0
+    for s in 0u64..alpha_size {
+        if lens[s] < min_l { min_l = lens[s] }
+        if lens[s] > max_l { max_l = lens[s] }
+    }
+    let codes: Vec<u32> = Vec.filled(alpha_size, 0)
+    let code: u32 = 0
+    for l in min_l..=max_l {
+        for s in 0u64..alpha_size {
+            if lens[s] == l {
+                codes[s] = code
+                code += 1
+            }
+        }
+        code = code << 1
+    }
+    codes
+}
+
+/// Compress bytes into a standard bzip2 (`BZh9`) stream interoperable with libbz2/bunzip2/Python bz2.
+pub fn bzip2_compress(raw: [u8]) -> Vec<u8> {
+    let bw = Bz2BitWriter {
+        buf: std.bytes.Bytes.with_capacity(raw.len() / 2 + 32)
+        bit_buf: 0
+        bit_cnt: 0
+    }
+    bw.buf.push_str("BZh9")
+    let combined_crc: u32 = 0
+
+    let offset: u64 = 0
+    while offset < raw.len() {
+        let end = std.num.min(offset + BZ2_ENC_BLOCK_SIZE, raw.len())
+        let chunk = raw[offset..end]
+        let block_crc = bz2_crc32(chunk)
+        combined_crc = bz2_combine_crc(combined_crc, block_crc)
+
+        let rle1 = bz2_rle1_encode(chunk)
+        let (bwt, orig_ptr) = bz2_bwt_encode(rle1.view_of())
+
+        // Build symbol bitmap
+        let in_use: Vec<bool> = Vec.filled(256, false)
+        for ch in bwt { in_use[ch.to_u64()] = true }
+        let mtf: Vec<u8> = []
+        for c in 0u64..256 {
+            if in_use[c] { mtf.push(c.to_u8()) }
+        }
+        let n_in_use = mtf.len()
+        let alpha_size = n_in_use + 2
+        let eob = n_in_use + 1
+
+        // MTF + RLE2 encode
+        let syms: Vec<u16> = Vec.with_capacity(bwt.len() + 1)
+        let freqs: Vec<u64> = Vec.filled(alpha_size, 0)
+        let zero_run: u64 = 0
+        for ch in bwt {
+            let pos: u64 = 0
+            while pos < n_in_use && mtf[pos] != ch { pos += 1 }
+            if pos == 0 {
+                zero_run += 1
+            } else {
+                while zero_run > 0 {
+                    let s = if (zero_run & 1) == 1 { 0u16 } else { 1u16 }
+                    syms.push(s)
+                    freqs[s.to_u64()] += 1
+                    zero_run = (zero_run - 1) >> 1
+                }
+                let k = pos
+                while k > 0 {
+                    mtf[k] = mtf[k - 1]
+                    k -= 1
+                }
+                mtf[0] = ch
+                let s = (pos + 1).to_u16()
+                syms.push(s)
+                freqs[s.to_u64()] += 1
+            }
+        }
+        while zero_run > 0 {
+            let s = if (zero_run & 1) == 1 { 0u16 } else { 1u16 }
+            syms.push(s)
+            freqs[s.to_u64()] += 1
+            zero_run = (zero_run - 1) >> 1
+        }
+        syms.push(eob.to_u16())
+        freqs[eob] += 1
+
+        let lens = bz2_build_code_lengths(freqs, alpha_size)
+        let codes = bz2_assign_canonical_codes(lens, alpha_size)
+
+        // Emit block header
+        Bz2BitWriter.write_bits(mut bw, 24, BZ2_BLOCK_MAGIC_HI)
+        Bz2BitWriter.write_bits(mut bw, 24, BZ2_BLOCK_MAGIC_LO)
+        Bz2BitWriter.write_bits(mut bw, 32, block_crc)
+        Bz2BitWriter.write_bits(mut bw, 1, 0) // randomized = 0
+        Bz2BitWriter.write_bits(mut bw, 24, orig_ptr.to_u32())
+
+        // Emit symbol bitmap
+        let used16: u32 = 0
+        for i in 0u64..16 {
+            let any = for j in 0u64..16 {
+                if in_use[i * 16 + j] { break true }
+            } else {
+                false
+            }
+            if any { used16 |= 1u32 << (15 - i).to_u32() }
+        }
+        Bz2BitWriter.write_bits(mut bw, 16, used16)
+        for i in 0u64..16 {
+            if (used16 & (1u32 << (15 - i).to_u32())) != 0 {
+                let mask: u32 = 0
+                for j in 0u64..16 {
+                    if in_use[i * 16 + j] { mask |= 1u32 << (15 - j).to_u32() }
+                }
+                Bz2BitWriter.write_bits(mut bw, 16, mask)
+            }
+        }
+
+        // Emit 2 Huffman groups (spec minimum) and selectors (all table 0)
+        let n_selectors = (syms.len() + BZ2_GROUP_SIZE - 1) / BZ2_GROUP_SIZE
+        Bz2BitWriter.write_bits(mut bw, 3, 2)
+        Bz2BitWriter.write_bits(mut bw, 15, n_selectors.to_u32())
+        for _ in 0u64..n_selectors {
+            Bz2BitWriter.write_bits(mut bw, 1, 0) // MTF index 0
+        }
+
+        // Emit delta-coded Huffman code lengths for both groups
+        for _g in 0u64..2 {
+            let curr = lens[0].to_i64()
+            Bz2BitWriter.write_bits(mut bw, 5, curr.to_u32())
+            for s in 0u64..alpha_size {
+                let target = lens[s].to_i64()
+                while curr < target {
+                    Bz2BitWriter.write_bits(mut bw, 2, 2) // 10 -> +1
+                    curr += 1
+                }
+                while curr > target {
+                    Bz2BitWriter.write_bits(mut bw, 2, 3) // 11 -> -1
+                    curr -= 1
+                }
+                Bz2BitWriter.write_bits(mut bw, 1, 0)
+            }
+        }
+
+        // Emit Huffman-coded symbols
+        for s in syms {
+            let su = s.to_u64()
+            Bz2BitWriter.write_bits(mut bw, lens[su], codes[su])
+        }
+
+        offset = end
+    }
+
+    // End-of-stream magic + combined CRC32 + byte align
+    Bz2BitWriter.write_bits(mut bw, 24, BZ2_EOS_MAGIC_HI)
+    Bz2BitWriter.write_bits(mut bw, 24, BZ2_EOS_MAGIC_LO)
+    Bz2BitWriter.write_bits(mut bw, 32, combined_crc)
+    Bz2BitWriter.flush(mut bw)
+    std.bytes.Bytes.into_vec(move bw.buf)
+}

@@ -5,6 +5,7 @@
 namespace terrio
 
 /// Metadata & block-grid descriptor for streaming GeoTIFF processing.
+/// Caches the parsed TIFF IFD/tile tables once in `open` so block reads avoid O(T^2) header re-parsing.
 pub struct StreamingGeoTiff {
     pub width: u64
     pub height: u64
@@ -18,6 +19,9 @@ pub struct StreamingGeoTiff {
     pub crs_spec: Option<str>
     pub nodata: Option<f64>
     pub is_tiled: bool
+    priv little_endian: bool
+    priv is_bigtiff: bool
+    priv ifds: Vec<TiffIfd>
 }
 
 priv const MAX_STREAM_PIXELS: u64 = 16_777_216
@@ -39,12 +43,36 @@ priv fn validate_stream_codec(meta: RasterBuffer, comp: TiffCompression) fails {
     }
 }
 
+priv fn meta_from_parsed_ifds(bigtiff: bool, ifds: Vec<TiffIfd>) -> RasterBuffer fails { TerrioError } {
+    let ifd = ifds[0]
+    let pt = pixel_type_of(ifd.bits_per_sample, ifd.sample_format)?
+    RasterBuffer {
+        width: ifd.width
+        height: ifd.height
+        band_count: ifd.samples_per_pixel
+        pixel_type: pt
+        compression: ifd.compression
+        is_tiled: ifd.is_tiled
+        tile_width: ifd.tile_width
+        tile_length: ifd.tile_length
+        is_bigtiff: bigtiff
+        overview_count: count_non_mask_overviews(ifds)
+        transform: extract_geotransform(ifd)
+        crs_spec: extract_crs_spec(ifd)
+        nodata: ifd.nodata
+        mask: .None
+        data: []
+    }
+}
+
 /// Inspect a GeoTIFF buffer and construct a `StreamingGeoTiff` block plan without decoding pixels.
+/// Parses TIFF IFDs and tile/strip tables once and caches them for subsequent block reads.
 pub fn StreamingGeoTiff.open(raw: [u8], max_chunk_dim: u64 = 256) -> StreamingGeoTiff fails { TerrioError } {
     if max_chunk_dim == 0 {
         fail TerrioError.InvalidArgument { message: "max_chunk_dim must be positive" }
     }
-    let meta = read_geotiff_meta_bytes(raw)?
+    let (le, bigtiff, ifds) = parse_tiff_ifds(raw)?
+    let meta = meta_from_parsed_ifds(bigtiff, ifds)?
     if meta.width == 0 || meta.height == 0 || meta.band_count == 0 {
         fail TerrioError.Format { message: "GeoTIFF has zero dimensions or band count" }
     }
@@ -76,6 +104,9 @@ pub fn StreamingGeoTiff.open(raw: [u8], max_chunk_dim: u64 = 256) -> StreamingGe
         crs_spec: meta.crs_spec
         nodata: meta.nodata
         is_tiled: meta.is_tiled
+        little_endian: le
+        is_bigtiff: bigtiff
+        ifds
     }
 }
 
@@ -98,10 +129,10 @@ pub fn StreamingGeoTiff.block_window(st: StreamingGeoTiff, blk_idx: u64) -> Wind
     Window { col_off: c0, row_off: r0, width: cw, height: ch }
 }
 
-/// Decode a single block window from `raw` in bounded memory via `read_geotiff_window_bytes`.
+/// Decode a single block window from `raw` in bounded memory using the cached IFD table.
 pub fn StreamingGeoTiff.read_block(st: StreamingGeoTiff, raw: [u8], blk_idx: u64) -> RasterBuffer fails { TerrioError } {
     let win = StreamingGeoTiff.block_window(st, blk_idx)?
-    read_geotiff_window_bytes(raw, win.col_off, win.row_off, win.width, win.height)?
+    read_geotiff_window_from_ifds(raw, st.little_endian, st.is_bigtiff, st.ifds, win.col_off, win.row_off, win.width, win.height)?
 }
 
 /// Compute exact per-band statistics using Welford's online algorithm, decoding only one block at a time.
@@ -169,7 +200,8 @@ pub fn stream_geotiff_clip_bytes(raw: [u8], bbox: Bounds2, opts: GeoTiffWriteOpt
 /// and writes each compressed tile directly into the TIFF output buffer without materializing
 /// an uncompressed full-raster `Vec<f64>`.
 pub fn stream_geotiff_convert_bytes(raw: [u8], opts: GeoTiffWriteOptions) -> Vec<u8> fails { TerrioError } {
-    let meta = read_geotiff_meta_bytes(raw)?
+    let (le, bigtiff, ifds) = parse_tiff_ifds(raw)?
+    let meta = meta_from_parsed_ifds(bigtiff, ifds)?
     if meta.width == 0 || meta.height == 0 || meta.band_count == 0 {
         fail TerrioError.Format { message: "GeoTIFF has zero dimensions or band count" }
     }
@@ -195,7 +227,7 @@ pub fn stream_geotiff_convert_bytes(raw: [u8], opts: GeoTiffWriteOptions) -> Vec
         for tx in 0u64..tiles_x {
             let c0 = tx * ts
             let cw = std.num.min(ts, meta.width - c0)
-            let tile_buf = read_geotiff_window_bytes(raw, c0, r0, cw, rh)?
+            let tile_buf = read_geotiff_window_from_ifds(raw, le, bigtiff, ifds, c0, r0, cw, rh)?
             // Pack padded `ts x ts` tile directly into raw sample bytes and compress immediately
             let sb = PixelType.byte_size(meta.pixel_type)
             let tile_bytes = std.bytes.Bytes.with_capacity(ts * ts * meta.band_count * sb)
@@ -417,7 +449,8 @@ pub fn stream_geotiff_warp_bytes(
     method: Resampling,
     opts: GeoTiffWriteOptions,
 ) -> Vec<u8> fails { TerrioError } {
-    let meta = read_geotiff_meta_bytes(raw)?
+    let (le, bigtiff, ifds) = parse_tiff_ifds(raw)?
+    let meta = meta_from_parsed_ifds(bigtiff, ifds)?
     if meta.width == 0 || meta.height == 0 || meta.band_count == 0 {
         fail TerrioError.Format { message: "GeoTIFF has zero dimensions or band count" }
     }
@@ -452,6 +485,7 @@ pub fn stream_geotiff_warp_bytes(
     let fill = meta.nodata ?? 0.0
     let sb = PixelType.byte_size(meta.pixel_type)
     let comp_blocks: Vec<Vec<u8>> = Vec.with_capacity(tiles_x * tiles_y)
+    let pad = if method is .Cubic { 4.0 } else { 2.0 }
 
     for ty in 0u64..tiles_y {
         let r0 = ty * ts
@@ -479,7 +513,6 @@ pub fn stream_geotiff_warp_bytes(
                     if pp.y > max_sr { max_sr = pp.y }
                 }
             }
-            let pad = 2.0
             let sc0 = std.f64.clamp(std.f64.floor(min_sc - pad), 0.0, meta.width.to_f64()).to_u64()
             let sc1 = std.f64.clamp(std.f64.ceil(max_sc + pad), 0.0, meta.width.to_f64()).to_u64()
             let sr0 = std.f64.clamp(std.f64.floor(min_sr - pad), 0.0, meta.height.to_f64()).to_u64()
@@ -487,7 +520,7 @@ pub fn stream_geotiff_warp_bytes(
 
             let tile_bytes = std.bytes.Bytes.with_capacity(ts * ts * meta.band_count * sb)
             let src_win_opt: Option<RasterBuffer> = if sc1 > sc0 && sr1 > sr0 {
-                .Some(read_geotiff_window_bytes(raw, sc0, sr0, sc1 - sc0, sr1 - sr0)?)
+                .Some(read_geotiff_window_from_ifds(raw, le, bigtiff, ifds, sc0, sr0, sc1 - sc0, sr1 - sr0)?)
             } else {
                 .None
             }
@@ -496,39 +529,34 @@ pub fn stream_geotiff_warp_bytes(
                 for c in 0u64..ts {
                     let vals_filled = false
                     if r < rh && c < cw && src_win_opt is .Some(sw) {
-                        let wp = GeoTransform.pixel_to_world(dst_gt, (c0 + c).to_f64() + 0.5, (r0 + r).to_f64() + 0.5)
-                        if (try terrio_crs.Transform.transform_2d(tf_inv, wp.x, wp.y)) is .Ok(sp) {
-                            if (try GeoTransform.world_to_pixel(sw.transform, sp.x, sp.y)) is .Ok(pp) {
-                                if pp.x >= 0.0 && pp.y >= 0.0 && pp.x < sw.width.to_f64() && pp.y < sw.height.to_f64() {
-                                    let sw_plane = sw.width * sw.height
-                                    for b in 0u64..meta.band_count {
-                                        let v = if method is .Nearest {
-                                            let sc = std.f64.clamp(std.f64.floor(pp.x), 0.0, (sw.width - 1).to_f64()).to_u64()
-                                            let sr = std.f64.clamp(std.f64.floor(pp.y), 0.0, (sw.height - 1).to_f64()).to_u64()
-                                            sw.data[b * sw_plane + sr * sw.width + sc]
-                                        } else {
-                                            let fx = std.f64.clamp(pp.x - 0.5, 0.0, (sw.width - 1).to_f64())
-                                            let fy = std.f64.clamp(pp.y - 0.5, 0.0, (sw.height - 1).to_f64())
-                                            let x0 = std.f64.floor(fx).to_u64()
-                                            let y0 = std.f64.floor(fy).to_u64()
-                                            let x1 = if x0 + 1 < sw.width { x0 + 1 } else { x0 }
-                                            let y1 = if y0 + 1 < sw.height { y0 + 1 } else { y0 }
-                                            let tc = fx - x0.to_f64()
-                                            let tr = fy - y0.to_f64()
-                                            let off = b * sw_plane
-                                            let v00 = sw.data[off + y0 * sw.width + x0]
-                                            let v10 = sw.data[off + y0 * sw.width + x1]
-                                            let v01 = sw.data[off + y1 * sw.width + x0]
-                                            let v11 = sw.data[off + y1 * sw.width + x1]
-                                            let top = v00 + (v10 - v00) * tc
-                                            let bot = v01 + (v11 - v01) * tc
-                                            top + (bot - top) * tr
-                                        }
-                                        encode_raw_sample(mut tile_bytes, v, meta.pixel_type, true)
+                        let gx = (c0 + c).to_f64()
+                        let gy = (r0 + r).to_f64()
+                        if method == .Average {
+                            let p00 = map_dst_to_src_px(dst_gt, tf_inv, sw.transform, gx, gy)
+                            let p10 = map_dst_to_src_px(dst_gt, tf_inv, sw.transform, gx + 1.0, gy)
+                            let p01 = map_dst_to_src_px(dst_gt, tf_inv, sw.transform, gx, gy + 1.0)
+                            let p11 = map_dst_to_src_px(dst_gt, tf_inv, sw.transform, gx + 1.0, gy + 1.0)
+                            if p00 is .Some(a0) && p10 is .Some(a1) && p01 is .Some(a2) && p11 is .Some(a3) {
+                                let c_lo = std.f64.min(std.f64.min(a0.x, a1.x), std.f64.min(a2.x, a3.x))
+                                let c_hi = std.f64.max(std.f64.max(a0.x, a1.x), std.f64.max(a2.x, a3.x))
+                                let r_lo = std.f64.min(std.f64.min(a0.y, a1.y), std.f64.min(a2.y, a3.y))
+                                let r_hi = std.f64.max(std.f64.max(a0.y, a1.y), std.f64.max(a2.y, a3.y))
+                                for b in 0u64..meta.band_count {
+                                    let sopt = if (c_hi - c_lo) > 1.0 || (r_hi - r_lo) > 1.0 {
+                                        sample_box_average_opt(sw, b, c_lo, c_hi, r_lo, r_hi)
+                                    } else {
+                                        sample_pixel_opt(sw, b, 0.5 * (c_lo + c_hi), 0.5 * (r_lo + r_hi), .Bilinear)
                                     }
-                                    vals_filled = true
+                                    encode_raw_sample(mut tile_bytes, sopt ?? fill, meta.pixel_type, true)
                                 }
+                                vals_filled = true
                             }
+                        } else if map_dst_to_src_px(dst_gt, tf_inv, sw.transform, gx + 0.5, gy + 0.5) is .Some(pp) {
+                            for b in 0u64..meta.band_count {
+                                let sopt = sample_pixel_opt(sw, b, pp.x, pp.y, method)
+                                encode_raw_sample(mut tile_bytes, sopt ?? fill, meta.pixel_type, true)
+                            }
+                            vals_filled = true
                         }
                     }
                     if !vals_filled {

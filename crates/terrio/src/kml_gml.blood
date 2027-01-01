@@ -730,36 +730,42 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
     }
 }
 
-priv fn push_gml_pos_list(mut out: str, pts: Vec<Point2>) {
+priv fn push_gml_pos_list(mut out: str, pts: Vec<Point2>, swap_xy: bool) {
     for i in 0u64..pts.len() {
         if i > 0 { out.push(" ") }
-        std.text.push_f64_trimmed(mut out, pts[i].x, 12)
-        out.push(" ")
-        std.text.push_f64_trimmed(mut out, pts[i].y, 12)
+        if swap_xy {
+            std.text.push_f64_trimmed(mut out, pts[i].y, 12)
+            out.push(" ")
+            std.text.push_f64_trimmed(mut out, pts[i].x, 12)
+        } else {
+            std.text.push_f64_trimmed(mut out, pts[i].x, 12)
+            out.push(" ")
+            std.text.push_f64_trimmed(mut out, pts[i].y, 12)
+        }
     }
 }
 
-priv fn push_gml_geom(mut out: str, g: Geometry, srs_attr: str) {
+priv fn push_gml_geom(mut out: str, g: Geometry, srs_attr: str, swap_xy: bool) {
     match g {
         .Point(p) => {
             out.push("<gml:Point$srs_attr><gml:pos>")
-            push_gml_pos_list(mut out, [p])
+            push_gml_pos_list(mut out, [p], swap_xy)
             out.push("</gml:pos></gml:Point>")
         }
         .LineString(pts) => {
             out.push("<gml:LineString$srs_attr><gml:posList>")
-            push_gml_pos_list(mut out, pts)
+            push_gml_pos_list(mut out, pts, swap_xy)
             out.push("</gml:posList></gml:LineString>")
         }
         .Polygon(rings) => {
             out.push("<gml:Polygon$srs_attr>")
             if rings.len() > 0 {
                 out.push("<gml:exterior><gml:LinearRing><gml:posList>")
-                push_gml_pos_list(mut out, rings[0])
+                push_gml_pos_list(mut out, rings[0], swap_xy)
                 out.push("</gml:posList></gml:LinearRing></gml:exterior>")
                 for i in 1u64..rings.len() {
                     out.push("<gml:interior><gml:LinearRing><gml:posList>")
-                    push_gml_pos_list(mut out, rings[i])
+                    push_gml_pos_list(mut out, rings[i], swap_xy)
                     out.push("</gml:posList></gml:LinearRing></gml:interior>")
                 }
             }
@@ -769,7 +775,7 @@ priv fn push_gml_geom(mut out: str, g: Geometry, srs_attr: str) {
             out.push("<gml:MultiPoint$srs_attr>")
             for p in pts {
                 out.push("<gml:pointMember>")
-                push_gml_geom(mut out, .Point(p), "")
+                push_gml_geom(mut out, .Point(p), "", swap_xy)
                 out.push("</gml:pointMember>")
             }
             out.push("</gml:MultiPoint>")
@@ -778,7 +784,7 @@ priv fn push_gml_geom(mut out: str, g: Geometry, srs_attr: str) {
             out.push("<gml:MultiCurve$srs_attr>")
             for l in lines {
                 out.push("<gml:curveMember>")
-                push_gml_geom(mut out, .LineString(l.clone()), "")
+                push_gml_geom(mut out, .LineString(l.clone()), "", swap_xy)
                 out.push("</gml:curveMember>")
             }
             out.push("</gml:MultiCurve>")
@@ -787,7 +793,7 @@ priv fn push_gml_geom(mut out: str, g: Geometry, srs_attr: str) {
             out.push("<gml:MultiSurface$srs_attr>")
             for rings in polys {
                 out.push("<gml:surfaceMember>")
-                push_gml_geom(mut out, .Polygon(rings.clone()), "")
+                push_gml_geom(mut out, .Polygon(rings.clone()), "", swap_xy)
                 out.push("</gml:surfaceMember>")
             }
             out.push("</gml:MultiSurface>")
@@ -796,7 +802,7 @@ priv fn push_gml_geom(mut out: str, g: Geometry, srs_attr: str) {
             out.push("<gml:MultiGeometry$srs_attr>")
             for child in geoms {
                 out.push("<gml:geometryMember>")
-                push_gml_geom(mut out, child, "")
+                push_gml_geom(mut out, child, "", swap_xy)
                 out.push("</gml:geometryMember>")
             }
             out.push("</gml:MultiGeometry>")
@@ -821,11 +827,18 @@ priv fn sanitize_xml_name(raw: str) -> str {
 }
 
 /// Serialize a `VectorLayer` to GML 3.2 `FeatureCollection` XML.
-/// Emits `OGC:CRS84` for WGS 84 lon,lat coordinates so GML 3.2 axis order matches `(x/lon, y/lat)`.
+/// Emits `OGC:CRS84` for WGS 84 lon,lat coordinates and swaps `(x, y) -> (lat, lon)` for
+/// non-WGS84 geographic CRSs with north-east axis order (e.g., `EPSG:4269`, `EPSG:4258`)
+/// so round-trip read/write matches GML 3.2 axis conventions symmetrically.
 pub fn to_gml_layer(layer: VectorLayer) -> str {
-    let srs_attr = if layer.crs_spec is .Some(cs) {
-        let emitted = if is_wgs84_crs(cs) { "OGC:CRS84" } else { cs.clone() }
-        let esc = xml_esc_attr_str(emitted)
+    let emitted_srs: Option<str> = if layer.crs_spec is .Some(cs) {
+        .Some(if is_wgs84_crs(cs) { "OGC:CRS84" } else { cs.clone() })
+    } else {
+        .None
+    }
+    let swap_xy = gml_srs_is_lat_lon(emitted_srs)
+    let srs_attr = if emitted_srs is .Some(em) {
+        let esc = xml_esc_attr_str(em)
         " srsName=\"$esc\""
     } else {
         ""
@@ -836,7 +849,7 @@ pub fn to_gml_layer(layer: VectorLayer) -> str {
         out.push("<gml:featureMember><terrio:Feature gml:id=\"f$idx\">")
         if feat.geometry is .Some(g) {
             out.push("<terrio:geometry>")
-            push_gml_geom(mut out, g, srs_attr)
+            push_gml_geom(mut out, g, srs_attr, swap_xy)
             out.push("</terrio:geometry>")
         }
         for k in feat.properties.keys_view() {

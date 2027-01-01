@@ -271,3 +271,79 @@ test "Audit Batch 4: multidim, Zarr, HDF5/HDF4, GRIB2, and hyperspectral hardeni
     assert ndvi_nd.data[0] == -9999.0
     assert std.f64.abs(ndvi_nd.data[1] - (0.4 / 0.6)) < 1.0e-4
 }
+
+test "Standard bzip2 libbz2 interoperability and Zarr v3 transpose/bitround codecs" {
+    // 1. Decode genuine Python/libbz2 BZh9 compressed stream
+    let libbz2_stream: Vec<u8> = [
+        66, 90, 104, 57, 49, 65, 89, 38, 83, 89, 10, 178, 18, 176, 0, 0, 117, 153, 128, 96, 2, 16,
+        0, 54, 37, 220, 16, 32, 0, 112, 80, 211, 76, 0, 5, 42, 167, 166, 167, 162, 26, 100, 105,
+        101, 120, 91, 46, 87, 107, 234, 194, 194, 202, 221, 110, 186, 90, 93, 45, 35, 43, 43, 242,
+        229, 114, 186, 46, 23, 107, 75, 11, 101, 149, 178, 237, 28, 47, 197, 241, 96, 189, 47, 226,
+        238, 72, 167, 10, 18, 1, 86, 66, 86, 0,
+    ]
+    let decoded = bzip2_decompress(libbz2_stream.view_of(), 4096)?
+    let expected = std.bytes.of_str("terrio-blood standard bzip2 interop test! terrio-blood standard bzip2 interop test! terrio-blood standard bzip2 interop test! terrio-blood standard bzip2 interop test! terrio-blood standard bzip2 interop test! terrio-blood standard bzip2 interop test! ")
+    assert decoded == expected
+
+    // Empty stream matches libbz2 byte-for-byte
+    let empty_enc = bzip2_compress([])
+    let empty_ref: Vec<u8> = [66, 90, 104, 57, 23, 114, 69, 56, 80, 144, 0, 0, 0, 0]
+    assert empty_enc == empty_ref
+    assert bzip2_decompress(empty_ref.view_of(), 64)?.len() == 0
+
+    // Long RLE1 run (>= 270 identical bytes) round-trips cleanly and corrupt CRC is rejected
+    let rle_in: Vec<u8> = Vec.filled(275, 'A')
+    rle_in.push('B'); rle_in.push('C')
+    let rle_enc = bzip2_compress(rle_in.view_of())
+    assert bzip2_decompress(rle_enc.view_of(), 1024)? == rle_in
+    let bad_crc = rle_enc.clone()
+    bad_crc[bad_crc.len() - 1] = bad_crc[bad_crc.len() - 1] ^ 0xFF
+    assert (try bzip2_decompress(bad_crc.view_of(), 1024)) is .Err(_)
+
+    // 2. Zarr v3 transpose + bitround codec pipeline (N-D and 2D)
+    provide { std.sys.MemFs } {
+        let vals3: Vec<f64> = []
+        for i in 0u64..24 { vals3.push(1.0 + i.to_f64() * 0.1234567) }
+        let arr3 = MdArray {
+            name: "cube"
+            dims: [MdDim { name: "t", size: 2 }, MdDim { name: "y", size: 3 }, MdDim { name: "x", size: 4 }]
+            dtype: .F32
+            data: vals3.clone()
+        }
+        write_zarr_nd("/z3/tr_br.zarr", arr3, [2, 3, 4], "bz2", [], .Some([2, 0, 1]), .Some(10))?
+        let meta = read_zarr_meta("/z3/tr_br.zarr")?
+        assert meta.codec == "bz2"
+        assert meta.transpose_order == .Some([2, 0, 1])
+        assert meta.bitround_keepbits == .Some(10)
+        let rt3 = read_zarr_nd("/z3/tr_br.zarr", "cube")?
+        assert MdArray.shape(rt3) == [2, 3, 4]
+        for i in 0u64..24 {
+            let want = zarr_bitround_f32(vals3[i].to_f32(), 10).to_f64()
+            assert std.f64.abs(rt3.data[i] - want) < 1.0e-6
+        }
+
+        // 2D Zarr v3 transpose [1, 0] decoded via read_zarr_2d matches logical layout
+        let vals2: Vec<f64> = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+        let arr2 = MdArray {
+            name: "grid"
+            dims: [MdDim { name: "y", size: 2 }, MdDim { name: "x", size: 3 }]
+            dtype: .F32
+            data: vals2.clone()
+        }
+        write_zarr_nd("/z3/tr2d.zarr", arr2, [2, 3], "none", [], .Some([1, 0]), .None)?
+        // Raw chunk bytes are stored in transposed (col-major) order: [10, 40, 20, 50, 30, 60]
+        let raw_c = std.sys.Fs.read("/z3/tr2d.zarr/c/0/0")?
+        assert std.f64.abs(std.f32.from_bits(std.bytes.load_u32_le(raw_c.view_of(), 4)).to_f64() - 40.0) < 1.0e-6
+        let (_, rt2) = read_zarr_2d("/z3/tr2d.zarr")?
+        assert rt2.len() == 6
+        for i in 0u64..6 {
+            assert std.f64.abs(rt2[i] - vals2[i]) < 1.0e-6
+        }
+
+        // Invalid transpose order and bitround keepbits > 52 are rejected cleanly
+        let bad_tr_meta = parse_zarr_v3_meta("{\"zarr_format\":3,\"shape\":[2,3],\"chunk_grid\":{\"name\":\"regular\",\"configuration\":{\"chunk_shape\":[2,3]}},\"data_type\":\"float32\",\"codecs\":[{\"name\":\"transpose\",\"configuration\":{\"order\":[0,0]}},{\"name\":\"bytes\"}]}")?
+        assert bad_tr_meta.unsupported_codec.is_some()
+        assert (try write_zarr_nd("/z3/bad.zarr", arr2, [2, 3], "none", [], .Some([0, 0]), .None)) is .Err(_)
+        assert (try write_zarr_nd("/z3/bad2.zarr", arr2, [2, 3], "none", [], .None, .Some(60))) is .Err(_)
+    }
+}

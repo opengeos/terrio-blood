@@ -406,3 +406,47 @@ test "Audit Batch 2: calc, raster analysis, and DEM correctness & safety" {
     // 9. dem_contours with tiny interval must not overflow i64
     assert (try dem_contours(dem, ContourOptions.with_interval(1.0e-300))) is .Err(_)
 }
+
+test "Linear-time contour segment chaining on 64x64 dome DEM" {
+    let n: u64 = 64
+    let data: Vec<f64> = Vec.with_capacity(n * n)
+    for r in 0u64..n {
+        let dy = r.to_f64() - 31.5
+        for c in 0u64..n {
+            let dx = c.to_f64() - 31.5
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            data.push(std.f64.max(0.0, 300.0 - dist * 10.0))
+        }
+    }
+    let dome = RasterBuffer {
+        width: n
+        height: n
+        band_count: 1
+        pixel_type: .F32
+        compression: 1
+        is_tiled: false
+        tile_width: 0
+        tile_length: 0
+        is_bigtiff: false
+        overview_count: 0
+        transform: GeoTransform.north_up(500000.0, 4000640.0, 10.0, 10.0)?
+        crs_spec: .Some("EPSG:32617")
+        nodata: .None
+        mask: .None
+        data
+    }
+    let contours = dem_contours(dome, ContourOptions.with_interval(25.0))?
+    // Each interior contour level (25..275) around the symmetric dome should chain into one closed ring
+    assert contours.features.len() >= 10 && contours.features.len() <= 14
+    let closed_count: u64 = 0
+    for f in contours.features {
+        if f.geometry is .Some(.LineString(pts)) && pts.len() >= 8 {
+            let first = pts[0]
+            let last = pts[pts.len() - 1]
+            if std.f64.abs(first.x - last.x) < 1e-6 && std.f64.abs(first.y - last.y) < 1e-6 {
+                closed_count += 1
+            }
+        }
+    }
+    assert closed_count >= 9
+}
