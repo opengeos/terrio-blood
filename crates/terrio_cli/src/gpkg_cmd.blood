@@ -856,6 +856,16 @@ pub fn gpkg_repack_bytes(raw: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { terr
     let schema = db.query("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'") catch {
         e => fail terrio.TerrioError.Format { message: "failed to inspect sqlite_master during repack: $e" }
     }
+    // Track virtual table names so auto-created shadow tables (e.g. rtree *_node/*_parent/*_rowid) are not replayed twice
+    let virtual_tables: Vec<str> = []
+    for r in 0u64..schema.len() {
+        let typ = if schema.cell(r, 0) is .Some(v) { v.to_owned().as_str() ?? "" } else { "" }
+        let nm = if schema.cell(r, 1) is .Some(v) { v.to_owned().as_str() ?? "" } else { "" }
+        let ddl = if schema.cell(r, 2) is .Some(v) { v.to_owned().as_str() ?? "" } else { "" }
+        if typ == "table" && !nm.is_empty() && std.text.ascii_upper_str(ddl.trim()).starts_with("CREATE VIRTUAL TABLE") {
+            virtual_tables.push(nm)
+        }
+    }
     let table_names: Vec<str> = []
     let post_ddls: Vec<str> = []
     for r in 0u64..schema.len() {
@@ -864,6 +874,16 @@ pub fn gpkg_repack_bytes(raw: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { terr
         let ddl = if schema.cell(r, 2) is .Some(v) { v.to_owned().as_str() ?? "" } else { "" }
         if ddl.is_empty() || nm.is_empty() { continue }
         if typ == "table" {
+            let is_shadow = for vt in virtual_tables {
+                if nm == "${vt}_node" || nm == "${vt}_parent" || nm == "${vt}_rowid"
+                    || nm == "${vt}_data" || nm == "${vt}_idx" || nm == "${vt}_config" || nm == "${vt}_docsize" || nm == "${vt}_content"
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if is_shadow { continue }
             let _ = dst.exec(ddl) catch {
                 e => fail terrio.TerrioError.Format { message: "repack CREATE TABLE `$nm` failed: $e" }
             }

@@ -187,6 +187,9 @@ pub fn bzip2_decompress(raw: [u8], max_out: u64) -> Vec<u8> fails { TerrioError 
             if stored_crc != combined_crc {
                 fail TerrioError.Format { message: "bzip2 stream CRC32 mismatch" }
             }
+            if br.byte_pos < raw.len() {
+                fail TerrioError.Format { message: "bzip2 trailing data after end of stream" }
+            }
             return out
         }
         if m_hi != BZ2_BLOCK_MAGIC_HI || m_lo != BZ2_BLOCK_MAGIC_LO {

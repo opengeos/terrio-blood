@@ -700,8 +700,10 @@ test "Issue 27 CLI: multi-table GeoPackage preservation, live Cloud Auth, live T
         assert (try vfs_list("az://cont@acct/p", CloudAuth { azure_account_key: .Some("!!!bad!!!") })).is_err()
     }
 
-    // 3. Live loopback TCP HTTP/1.1 round-trip for `terrio ui`
+    // 3. Live loopback TCP HTTP/1.1 round-trip for `terrio ui` (plus DNS-rebinding Host check)
     assert ui_parse_http_request_line(std.bytes.of_str("GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n").view_of()) == .Some(("GET", "/api/health"))
+    assert ui_host_header_is_loopback(std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n\r\n").view_of())
+    assert !ui_host_header_is_loopback(std.bytes.of_str("GET / HTTP/1.1\r\nHost: evil.example.com\r\n\r\n").view_of())
     provide { std.sys.MemFs, std.sys.Net.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let listen_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 }
         let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true })?

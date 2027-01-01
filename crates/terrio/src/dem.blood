@@ -557,7 +557,7 @@ priv fn quantize_contour_coord(v: f64) -> i64 {
     if !std.f64.is_finite(v) {
         return 0
     }
-    let scaled = std.f64.floor(v * 1.0e9)
+    let scaled = std.f64.floor(v * 1.0e6)
     std.f64.clamp(scaled, -4.0e18, 4.0e18).to_i64()
 }
 
@@ -605,7 +605,7 @@ priv fn find_next_contour_seg(
 }
 
 /// Chain unordered contour line segments into maximal polylines in linear O(S) expected time
-/// using a quantized 1e-9 endpoint spatial hash (checking 3x3 neighbor cells for boundary safety).
+/// using a quantized 1e-6 endpoint spatial hash (checking 3x3 neighbor cells for exact 1e-9 boundary safety).
 priv fn chain_segments(segs: Vec<(Point2, Point2)>) -> Vec<Vec<Point2>> {
     let n = segs.len()
     if n == 0 {

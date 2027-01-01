@@ -1287,6 +1287,13 @@ test "GML non-WGS84 axis-order symmetry and OGC EMPTY WKT parsing/formatting" {
     assert pt_e is .Point(ep) && std.f64.is_nan(ep.x) && std.f64.is_nan(ep.y)
     assert Geometry.bounds(pt_e).is_none()
     assert to_wkt_geom(pt_e) == "POINT EMPTY"
+    // POINT EMPTY serializes to valid JSON null geometry (never invalid NaN tokens)
+    let empty_pt_gj = to_geojson(VectorLayer {
+        name: "ep"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(pt_e), properties: Map.new() }]
+    })
+    assert empty_pt_gj.contains("\"geometry\":null") && !empty_pt_gj.contains("NaN")
     assert parse_wkt_geom("POINT Z EMPTY")? is .Point(epz) && std.f64.is_nan(epz.x)
 
     let ls_e = parse_wkt_geom("LINESTRING EMPTY")?

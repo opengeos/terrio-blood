@@ -299,6 +299,9 @@ test "Standard bzip2 libbz2 interoperability and Zarr v3 transpose/bitround code
     let bad_crc = rle_enc.clone()
     bad_crc[bad_crc.len() - 1] = bad_crc[bad_crc.len() - 1] ^ 0xFF
     assert (try bzip2_decompress(bad_crc.view_of(), 1024)) is .Err(_)
+    let trailing = rle_enc.clone()
+    trailing.push(0x42)
+    assert (try bzip2_decompress(trailing.view_of(), 1024)) is .Err(_)
 
     // 2. Zarr v3 transpose + bitround codec pipeline (N-D and 2D)
     provide { std.sys.MemFs } {

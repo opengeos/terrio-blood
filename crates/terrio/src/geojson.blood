@@ -262,6 +262,10 @@ priv fn push_json_rings(mut out: str, rings: Vec<Vec<Point2>>) {
 }
 
 priv fn push_json_geom(mut out: str, g: Geometry) {
+    if g is .Point(p) && (std.f64.is_nan(p.x) || std.f64.is_nan(p.y)) {
+        out.push("null")
+        return
+    }
     out.push("{\"type\":")
     push_json_escaped(mut out, Geometry.type_name(g))
     if g is .GeometryCollection(geoms) {

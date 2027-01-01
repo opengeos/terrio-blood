@@ -498,6 +498,9 @@ pub fn run_clip_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         let max_y = std.num.parse_f64(bounds_strs[3]) catch { std.Malformed { .. } => fail terrio.TerrioError.InvalidArgument { message: "invalid max_y" } }
         let b = terrio.Bounds2.new(min_x, min_y, max_x, max_y)?
         let src_info = terrio.probe_dataset(pos[0])?
+        if streaming && !(src_info.format is .GeoTiff | .BigTiff) {
+            fail terrio.TerrioError.InvalidArgument { message: "`--streaming` on `terrio clip` is only supported for GeoTIFF/BigTIFF inputs" }
+        }
         if src_info.format is .GeoJson | .Shapefile | .Csv | .GeoParquet | .FlatGeobuf | .Kml | .Gml | .Gpx | .TopoJson | .EsriJson | .EsriPbf | .Osm | .OsmPbf | .MapInfo | .CityJson | .CityGml | .Dxf | .Xlsx | .GeoPackage {
             let layer = read_any_vector_file(pos[0])?
             let clipped = terrio.VectorLayer.clip_geometry_bounds(layer, b)
