@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# End-to-end conformance and side-by-side benchmark harness comparing:
+# Quick end-to-end conformance and side-by-side benchmark harness comparing:
 #   - terrio-blood (pure Blood native CLI + zero-import WASM)
 #   - Rust terrio (if installed in PATH)
 #   - GDAL (if gdalinfo/ogr2ogr installed in PATH)
+#
+# For the full 43-case three-way suite (real public datasets + synthetic workloads
+# + JSON output), run scripts/benchmark_vs_terrio.py instead.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
