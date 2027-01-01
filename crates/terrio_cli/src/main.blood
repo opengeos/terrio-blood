@@ -11,9 +11,9 @@ priv fn usage_text() -> str {
       terrio info <PATH|URL>      Inspect local or remote (http/s3/gs/az) raster, vector, LAS/LAZ/COPC, Zarr, NetCDF, or MBTiles
       terrio stats <PATH>         Compute per-band raster statistics
       terrio convert <SRC> <DST>  Convert raster (GeoTIFF/COG) or vector (GeoJSON/Shapefile/CSV/GeoParquet/FlatGeobuf/KML/GML/GeoPackage)
-      terrio clip <SRC> <DST>     Geometrically clip raster or vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>`
+      terrio clip <SRC> <DST>     Geometrically clip raster or vector to `--bounds <MIN_X> <MIN_Y> <MAX_X> <MAX_Y>` (`--streaming`, `--cog`)
       terrio buffer <SRC> <DST>   Buffer vector geometries (`--distance <D> [--segments N]`)
-      terrio warp <SRC> <DST>     Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`, `--cog`)
+      terrio warp <SRC> <DST>     Reproject GeoTIFF (`--to <CRS>`, `--width`, `--height`, `--resampling`, `--cog`, `--streaming`)
       terrio mosaic <IN...> -o D  Mosaic multiple GeoTIFFs (`--to <CRS>`, `--resampling`, `--cog`)
       terrio reproject <S> <D>    Reproject vector layer (`--to <CRS>`)
       terrio filter <SRC> <DST>   Filter vector features (`--where KEY=VALUE`)
@@ -110,7 +110,7 @@ priv fn write_out(s: str) -> u8 needs { std.sys.Stdio } {
 }
 
 /// Execute CLI commands with explicit argument slice (testable with `MemFs` and `http.Client.Stub`).
-pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client } {
+pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, http.Client } {
     if args.len() == 0 {
         return write_out("${usage_text()}\n")
     }

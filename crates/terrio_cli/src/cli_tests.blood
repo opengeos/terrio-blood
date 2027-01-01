@@ -261,7 +261,7 @@ test "MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and st
 
 test "Phase 6 CLI commands end-to-end in MemFs" {
     let cfg = http.ClientStubConfig.empty()
-    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(move cfg) } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, http.Client.Stub(move cfg) } {
         std.sys.Fs.make_dir_all("/p6")?
         // Build a small 6x6 DEM GeoTIFF in MemFs
         let w: u64 = 6
@@ -332,7 +332,7 @@ test "Phase 8 CLI: GeoPackage validate/tables/repack/edit, overlay, dissolve, li
     let cfg2 = cfg1.with_route(http.StubRoute.text(.Get, .Exact { path: "/collections/sites/items" }, 200, ogc_p1))
     let cfg = cfg2.with_route(http.StubRoute.text(.Get, .Exact { path: "/collections/sites/items_p2" }, 200, ogc_p2))
 
-    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(move cfg) } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, http.Client.Stub(move cfg) } {
         std.sys.Fs.make_dir_all("/p8")?
         let sq_a_gj = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"zone\":\"north\"},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[[0,0],[10,0],[10,10],[0,10],[0,0]]]}}]}"
         let sq_b_gj = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"zone\":\"south\"},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[[5,0],[15,0],[15,10],[5,10],[5,0]]]}}]}"
@@ -362,7 +362,7 @@ test "Phase 8 CLI: GeoPackage validate/tables/repack/edit, overlay, dissolve, li
 }
 
 test "Phase 9 CLI: pc-info, pc-convert, pc-filter, pc-grid, and pc-query" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
         std.sys.Fs.make_dir_all("/p9")?
         let pts: Vec<terrio.LasPoint> = [
             terrio.LasPoint { x: 100.0, y: 200.0, z: 10.0, intensity: 100, classification: 2, return_number: 1, num_returns: 1, red: 1000, green: 2000, blue: 3000 }
@@ -394,7 +394,7 @@ test "Phase 9 CLI: pc-info, pc-convert, pc-filter, pc-grid, and pc-query" {
 }
 
 test "Phase 10 CLI: mdcreate, mdwrite, mdinfo, mdread, mdconvert, mdmosaic, mdappend, hsinfo, hsextract, hsexport" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
         std.sys.Fs.make_dir_all("/p10cli")?
         // Prepare a small 4-band hyperspectral cube
         let gt = terrio.GeoTransform.north_up(0.0, 2.0, 1.0, 1.0)?
@@ -478,7 +478,7 @@ test "Phase 11 CLI: Cloud Auth SigV4/Azure/GCS, vfs_list, chained VSI, dataset o
     let cfg3 = cfg2.with_route(http.StubRoute.text(.Get, .Exact { path: "/mycont" }, 200, az_xml))
     let cfg = cfg3.with_route(http.StubRoute.ok(.Get, .Exact { path: "/bundle.zip" }, 200, http.ClientHeaders.new(), remote_zip))
 
-    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(move cfg) } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, http.Client.Stub(move cfg) } {
         let s3_items = vfs_list("s3://mybucket/data", CloudAuth { aws_access_key: .Some("AKIA"), aws_secret_key: .Some("SECRET") })?
         assert s3_items.len() == 1 && s3_items[0].name == "dem.tif" && s3_items[0].size == 4096
         let gcs_items = vfs_list("gs://mygcs/data", CloudAuth { gcs_bearer_token: .Some("tok123") })?
@@ -538,7 +538,7 @@ test "Audit Batch 1 regressions: UI XSS/file-read guard, OGC SSRF guard, SAS red
     let cfg1 = cfg0.with_route(http.StubRoute.text(.Get, .Exact { path: "/collections/sites/items" }, 200, bad_ogc))
     let cfg = cfg1.with_route(http.StubRoute.text(.Get, .Exact { path: "/mycont" }, 403, "Forbidden"))
 
-    provide { std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(move cfg) } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, http.Client.Stub(move cfg) } {
         assert (try fetch_ogc_api_features("https://api.example.org", "sites")).is_err()
 
         let az_err = try vfs_list("az://mycont@myacct/p", CloudAuth { azure_sas_token: .Some("sv=2024&sig=LEAKME") })
@@ -576,5 +576,187 @@ test "Audit Batch 1 regressions: UI XSS/file-read guard, OGC SSRF guard, SAS red
         provide { std.sys.Stdio.Capture } {
             assert run_args(["mdread", "/audit1/one_d.nc4", "-o", "/audit1/out.tif"]) == 1
         }
+    }
+}
+
+test "Issue 27 CLI: multi-table GeoPackage preservation, live Cloud Auth, live TCP UI, and --streaming clip/warp" {
+    // 1. Multi-table GeoPackage preservation across gpkg-edit --add-geojson and gpkg-repack
+    provide { std.sys.MemFs } {
+        let base_layer = terrio.VectorLayer {
+            name: "primary_pts"
+            crs_spec: .Some("EPSG:4326")
+            features: [terrio.Feature {
+                id: .Some(1)
+                geometry: .Some(.Point(terrio.Point2 { x: 1.0, y: 2.0 }))
+                properties: { let m: Map<str, terrio.FieldValue> = Map.new(); m.insert("name", .Text("p1")); m }
+            }]
+        }
+        let gpkg0 = to_geopackage_bytes(base_layer)?
+        // Add secondary feature table, tile/aux table, index, and trigger directly into the GeoPackage
+        let multi_gpkg: Vec<u8> = {
+            let db = bsqlite.Database.open_memory(gpkg0.view_of(), .Exclusive) catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            defer db.close()
+            let _ = db.exec("CREATE TABLE secondary_polys (fid INTEGER PRIMARY KEY AUTOINCREMENT, geom BLOB, tag TEXT)") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            let _ = db.exec("INSERT INTO gpkg_contents (table_name, data_type, identifier, description, srs_id) VALUES ('secondary_polys', 'features', 'secondary_polys', '', 4326)") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            let _ = db.exec("INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m) VALUES ('secondary_polys', 'geom', 'POINT', 4326, 0, 0)") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            let sec_blob = encode_gpkg_geom(.Point(terrio.Point2 { x: 10.0, y: 20.0 }), 4326)
+            let _ = db.exec_params("INSERT INTO secondary_polys (geom, tag) VALUES (?1, ?2)", [bsqlite.OwnedVal.blob(sec_blob.view_of()), bsqlite.OwnedVal.text("keep_me")]) catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            let _ = db.exec("CREATE TABLE my_tiles (id INTEGER PRIMARY KEY, zoom_level INTEGER, tile_data BLOB)") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            let _ = db.exec("INSERT INTO gpkg_contents (table_name, data_type, identifier, description, srs_id) VALUES ('my_tiles', 'tiles', 'my_tiles', '', 3857)") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            let _ = db.exec_params("INSERT INTO my_tiles (zoom_level, tile_data) VALUES (0, ?1)", [bsqlite.OwnedVal.blob([1u8, 2, 3, 4])]) catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            let _ = db.exec("CREATE INDEX idx_sec_tag ON secondary_polys(tag)") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            let _ = db.exec("CREATE TABLE audit_log (msg TEXT)") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            let _ = db.exec("CREATE TRIGGER trg_primary_ins AFTER INSERT ON primary_pts BEGIN INSERT INTO audit_log(msg) VALUES ('inserted'); END") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            let raw_m = db.export_bytes() catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+            stamp_gpkg_header(mut raw_m, .Some(gpkg0.view_of()))
+            raw_m
+        }
+
+        // In-place --add-geojson adds a feature + new column while preserving secondary_polys, my_tiles, index, and trigger
+        let add_gj = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"p2\",\"extra_score\":42},\"geometry\":{\"type\":\"Point\",\"coordinates\":[5.0,6.0]}}]}"
+        let (edited, edit_msg) = gpkg_edit_bytes(multi_gpkg.view_of(), .Some("primary_pts"), .Some(add_gj))?
+        assert edit_msg.contains("Added 1 feature(s)")
+        let p_layer = parse_geopackage_table_bytes(edited.view_of(), .Some("primary_pts"), "primary_pts")?
+        assert p_layer.features.len() == 2
+        let s_layer = parse_geopackage_table_bytes(edited.view_of(), .Some("secondary_polys"), "secondary_polys")?
+        assert s_layer.features.len() == 1
+        let tbls_after_edit = gpkg_list_tables_bytes(edited.view_of())?
+        assert tbls_after_edit.len() == 3
+
+        // gpkg_repack_bytes preserves all tables, tile rows, index, and trigger
+        let repacked = gpkg_repack_bytes(edited.view_of())?
+        assert repacked.len() >= 100 && repacked[68] == 'G' && repacked[69] == 'P' && repacked[70] == 'K' && repacked[71] == 'G'
+        assert parse_geopackage_table_bytes(repacked.view_of(), .Some("primary_pts"), "p")?.features.len() == 2
+        assert parse_geopackage_table_bytes(repacked.view_of(), .Some("secondary_polys"), "s")?.features.len() == 1
+        let rdb = bsqlite.Database.open_memory(repacked.view_of(), .Reader) catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+        defer rdb.close()
+        let tile_rs = rdb.query("SELECT COUNT(*) FROM my_tiles") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+        assert tile_rs.cell(0, 0) is .Some(tv) && (tv.to_owned().as_i64() ?? 0) == 1
+        let idx_rs = rdb.query("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_sec_tag'") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+        assert idx_rs.len() == 1
+        let trg_rs = rdb.query("SELECT name FROM sqlite_master WHERE type='trigger' AND name='trg_primary_ins'") catch { e => fail terrio.TerrioError.Format { message: "$e" } }
+        assert trg_rs.len() == 1
+    }
+
+    // 2. Cloud VFS auth completeness: live UTC Clock, SigV4 session_token signing, Azure Base64 key + x-ms-date/version
+    provide { std.sys.Clock.Fixed } {
+        assert vfs_now_amz_date() == "19700101T000000Z"
+        assert vfs_now_rfc1123_utc() == "Thu, 01 Jan 1970 00:00:00 GMT"
+    }
+    let empty_b: [u8; 0] = []
+    let (auth_no_tok, _, _) = aws_sigv4_sign(
+        SigV4Request {
+            method: "GET"
+            host: "b.s3.amazonaws.com"
+            canonical_uri: "/"
+            canonical_query: "list-type=2"
+            amz_date: "20260515T123045Z"
+            access_key: "AKIA"
+            secret_key: "SECRET"
+        },
+        empty_b,
+    )
+    let (auth_with_tok, _, _) = aws_sigv4_sign(
+        SigV4Request {
+            method: "GET"
+            host: "b.s3.amazonaws.com"
+            canonical_uri: "/"
+            canonical_query: "list-type=2"
+            amz_date: "20260515T123045Z"
+            access_key: "AKIA"
+            secret_key: "SECRET"
+            session_token: .Some("FwoGZXIvYXdzEBY")
+        },
+        empty_b,
+    )
+    assert auth_with_tok.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+    assert auth_with_tok != auth_no_tok
+
+    // Azure Base64 account key decoding + SharedKey headers
+    let b64_key = "c2VjcmV0a2V5" // base64("secretkey")
+    assert azure_decode_account_key(b64_key)? == std.bytes.of_str("secretkey")
+    assert (try azure_decode_account_key("!!!not-base64!!!")).is_err()
+    let (az_auth, az_dt, az_ver) = azure_shared_key_list_headers(AzureListAuthRequest {
+        account: "acct"
+        account_key_b64: b64_key.clone()
+        container: "cont"
+        prefix: "p/"
+        rfc1123_date: "Fri, 15 May 2026 12:30:45 GMT"
+    })?
+    assert az_auth.starts_with("SharedKey acct:")
+    assert az_dt == "Fri, 15 May 2026 12:30:45 GMT"
+    assert az_ver == "2023-11-03"
+    // Signature uses decoded key bytes (differs from signing with raw ASCII base64 string)
+    let raw_s2s = "GET\n\n\n\n\n\n\n\n\n\n\n\nx-ms-date:Fri, 15 May 2026 12:30:45 GMT\nx-ms-version:2023-11-03\n/acct/cont\ncomp:list\nprefix:p/\nrestype:container"
+    assert az_auth == azure_shared_key_auth("acct", std.bytes.of_str("secretkey").view_of(), raw_s2s)
+    assert az_auth != azure_shared_key_auth("acct", std.bytes.of_str(b64_key).view_of(), raw_s2s)
+
+    let az_cfg = http.ClientStubConfig.empty().with_route(
+        http.StubRoute.text(.Get, .Exact { path: "/cont" }, 200, "<EnumerationResults><Blobs><Blob><Name>a.tif</Name><Properties><Content-Length>99</Content-Length></Properties></Blob></Blobs></EnumerationResults>"),
+    )
+    provide { std.sys.Clock.Live, http.Client.Stub(move az_cfg) } {
+        let items = vfs_list("az://cont@acct/p", CloudAuth { azure_account_key: .Some(b64_key) })?
+        assert items.len() == 1 && items[0].name == "a.tif"
+        assert (try vfs_list("az://cont@acct/p", CloudAuth { azure_account_key: .Some("!!!bad!!!") })).is_err()
+    }
+
+    // 3. Live loopback TCP HTTP/1.1 round-trip for `terrio ui`
+    assert ui_parse_http_request_line(std.bytes.of_str("GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n").view_of()) == .Some(("GET", "/api/health"))
+    provide { std.sys.MemFs, std.sys.Net.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let listen_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 }
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let bound_port = std.sys.Net.local_port(listener)?
+        let client_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: bound_port }
+        let client = std.sys.Net.connect(client_addr, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, std.bytes.of_str("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").view_of())?
+        let server_conn = std.sys.Net.accept(listener)?
+        assert ui_serve_connection(move server_conn, .None)
+        let resp_buf = std.bytes.Bytes.with_capacity(512)
+        while true {
+            let n = std.sys.Net.recv_upto(client, mut resp_buf, 512)?
+            if n == 0 { break }
+        }
+        let resp_txt = resp_buf.to_str()?
+        assert resp_txt.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp_txt.contains("Content-Type: application/json")
+        assert resp_txt.contains("\"status\":\"ok\"")
+    }
+
+    // 4. --streaming CLI wiring on `terrio clip` and `terrio warp`
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/it27")?
+        let rdata: Vec<f64> = Vec.with_capacity(32 * 32)
+        for i in 0u64..(32 * 32) { rdata.push(10.0 + i.to_f64()) }
+        let src = terrio.RasterBuffer {
+            width: 32
+            height: 32
+            band_count: 1
+            pixel_type: .F32
+            compression: 1
+            is_tiled: true
+            tile_width: 16
+            tile_length: 16
+            is_bigtiff: false
+            overview_count: 0
+            transform: terrio.GeoTransform.north_up(-10.0, 40.0, 0.25, 0.25)?
+            crs_spec: .Some("EPSG:4326")
+            nodata: .Some(-9999.0)
+            mask: .None
+            data: rdata
+        }
+        terrio.write_geotiff_file("/it27/src.tif", src, terrio.GeoTiffWriteOptions { tiled: true, tile_size: 16, ..terrio.GeoTiffWriteOptions.default() })?
+        provide { std.sys.Stdio.Capture } {
+            assert run_args(["clip", "/it27/src.tif", "/it27/clip.tif", "--bounds", "-9.0", "34.0", "-4.0", "38.0", "--streaming", "--cog"]) == 0
+            assert run_args(["warp", "/it27/src.tif", "/it27/warp.tif", "--to", "EPSG:3857", "--width", "16", "--height", "16", "--resampling", "cubic", "--streaming", "--tile-size", "16"]) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Stream-clipped to /it27/clip.tif")
+            assert out.contains("Stream-warped to /it27/warp.tif (16x16, EPSG:3857)")
+        }
+        let clipped = terrio.read_geotiff_file("/it27/clip.tif")?
+        assert clipped.width > 0 && clipped.height > 0 && clipped.width < 32
+        let warped = terrio.read_geotiff_file("/it27/warp.tif")?
+        assert warped.width == 16 && warped.height == 16
     }
 }

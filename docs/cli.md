@@ -52,7 +52,7 @@ The CLI lives in `crates/terrio_cli` (`terrio_cli.main`). Run it directly with `
 - `terrio identify <PATHS...>` / `terrio check <PATH>`: batch format identification and deep container/geometry validation.
 - `terrio dataset-files <PATH>` / `terrio dataset-copy <SRC> <DST>` / `terrio dataset-rename <SRC> <DST>` / `terrio dataset-delete <PATH>`: manage multi-file datasets together with all sidecar files (`.shp`/`.shx`/`.dbf`/`.prj`, `.tif`/`.tfw`/`.ovr`, `.bsq`/`.hdr`, `.sgrd`/`.sdat`, `.mif`/`.mid`).
 - `terrio stac info <FILE|URL>` / `terrio stac search <API_URL> [--collections ...] [--bbox ...] [--datetime ...] [--limit N]`.
-- `terrio ui [--port 8765] [--dataset PATH] [--print-html] [--route /api/...]`: launch the interactive web inspector and JSON API (`/api/health`, `/api/formats`, `/api/info`, `/api/crs`).
+- `terrio ui [--port 8765] [--dataset PATH] [--max-requests N] [--print-html] [--route /api/...]`: launch the live loopback HTTP web inspector and JSON API (`/api/health`, `/api/formats`, `/api/info`, `/api/crs`).
 - `terrio mcp`: run the pure-Blood Model Context Protocol (`2024-11-05`) stdio JSON-RPC 2.0 server.
 
 ## MCP Server Configuration

@@ -114,22 +114,56 @@ priv fn resolve_gpkg_srs(crs_spec: Option<str>) -> (i32, str, i32, str, str) {
     (100001, "NONE", 100001, cs.clone(), cs.clone())
 }
 
-/// Parse a GeoPackage (`.gpkg`) SQLite image into a `terrio.VectorLayer`.
-pub fn parse_geopackage_bytes(raw: [u8], layer_name: str) -> terrio.VectorLayer needs { std.sys.Fs } fails { terrio.TerrioError } {
+priv fn stamp_gpkg_header(mut bytes: Vec<u8>, src_raw: Option<[u8]>) {
+    if bytes.len() < 100 { return }
+    if src_raw is .Some(orig) && orig.len() >= 100 && orig[68] == 'G' && orig[69] == 'P' && orig[70] == 'K' && orig[71] == 'G' {
+        for i in 60u64..64 { bytes[i] = orig[i] }
+        for i in 68u64..72 { bytes[i] = orig[i] }
+    } else {
+        bytes[60] = 0x00
+        bytes[61] = 0x00
+        bytes[62] = 0x28
+        bytes[63] = 0x3C
+        bytes[68] = 'G'
+        bytes[69] = 'P'
+        bytes[70] = 'K'
+        bytes[71] = 'G'
+    }
+}
+
+/// Parse a named feature table (or the first registered feature table when `target_table` is `.None`)
+/// from a GeoPackage (`.gpkg`) SQLite image into a `terrio.VectorLayer`.
+pub fn parse_geopackage_table_bytes(
+    raw: [u8],
+    target_table: Option<str>,
+    layer_name: str,
+) -> terrio.VectorLayer needs { std.sys.Fs } fails { terrio.TerrioError } {
     let db = bsqlite.Database.open_memory(raw, .Reader) catch {
         e => fail terrio.TerrioError.Format { message: "failed to open GeoPackage SQLite image: $e" }
     }
     defer db.close()
 
-    // Find primary feature table from gpkg_geometry_columns (fallback to gpkg_contents)
+    // Find target (or primary) feature table from gpkg_geometry_columns
     let table_name = ""
     let geom_col = "geom"
     let srs_id: i64 = 4326
 
-    let gcols = db.query("SELECT table_name, column_name, srs_id FROM gpkg_geometry_columns ORDER BY table_name LIMIT 1") catch {
-        e => fail terrio.TerrioError.Format { message: "GeoPackage missing gpkg_geometry_columns: $e" }
+    let gcols = if target_table is .Some(want) {
+        db.query_params(
+            "SELECT table_name, column_name, srs_id FROM gpkg_geometry_columns WHERE table_name = ?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(want)],
+        ) catch {
+            e => fail terrio.TerrioError.Format { message: "GeoPackage missing gpkg_geometry_columns: $e" }
+        }
+    } else {
+        db.query("SELECT table_name, column_name, srs_id FROM gpkg_geometry_columns ORDER BY table_name LIMIT 1") catch {
+            e => fail terrio.TerrioError.Format { message: "GeoPackage missing gpkg_geometry_columns: $e" }
+        }
     }
     if gcols.len() == 0 {
+        if target_table is .Some(want) {
+            fail terrio.TerrioError.Format { message: "GeoPackage feature table `$want` not found in gpkg_geometry_columns" }
+        }
         fail terrio.TerrioError.Format { message: "GeoPackage has no feature layers in gpkg_geometry_columns" }
     }
     if gcols.cell(0, 0) is .Some(v) {
@@ -249,6 +283,11 @@ pub fn parse_geopackage_bytes(raw: [u8], layer_name: str) -> terrio.VectorLayer 
 
     let out_name = if !table_name.is_empty() { table_name } else { layer_name.clone() }
     terrio.VectorLayer { name: out_name, crs_spec, features }
+}
+
+/// Parse the primary feature table from a GeoPackage (`.gpkg`) SQLite image into a `terrio.VectorLayer`.
+pub fn parse_geopackage_bytes(raw: [u8], layer_name: str) -> terrio.VectorLayer needs { std.sys.Fs } fails { terrio.TerrioError } {
+    parse_geopackage_table_bytes(raw, .None, layer_name)?
 }
 
 @derive(Copy)
@@ -792,23 +831,94 @@ pub fn gpkg_list_tables_bytes(raw: [u8]) -> Vec<GpkgTableSummary> needs { std.sy
     out
 }
 
-/// Repack/compact a GeoPackage (`VACUUM` or clean rewrite) to reclaim unused pages (`terrio gpkg-repack`).
+/// Repack/compact a GeoPackage (`VACUUM` or full multi-table SQLite schema+data rebuild)
+/// preserving all feature tables, tile tables, indices, views, triggers, and metadata (`terrio gpkg-repack`).
 pub fn gpkg_repack_bytes(raw: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { terrio.TerrioError } {
     let db = bsqlite.Database.open_memory(raw, .Exclusive) catch {
         e => fail terrio.TerrioError.Format { message: "failed to open GeoPackage for repack: $e" }
     }
     defer db.close()
-    // Try SQLite VACUUM; if unsupported in in-memory backend, rebuild cleanly via round-trip
+    // Try native SQLite VACUUM first
     if (try db.exec("VACUUM")).is_ok() {
-        return db.export_bytes() catch {
+        let out = db.export_bytes() catch {
             e => fail terrio.TerrioError.Format { message: "GeoPackage export after VACUUM failed: $e" }
         }
+        stamp_gpkg_header(mut out, .Some(raw))
+        return out
     }
-    let layer = parse_geopackage_bytes(raw, "repacked")?
-    to_geopackage_bytes(layer)?
+
+    // Fallback: rebuild every table, row, index, view, and trigger into a fresh SQLite database
+    let dst = bsqlite.Database.open_memory_rw() catch {
+        e => fail terrio.TerrioError.Format { message: "failed to create destination GeoPackage for repack: $e" }
+    }
+    defer dst.close()
+
+    let schema = db.query("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'") catch {
+        e => fail terrio.TerrioError.Format { message: "failed to inspect sqlite_master during repack: $e" }
+    }
+    let table_names: Vec<str> = []
+    let post_ddls: Vec<str> = []
+    for r in 0u64..schema.len() {
+        let typ = if schema.cell(r, 0) is .Some(v) { v.to_owned().as_str() ?? "" } else { "" }
+        let nm = if schema.cell(r, 1) is .Some(v) { v.to_owned().as_str() ?? "" } else { "" }
+        let ddl = if schema.cell(r, 2) is .Some(v) { v.to_owned().as_str() ?? "" } else { "" }
+        if ddl.is_empty() || nm.is_empty() { continue }
+        if typ == "table" {
+            let _ = dst.exec(ddl) catch {
+                e => fail terrio.TerrioError.Format { message: "repack CREATE TABLE `$nm` failed: $e" }
+            }
+            table_names.push(nm)
+        } else {
+            post_ddls.push(ddl)
+        }
+    }
+
+    for tname in table_names {
+        let qt = quote_sql_ident(tname)
+        let rs = db.query("SELECT * FROM $qt") catch {
+            e => fail terrio.TerrioError.Format { message: "repack read table `$tname` failed: $e" }
+        }
+        if rs.len() == 0 || rs.columns.len() == 0 { continue }
+        let cols_sql = ""
+        let ph_sql = ""
+        for ci in 0u64..rs.columns.len() {
+            if ci > 0 { cols_sql.push(", "); ph_sql.push(", ") }
+            cols_sql.push(quote_sql_ident(rs.columns[ci].name))
+            let pnum = ci + 1
+            ph_sql.push("?$pnum")
+        }
+        let ins_sql = "INSERT INTO $qt ($cols_sql) VALUES ($ph_sql)"
+        for r in 0u64..rs.len() {
+            let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(rs.columns.len())
+            for ci in 0u64..rs.columns.len() {
+                let pv = match rs.cell(r, ci) {
+                    .Some(cv) => cv.to_owned()
+                    .None => bsqlite.OwnedVal.Null
+                }
+                params.push(move pv)
+            }
+            let _ = dst.exec_params(ins_sql, params.view_of()) catch {
+                e => fail terrio.TerrioError.Format { message: "repack copy row into `$tname` failed: $e" }
+            }
+        }
+    }
+
+    // Recreate all indices, triggers, and views after bulk data copy
+    for ddl in post_ddls {
+        let _ = dst.exec(ddl) catch {
+            e => fail terrio.TerrioError.Format { message: "repack recreate schema object failed: $e" }
+        }
+    }
+
+    let out = dst.export_bytes() catch {
+        e => fail terrio.TerrioError.Format { message: "GeoPackage export after repack failed: $e" }
+    }
+    stamp_gpkg_header(mut out, .Some(raw))
+    out
 }
 
-/// In-place GeoPackage edit operations (`add_feature`, `delete_where`, `set_prop`, `drop_table`, `rename_table`).
+/// In-place GeoPackage edit operations (`add_geojson`, `delete_where`, `set_prop`, `drop_table`, `rename_to`).
+/// Preserves all secondary feature tables, tile tables, indices, and triggers untouched.
 pub fn gpkg_edit_bytes(
     raw: [u8],
     table_name_opt: Option<str>,
@@ -835,6 +945,7 @@ pub fn gpkg_edit_bytes(
             e => fail terrio.TerrioError.Format { message: "delete gpkg_contents failed: $e" }
         }
         let out = db.export_bytes() catch { e => fail terrio.TerrioError.Format { message: "export failed: $e" } }
+        stamp_gpkg_header(mut out, .Some(raw))
         return (out, "Dropped table `$dt`")
     }
 
@@ -860,6 +971,7 @@ pub fn gpkg_edit_bytes(
             e => fail terrio.TerrioError.Format { message: "update gpkg_contents failed: $e" }
         }
         let out = db.export_bytes() catch { e => fail terrio.TerrioError.Format { message: "export failed: $e" } }
+        stamp_gpkg_header(mut out, .Some(raw))
         return (out, "Renamed table `$tname` to `$clean_new`")
     }
 
@@ -869,6 +981,7 @@ pub fn gpkg_edit_bytes(
             e => fail terrio.TerrioError.Format { message: "DELETE failed: $e" }
         }
         let out = db.export_bytes() catch { e => fail terrio.TerrioError.Format { message: "export failed: $e" } }
+        stamp_gpkg_header(mut out, .Some(raw))
         return (out, "Deleted $n row(s) from `$tname` where $dk=$dv")
     }
 
@@ -885,19 +998,166 @@ pub fn gpkg_edit_bytes(
             }
         }
         let out = db.export_bytes() catch { e => fail terrio.TerrioError.Format { message: "export failed: $e" } }
+        stamp_gpkg_header(mut out, .Some(raw))
         return (out, "Updated $n row(s) in `$tname` ($sk=$sv)")
     }
 
     if add_geojson is .Some(gj_txt) {
-        let existing = parse_geopackage_bytes(raw, tname)?
         let incoming = terrio.parse_geojson(gj_txt, tname)?
-        let merged_feats = existing.features.clone()
-        let next_id = (merged_feats.len() + 1).to_i64()
-        for f in incoming.features {
-            merged_feats.push(terrio.Feature { id: .Some(next_id), geometry: f.geometry.clone(), properties: f.properties.clone() })
-            next_id += 1
+        let gcols = db.query_params(
+            "SELECT column_name, srs_id FROM gpkg_geometry_columns WHERE table_name = ?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(tname)],
+        ) catch {
+            e => fail terrio.TerrioError.Format { message: "GeoPackage lookup for `$tname` failed: $e" }
         }
-        let out = to_geopackage_bytes(terrio.VectorLayer { name: tname.clone(), crs_spec: existing.crs_spec, features: merged_feats })?
+        if gcols.len() == 0 {
+            fail terrio.TerrioError.Format { message: "target table `$tname` is not registered in gpkg_geometry_columns" }
+        }
+        let geom_col = if gcols.cell(0, 0) is .Some(v) { v.to_owned().as_str() ?? "geom" } else { "geom" }
+        let srs_id = (if gcols.cell(0, 1) is .Some(v) { v.to_owned().as_i64() ?? 4326 } else { 4326 }).to_i32()
+
+        let qtable = quote_sql_ident(tname)
+        let ti = db.query("PRAGMA table_info($qtable)") catch {
+            e => fail terrio.TerrioError.Format { message: "PRAGMA table_info failed for `$tname`: $e" }
+        }
+        let existing_cols: Map<str, str> = Map.new()
+        let pk_col_lo = ""
+        for r in 0u64..ti.len() {
+            let cname = if ti.cell(r, 1) is .Some(v) { v.to_owned().as_str() ?? "" } else { "" }
+            let is_pk = if ti.cell(r, 5) is .Some(v) { (v.to_owned().as_i64() ?? 0) != 0 } else { false }
+            if !cname.is_empty() {
+                let lo = std.text.ascii_lower_str(cname)
+                existing_cols.insert(lo.clone(), cname)
+                if is_pk { pk_col_lo = lo }
+            }
+        }
+        let geom_col_lo = std.text.ascii_lower_str(geom_col)
+
+        // Add any new attribute columns present in incoming features via ALTER TABLE ADD COLUMN
+        let new_col_names: Vec<str> = []
+        let new_col_types: Vec<Option<GpkgColType>> = []
+        let new_col_idx: Map<str, u64> = Map.new()
+        for f in incoming.features {
+            for k in f.properties.keys_view() {
+                let klo = std.text.ascii_lower_str(k)
+                if klo == geom_col_lo || (!pk_col_lo.is_empty() && klo == pk_col_lo) { continue }
+                if existing_cols.contains(klo) { continue }
+                let val = match f.properties.get_view(k) {
+                    .Some(vv) => vv.to_owned()
+                    .None => terrio.FieldValue.Null
+                }
+                if new_col_idx.get_view(klo) is .Some(idx) {
+                    let cur_opt = new_col_types[idx]
+                    let next: Option<GpkgColType> = match val {
+                        .Null => cur_opt
+                        .Int(_) | .Bool(_) => match cur_opt {
+                            .None | .Some(.Int) => .Some(.Int)
+                            .Some(.Real) => .Some(.Real)
+                            .Some(.Text) => .Some(.Text)
+                        }
+                        .Float(_) => match cur_opt {
+                            .None | .Some(.Int) | .Some(.Real) => .Some(.Real)
+                            .Some(.Text) => .Some(.Text)
+                        }
+                        .Text(_) => .Some(.Text)
+                    }
+                    new_col_types[idx] = next
+                } else {
+                    let idx = new_col_names.len()
+                    let ct: Option<GpkgColType> = match val {
+                        .Null => .None
+                        .Int(_) | .Bool(_) => .Some(.Int)
+                        .Float(_) => .Some(.Real)
+                        .Text(_) => .Some(.Text)
+                    }
+                    new_col_names.push(k.clone())
+                    new_col_types.push(ct)
+                    new_col_idx.insert(klo, idx)
+                }
+            }
+        }
+        for ci in 0u64..new_col_names.len() {
+            let cname = new_col_names[ci]
+            let sql_t = match new_col_types[ci] ?? .Text {
+                .Int => "INTEGER"
+                .Real => "REAL"
+                .Text => "TEXT"
+            }
+            let _ = db.exec("ALTER TABLE $qtable ADD COLUMN ${quote_sql_ident(cname)} $sql_t") catch {
+                e => fail terrio.TerrioError.Format { message: "ALTER TABLE `$tname` ADD COLUMN `$cname` failed: $e" }
+            }
+            existing_cols.insert(std.text.ascii_lower_str(cname), cname.clone())
+        }
+
+        // Insert each incoming feature directly into `tname` in place
+        for f in incoming.features {
+            let col_sql = quote_sql_ident(geom_col)
+            let ph_sql = "?1"
+            let params: Vec<bsqlite.OwnedVal> = []
+            if f.geometry is .Some(g) {
+                let gp_blob = encode_gpkg_geom(g, srs_id)
+                params.push(bsqlite.OwnedVal.blob(gp_blob.view_of()))
+            } else {
+                params.push(bsqlite.OwnedVal.Null)
+            }
+            let pnum: u64 = 2
+            for k in f.properties.keys_view() {
+                let klo = std.text.ascii_lower_str(k)
+                if klo == geom_col_lo || (!pk_col_lo.is_empty() && klo == pk_col_lo) { continue }
+                let real_col = match existing_cols.get_view(klo) {
+                    .Some(rc) => rc.to_owned()
+                    .None => continue
+                }
+                col_sql.push(", ${quote_sql_ident(real_col)}")
+                ph_sql.push(", ?$pnum")
+                pnum += 1
+                let pv: bsqlite.OwnedVal = if f.properties.get_view(k) is .Some(vv) {
+                    match vv.to_owned() {
+                        .Null => .Null
+                        .Bool(b) => .Int(if b { 1 } else { 0 })
+                        .Int(n) => .Int(n)
+                        .Float(fv) => .Real(fv)
+                        .Text(s) => bsqlite.OwnedVal.text(s)
+                    }
+                } else {
+                    .Null
+                }
+                params.push(move pv)
+            }
+            let ins_sql = "INSERT INTO $qtable ($col_sql) VALUES ($ph_sql)"
+            let _ = db.exec_params(ins_sql, params.view_of()) catch {
+                e => fail terrio.TerrioError.Format { message: "GeoPackage in-place feature insert into `$tname` failed: $e" }
+            }
+        }
+
+        // Update gpkg_contents spatial extent for `tname`
+        if terrio.VectorLayer.bounds(incoming) is .Some(nb) {
+            let mnx = nb.min_x
+            let mny = nb.min_y
+            let mxx = nb.max_x
+            let mxy = nb.max_y
+            if (try db.query_params("SELECT min_x, min_y, max_x, max_y FROM gpkg_contents WHERE table_name = ?1 LIMIT 1", [bsqlite.OwnedVal.text(tname)])) is .Ok(brs) {
+                if brs.len() > 0 {
+                    if brs.cell(0, 0) is .Some(v) { if v.to_owned().as_f64() is .Some(ox) { mnx = std.f64.min(mnx, ox) } }
+                    if brs.cell(0, 1) is .Some(v) { if v.to_owned().as_f64() is .Some(oy) { mny = std.f64.min(mny, oy) } }
+                    if brs.cell(0, 2) is .Some(v) { if v.to_owned().as_f64() is .Some(ox) { mxx = std.f64.max(mxx, ox) } }
+                    if brs.cell(0, 3) is .Some(v) { if v.to_owned().as_f64() is .Some(oy) { mxy = std.f64.max(mxy, oy) } }
+                }
+            }
+            let _ = db.exec_params(
+                "UPDATE gpkg_contents SET min_x = ?1, min_y = ?2, max_x = ?3, max_y = ?4 WHERE table_name = ?5",
+                [
+                    bsqlite.OwnedVal.Real(mnx),
+                    bsqlite.OwnedVal.Real(mny),
+                    bsqlite.OwnedVal.Real(mxx),
+                    bsqlite.OwnedVal.Real(mxy),
+                    bsqlite.OwnedVal.text(tname),
+                ],
+            ) catch { e => fail terrio.TerrioError.Format { message: "update gpkg_contents bounds failed: $e" } }
+        }
+
+        let out = db.export_bytes() catch { e => fail terrio.TerrioError.Format { message: "export failed: $e" } }
+        stamp_gpkg_header(mut out, .Some(raw))
         return (out, "Added ${incoming.features.len()} feature(s) to `$tname`")
     }
 
