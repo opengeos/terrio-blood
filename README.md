@@ -59,6 +59,10 @@ blood build terrio_wasm --target wasm32-unknown-unknown --emit cdylib -o terrio.
 ./terrio mcp
 ```
 
+## Benchmarks
+
+Three-way benchmarks comparing `terrio-blood` against Rust `terrio 0.16.1` and `GDAL 3.13.3` across compile/build times, binary/WASM footprint, 25 real public geospatial datasets (SRTM 90m, Landsat, US Counties, Natural Earth, PDAL Autzen LiDAR), and 18 controlled synthetic workloads are published in [docs/benchmarks.md](docs/benchmarks.md) (raw JSON in [docs/benchmark-results.json](docs/benchmark-results.json), reproducible via `scripts/benchmark_vs_terrio.py`).
+
 ## Roadmap
 
 All planned milestones (Phases 0 through 11) are implemented. See [ROADMAP.md](ROADMAP.md) for the complete checklist.

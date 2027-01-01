@@ -1,0 +1,2921 @@
+{
+  "meta": {
+    "timestamp_utc": "2027-01-01T00:23:43Z",
+    "git_commit": "8a361c9",
+    "blood_version": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+    "rust_terrio_version": "terrio 0.16.1",
+    "gdal_version": "GDAL 3.13.3 \"Iowa City\", released 2026/08/13",
+    "os": "Linux 7.3.6-1-cachyos x86_64",
+    "cpu_model": "Intel(R) Xeon(R) w7-3445",
+    "logical_cpus": 40,
+    "samples_per_case": 5,
+    "warmup_runs": 1,
+    "taskset_pinned": true
+  },
+  "binaries": {
+    "terrio_blood_native_bytes": 12032976,
+    "terrio_blood_wasm_bytes": 1067999,
+    "terrio_blood_wasm_gzip_bytes": 530318,
+    "terrio_blood_wasm_imports": 0,
+    "rust_terrio_native_bytes": 183623024
+  },
+  "build_timings": {
+    "tb_clean_release_cli_s": 12.3,
+    "tb_warm_check_s": 7.02,
+    "tb_warm_lint_s": 0.74,
+    "tb_warm_release_wasm_s": 1.46,
+    "tb_test_s": 6.19,
+    "tb_clean_release_wasm_s": 1.31,
+    "rs_clean_release_cli_s": 275.26,
+    "rs_warm_check_s": 51.78,
+    "sizes": {
+      "tb_cli_bytes": 12032976,
+      "tb_cli_stripped_bytes": 12032968,
+      "tb_wasm_bytes": 1067999,
+      "tb_wasm_gzip_bytes": 530318,
+      "rs_cli_bytes": 183623024,
+      "rs_cli_stripped_bytes": 138664872,
+      "rs_target_dir_mb": 2621.5,
+      "tb_store_dir_mb": 649.8
+    }
+  },
+  "microbenchmarks": [
+    {
+      "workload": "crs 4326->3857",
+      "items": 100000,
+      "elapsed_ms": 10.2,
+      "throughput": "9800521 pts/s"
+    },
+    {
+      "workload": "crs 4326->32610 (UTM)",
+      "items": 100000,
+      "elapsed_ms": 12.16,
+      "throughput": "8223461 pts/s"
+    },
+    {
+      "workload": "geotiff cog 256x256 f32",
+      "items": 65536,
+      "elapsed_ms": 1.81,
+      "throughput": "36020349 px/s"
+    },
+    {
+      "workload": "geojson+wkb polygons",
+      "items": 1000,
+      "elapsed_ms": 1.68,
+      "throughput": "591866 feat/s"
+    },
+    {
+      "workload": "las 1.2 round-trip",
+      "items": 10000,
+      "elapsed_ms": 0.31,
+      "throughput": "31336076 pts/s"
+    }
+  ],
+  "cases": [
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "SRTM 90m info (4269x2465 I16, 16 MB)",
+      "status": "ok",
+      "validation": "pass",
+      "tb_ms": {
+        "median": 9.74,
+        "min": 8.74,
+        "max": 12.53,
+        "samples": [
+          12.53,
+          9.82,
+          8.74,
+          9.74,
+          9.47
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 9.39,
+        "min": 8.41,
+        "max": 10.36,
+        "samples": [
+          10.36,
+          9.39,
+          8.41,
+          9.44,
+          8.5
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 12.93,
+        "min": 9.72,
+        "max": 14.09,
+        "samples": [
+          10.65,
+          13.21,
+          9.72,
+          14.09,
+          12.93
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.96,
+      "ratio_vs_rs_multi": 1.33,
+      "gdal_1cpu_ms": {
+        "median": 38.31,
+        "min": 35.89,
+        "max": 38.99,
+        "samples": [
+          38.99,
+          35.89,
+          38.31,
+          36.18,
+          38.94
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 35.27,
+        "min": 30.46,
+        "max": 39.66,
+        "samples": [
+          36.16,
+          30.46,
+          35.27,
+          35.02,
+          39.66
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 3.93,
+      "ratio_vs_gdal_multi": 3.62
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "SRTM 90m full band stats (10.5M px)",
+      "status": "ok",
+      "validation": "pass",
+      "tb_ms": {
+        "median": 119.27,
+        "min": 117.96,
+        "max": 126.85,
+        "samples": [
+          126.85,
+          119.56,
+          117.96,
+          119.27,
+          118.77
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 136.79,
+        "min": 136.01,
+        "max": 146.4,
+        "samples": [
+          136.01,
+          146.4,
+          136.09,
+          143.02,
+          136.79
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 105.16,
+        "min": 103.63,
+        "max": 115.69,
+        "samples": [
+          115.69,
+          103.63,
+          105.16,
+          104.36,
+          109.22
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.15,
+      "ratio_vs_rs_multi": 0.88,
+      "gdal_1cpu_ms": {
+        "median": 109.47,
+        "min": 101.9,
+        "max": 111.68,
+        "samples": [
+          111.26,
+          101.9,
+          109.47,
+          104.45,
+          111.68
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 71.12,
+        "min": 64.45,
+        "max": 76.09,
+        "samples": [
+          71.89,
+          64.45,
+          71.12,
+          76.09,
+          64.71
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 0.92,
+      "ratio_vs_gdal_multi": 0.6
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "SRTM 90m -> COG DEFLATE (4269x2465)",
+      "status": "ok",
+      "validation": "pass (4269x2465)",
+      "tb_ms": {
+        "median": 290.39,
+        "min": 279.24,
+        "max": 297.3,
+        "samples": [
+          285.86,
+          290.39,
+          297.3,
+          279.24,
+          291.22
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 465.11,
+        "min": 429.36,
+        "max": 479.71,
+        "samples": [
+          429.36,
+          436.71,
+          479.71,
+          465.11,
+          465.44
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 66.86,
+        "min": 63.39,
+        "max": 83.14,
+        "samples": [
+          81.8,
+          83.14,
+          63.39,
+          66.86,
+          66.17
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.6,
+      "ratio_vs_rs_multi": 0.23,
+      "gdal_1cpu_ms": {
+        "median": 379.86,
+        "min": 350.99,
+        "max": 386.48,
+        "samples": [
+          356.45,
+          350.99,
+          379.86,
+          386.48,
+          384.36
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 115.65,
+        "min": 107.08,
+        "max": 133.71,
+        "samples": [
+          132.47,
+          133.71,
+          107.08,
+          115.13,
+          115.65
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.31,
+      "ratio_vs_gdal_multi": 0.4
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "SRTM 90m -> COG ZSTD (4269x2465)",
+      "status": "ok",
+      "validation": "pass (4269x2465)",
+      "tb_ms": {
+        "median": 265.87,
+        "min": 263.32,
+        "max": 279.22,
+        "samples": [
+          267.06,
+          265.87,
+          279.22,
+          263.32,
+          264.1
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 287.61,
+        "min": 281.23,
+        "max": 297.04,
+        "samples": [
+          281.23,
+          297.04,
+          287.61,
+          284.42,
+          294.89
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 64.98,
+        "min": 64.52,
+        "max": 66.79,
+        "samples": [
+          66.79,
+          64.86,
+          64.52,
+          66.11,
+          64.98
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.08,
+      "ratio_vs_rs_multi": 0.24,
+      "gdal_1cpu_ms": {
+        "median": 434.65,
+        "min": 429.45,
+        "max": 447.66,
+        "samples": [
+          429.45,
+          447.66,
+          434.65,
+          430.22,
+          440.48
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 119.26,
+        "min": 117.36,
+        "max": 121.34,
+        "samples": [
+          117.39,
+          119.26,
+          120.65,
+          121.34,
+          117.36
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.63,
+      "ratio_vs_gdal_multi": 0.45
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "SRTM 90m bbox clip (1 deg x 1 deg)",
+      "status": "ok",
+      "validation": "pass (1238x1238)",
+      "tb_ms": {
+        "median": 48.44,
+        "min": 48.02,
+        "max": 50.8,
+        "samples": [
+          50.8,
+          48.23,
+          49.01,
+          48.02,
+          48.44
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 35.27,
+        "min": 34.01,
+        "max": 36.7,
+        "samples": [
+          35.27,
+          36.7,
+          36.24,
+          34.92,
+          34.01
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 33.19,
+        "min": 31.19,
+        "max": 35.15,
+        "samples": [
+          35.15,
+          31.19,
+          33.86,
+          33.19,
+          31.67
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.73,
+      "ratio_vs_rs_multi": 0.69,
+      "gdal_1cpu_ms": {
+        "median": 46.36,
+        "min": 44.29,
+        "max": 46.68,
+        "samples": [
+          46.68,
+          44.38,
+          46.52,
+          44.29,
+          46.36
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 35.57,
+        "min": 33.48,
+        "max": 40.97,
+        "samples": [
+          40.97,
+          33.48,
+          35.57,
+          35.07,
+          39.5
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 0.96,
+      "ratio_vs_gdal_multi": 0.73
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "SRTM 90m warp -> EPSG:3857 (1024x1024 bilinear)",
+      "status": "ok",
+      "validation": "pass (1024x1024)",
+      "tb_ms": {
+        "median": 205.91,
+        "min": 197.85,
+        "max": 215.44,
+        "samples": [
+          205.91,
+          215.44,
+          207.89,
+          197.85,
+          202.44
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 111.2,
+        "min": 106.3,
+        "max": 123.01,
+        "samples": [
+          106.3,
+          123.01,
+          112.6,
+          107.47,
+          111.2
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 24.38,
+        "min": 23.08,
+        "max": 28.98,
+        "samples": [
+          28.98,
+          23.08,
+          24.38,
+          24.22,
+          27.17
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.54,
+      "ratio_vs_rs_multi": 0.12,
+      "gdal_1cpu_ms": {
+        "median": 98.36,
+        "min": 94.82,
+        "max": 103.02,
+        "samples": [
+          94.82,
+          98.36,
+          98.14,
+          103.02,
+          98.62
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 101.21,
+        "min": 96.43,
+        "max": 104.14,
+        "samples": [
+          104.14,
+          101.56,
+          96.43,
+          101.21,
+          97.11
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 0.48,
+      "ratio_vs_gdal_multi": 0.49
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "DEM hillshade (2880x1773 F64 EPSG:3857)",
+      "status": "ok",
+      "validation": "pass (2880x1773)",
+      "tb_ms": {
+        "median": 280.0,
+        "min": 268.6,
+        "max": 294.49,
+        "samples": [
+          294.49,
+          284.25,
+          280.0,
+          276.09,
+          268.6
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 85.13,
+        "min": 83.9,
+        "max": 86.23,
+        "samples": [
+          86.23,
+          85.13,
+          84.01,
+          85.78,
+          83.9
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 45.42,
+        "min": 40.92,
+        "max": 46.66,
+        "samples": [
+          46.66,
+          45.42,
+          45.58,
+          40.92,
+          44.74
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.3,
+      "ratio_vs_rs_multi": 0.16,
+      "gdal_1cpu_ms": {
+        "median": 108.09,
+        "min": 106.77,
+        "max": 110.52,
+        "samples": [
+          106.77,
+          110.52,
+          108.36,
+          108.09,
+          107.8
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 136.29,
+        "min": 130.5,
+        "max": 138.57,
+        "samples": [
+          135.6,
+          130.5,
+          138.57,
+          136.29,
+          137.24
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 0.39,
+      "ratio_vs_gdal_multi": 0.49
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "DEM slope (2880x1773 F64 EPSG:3857)",
+      "status": "ok",
+      "validation": "pass (2880x1773)",
+      "tb_ms": {
+        "median": 280.5,
+        "min": 277.15,
+        "max": 286.84,
+        "samples": [
+          280.5,
+          286.84,
+          277.19,
+          277.15,
+          280.57
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 106.61,
+        "min": 104.49,
+        "max": 108.12,
+        "samples": [
+          107.67,
+          108.12,
+          104.49,
+          106.61,
+          105.76
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 60.85,
+        "min": 59.52,
+        "max": 64.86,
+        "samples": [
+          60.44,
+          64.86,
+          59.52,
+          61.14,
+          60.85
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.38,
+      "ratio_vs_rs_multi": 0.22,
+      "gdal_1cpu_ms": {
+        "median": 113.43,
+        "min": 111.24,
+        "max": 119.09,
+        "samples": [
+          111.24,
+          111.4,
+          119.09,
+          113.43,
+          116.13
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 138.6,
+        "min": 133.22,
+        "max": 140.95,
+        "samples": [
+          138.6,
+          138.84,
+          133.22,
+          140.95,
+          137.59
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 0.4,
+      "ratio_vs_gdal_multi": 0.49
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "Landsat 4-band stats (2127x1564x4 U8, 10 MB)",
+      "status": "ok",
+      "validation": "pass",
+      "tb_ms": {
+        "median": 107.93,
+        "min": 107.36,
+        "max": 113.15,
+        "samples": [
+          113.15,
+          107.46,
+          107.93,
+          109.26,
+          107.36
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 130.49,
+        "min": 127.25,
+        "max": 131.57,
+        "samples": [
+          127.25,
+          130.49,
+          128.89,
+          131.57,
+          130.94
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 114.33,
+        "min": 110.75,
+        "max": 115.98,
+        "samples": [
+          115.85,
+          115.98,
+          114.33,
+          114.26,
+          110.75
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.21,
+      "ratio_vs_rs_multi": 1.06,
+      "gdal_1cpu_ms": {
+        "median": 82.1,
+        "min": 78.06,
+        "max": 83.73,
+        "samples": [
+          82.1,
+          78.06,
+          83.49,
+          81.02,
+          83.73
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 76.87,
+        "min": 70.57,
+        "max": 81.94,
+        "samples": [
+          80.9,
+          76.87,
+          81.94,
+          75.22,
+          70.57
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 0.76,
+      "ratio_vs_gdal_multi": 0.71
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "Landsat 4-band -> COG DEFLATE (2127x1564x4)",
+      "status": "ok",
+      "validation": "pass (2127x1564)",
+      "tb_ms": {
+        "median": 246.29,
+        "min": 243.78,
+        "max": 249.04,
+        "samples": [
+          245.97,
+          246.29,
+          249.04,
+          243.78,
+          247.44
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 365.13,
+        "min": 361.37,
+        "max": 373.99,
+        "samples": [
+          361.37,
+          373.99,
+          366.15,
+          365.13,
+          361.98
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 48.41,
+        "min": 45.41,
+        "max": 50.47,
+        "samples": [
+          48.41,
+          48.96,
+          46.93,
+          45.41,
+          50.47
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.48,
+      "ratio_vs_rs_multi": 0.2,
+      "gdal_1cpu_ms": {
+        "median": 308.63,
+        "min": 306.95,
+        "max": 320.87,
+        "samples": [
+          308.16,
+          308.63,
+          306.95,
+          315.43,
+          320.87
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 107.06,
+        "min": 102.13,
+        "max": 109.57,
+        "samples": [
+          102.13,
+          106.19,
+          109.57,
+          107.06,
+          107.76
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.25,
+      "ratio_vs_gdal_multi": 0.43
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Rasters",
+      "name": "Real COG validation (cog.tif, 343x206x4)",
+      "status": "ok",
+      "validation": "pass",
+      "tb_ms": {
+        "median": 1.94,
+        "min": 1.65,
+        "max": 3.58,
+        "samples": [
+          3.58,
+          1.94,
+          1.71,
+          2.5,
+          1.65
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 5.88,
+        "min": 4.93,
+        "max": 7.44,
+        "samples": [
+          5.88,
+          7.44,
+          4.93,
+          6.58,
+          5.6
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 7.36,
+        "min": 6.5,
+        "max": 10.21,
+        "samples": [
+          7.36,
+          10.21,
+          6.95,
+          9.49,
+          6.5
+        ]
+      },
+      "ratio_vs_rs_1cpu": 3.03,
+      "ratio_vs_rs_multi": 3.8,
+      "gdal_1cpu_ms": {
+        "median": 28.75,
+        "min": 28.01,
+        "max": 31.5,
+        "samples": [
+          29.29,
+          31.5,
+          28.01,
+          28.51,
+          28.75
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 31.81,
+        "min": 28.97,
+        "max": 32.08,
+        "samples": [
+          32.08,
+          31.76,
+          31.81,
+          28.97,
+          32.03
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 14.82,
+      "ratio_vs_gdal_multi": 16.4
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Vectors",
+      "name": "US Counties info (UScounties.fgb, 3,221 feat, 14 MB)",
+      "status": "ok",
+      "validation": "pass (3221 features)",
+      "tb_ms": {
+        "median": 24.5,
+        "min": 21.75,
+        "max": 26.21,
+        "samples": [
+          26.21,
+          24.5,
+          21.75,
+          24.79,
+          22.14
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 42.07,
+        "min": 41.47,
+        "max": 45.68,
+        "samples": [
+          42.07,
+          45.2,
+          41.47,
+          45.68,
+          41.51
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 39.87,
+        "min": 38.3,
+        "max": 42.86,
+        "samples": [
+          39.82,
+          40.49,
+          38.3,
+          39.87,
+          42.86
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.72,
+      "ratio_vs_rs_multi": 1.63,
+      "gdal_1cpu_ms": {
+        "median": 29.45,
+        "min": 26.75,
+        "max": 30.36,
+        "samples": [
+          30.36,
+          26.75,
+          29.45,
+          27.02,
+          29.75
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 26.21,
+        "min": 25.59,
+        "max": 26.96,
+        "samples": [
+          26.68,
+          25.59,
+          26.96,
+          26.21,
+          25.92
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.2,
+      "ratio_vs_gdal_multi": 1.07
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Vectors",
+      "name": "US Counties FlatGeobuf -> GeoPackage (3,221 feat)",
+      "status": "ok",
+      "validation": "pass (3221 features)",
+      "tb_ms": {
+        "median": 81.12,
+        "min": 77.33,
+        "max": 85.67,
+        "samples": [
+          81.12,
+          79.95,
+          77.33,
+          85.67,
+          83.47
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 67.42,
+        "min": 65.47,
+        "max": 71.37,
+        "samples": [
+          67.26,
+          65.47,
+          67.42,
+          68.78,
+          71.37
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 52.57,
+        "min": 50.84,
+        "max": 53.59,
+        "samples": [
+          53.47,
+          52.57,
+          53.59,
+          52.22,
+          50.84
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.83,
+      "ratio_vs_rs_multi": 0.65,
+      "gdal_1cpu_ms": {
+        "median": 65.39,
+        "min": 61.34,
+        "max": 66.95,
+        "samples": [
+          65.39,
+          63.49,
+          66.64,
+          61.34,
+          66.95
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 64.87,
+        "min": 63.4,
+        "max": 65.8,
+        "samples": [
+          65.01,
+          65.8,
+          64.87,
+          63.4,
+          64.83
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 0.81,
+      "ratio_vs_gdal_multi": 0.8
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Vectors",
+      "name": "US Counties FlatGeobuf -> Shapefile (3,221 feat)",
+      "status": "ok",
+      "validation": "pass (3221 features)",
+      "tb_ms": {
+        "median": 49.54,
+        "min": 47.0,
+        "max": 53.0,
+        "samples": [
+          53.0,
+          47.79,
+          47.0,
+          50.78,
+          49.54
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 80.86,
+        "min": 77.77,
+        "max": 84.28,
+        "samples": [
+          80.86,
+          84.28,
+          78.21,
+          82.53,
+          77.77
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 82.37,
+        "min": 79.29,
+        "max": 86.66,
+        "samples": [
+          79.29,
+          82.37,
+          84.76,
+          86.66,
+          80.48
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.63,
+      "ratio_vs_rs_multi": 1.66,
+      "gdal_1cpu_ms": {
+        "median": 60.4,
+        "min": 59.02,
+        "max": 63.37,
+        "samples": [
+          62.36,
+          59.02,
+          63.37,
+          59.53,
+          60.4
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 61.5,
+        "min": 58.51,
+        "max": 65.25,
+        "samples": [
+          64.54,
+          58.69,
+          65.25,
+          58.51,
+          61.5
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.22,
+      "ratio_vs_gdal_multi": 1.24
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Vectors",
+      "name": "US Counties reproject NAD83 -> EPSG:3857 (.fgb)",
+      "status": "ok",
+      "validation": "pass (3221 features)",
+      "tb_ms": {
+        "median": 128.86,
+        "min": 127.38,
+        "max": 134.8,
+        "samples": [
+          131.18,
+          128.86,
+          127.57,
+          134.8,
+          127.38
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 193.63,
+        "min": 185.35,
+        "max": 198.51,
+        "samples": [
+          185.35,
+          194.07,
+          187.35,
+          198.51,
+          193.63
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 113.53,
+        "min": 111.9,
+        "max": 115.46,
+        "samples": [
+          111.9,
+          115.46,
+          113.53,
+          115.31,
+          112.52
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.5,
+      "ratio_vs_rs_multi": 0.88,
+      "gdal_1cpu_ms": {
+        "median": 339.98,
+        "min": 328.47,
+        "max": 345.27,
+        "samples": [
+          339.98,
+          342.83,
+          328.47,
+          335.58,
+          345.27
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 335.15,
+        "min": 331.62,
+        "max": 367.7,
+        "samples": [
+          331.62,
+          334.8,
+          335.15,
+          367.7,
+          335.59
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 2.64,
+      "ratio_vs_gdal_multi": 2.6
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Vectors",
+      "name": "World Countries GeoJSON -> Shapefile (176 feat)",
+      "status": "ok",
+      "validation": "pass (176 features)",
+      "tb_ms": {
+        "median": 10.4,
+        "min": 8.59,
+        "max": 11.8,
+        "samples": [
+          11.8,
+          10.4,
+          9.34,
+          10.65,
+          8.59
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 28.24,
+        "min": 26.3,
+        "max": 28.81,
+        "samples": [
+          26.3,
+          28.76,
+          27.83,
+          28.81,
+          28.24
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 25.37,
+        "min": 23.79,
+        "max": 27.91,
+        "samples": [
+          24.63,
+          27.25,
+          27.91,
+          25.37,
+          23.79
+        ]
+      },
+      "ratio_vs_rs_1cpu": 2.72,
+      "ratio_vs_rs_multi": 2.44,
+      "gdal_1cpu_ms": {
+        "median": 49.3,
+        "min": 48.92,
+        "max": 52.13,
+        "samples": [
+          48.92,
+          49.3,
+          48.94,
+          49.82,
+          52.13
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 50.43,
+        "min": 46.42,
+        "max": 51.07,
+        "samples": [
+          50.43,
+          51.07,
+          50.94,
+          46.42,
+          48.53
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 4.74,
+      "ratio_vs_gdal_multi": 4.85
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Vectors",
+      "name": "World Countries GeoJSON -> FlatGeobuf (176 feat)",
+      "status": "ok",
+      "validation": "pass (176 features)",
+      "tb_ms": {
+        "median": 9.27,
+        "min": 8.53,
+        "max": 11.3,
+        "samples": [
+          11.3,
+          9.34,
+          8.53,
+          9.27,
+          9.09
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 20.14,
+        "min": 19.44,
+        "max": 20.67,
+        "samples": [
+          19.87,
+          20.67,
+          19.44,
+          20.47,
+          20.14
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 20.57,
+        "min": 19.66,
+        "max": 26.12,
+        "samples": [
+          19.66,
+          19.99,
+          20.57,
+          26.12,
+          21.52
+        ]
+      },
+      "ratio_vs_rs_1cpu": 2.17,
+      "ratio_vs_rs_multi": 2.22,
+      "gdal_1cpu_ms": {
+        "median": 46.37,
+        "min": 44.75,
+        "max": 48.47,
+        "samples": [
+          46.37,
+          45.47,
+          48.47,
+          44.75,
+          47.76
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 49.19,
+        "min": 46.34,
+        "max": 49.83,
+        "samples": [
+          49.19,
+          49.83,
+          48.99,
+          46.34,
+          49.82
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 5.0,
+      "ratio_vs_gdal_multi": 5.31
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Vectors",
+      "name": "Natural Earth 110m SHP (168 fields) -> GeoPackage",
+      "status": "ok",
+      "validation": "pass (177 features)",
+      "tb_ms": {
+        "median": 32.95,
+        "min": 31.89,
+        "max": 36.28,
+        "samples": [
+          36.28,
+          35.32,
+          32.63,
+          32.95,
+          31.89
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 18.37,
+        "min": 17.7,
+        "max": 19.52,
+        "samples": [
+          19.52,
+          18.37,
+          17.7,
+          18.64,
+          17.87
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 25.1,
+        "min": 21.61,
+        "max": 25.41,
+        "samples": [
+          25.1,
+          21.61,
+          22.99,
+          25.26,
+          25.41
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.56,
+      "ratio_vs_rs_multi": 0.76,
+      "gdal_1cpu_ms": {
+        "median": 43.56,
+        "min": 41.63,
+        "max": 44.23,
+        "samples": [
+          43.29,
+          41.63,
+          44.23,
+          43.56,
+          43.91
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 45.3,
+        "min": 41.92,
+        "max": 48.45,
+        "samples": [
+          45.3,
+          43.56,
+          48.45,
+          46.65,
+          41.92
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.32,
+      "ratio_vs_gdal_multi": 1.37
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Vectors",
+      "name": "TN Counties rasterize (95 counties -> 512x512 TIF)",
+      "status": "ok",
+      "validation": "pass (512x512)",
+      "tb_ms": {
+        "median": 25.44,
+        "min": 24.38,
+        "max": 28.26,
+        "samples": [
+          28.26,
+          25.44,
+          24.66,
+          26.81,
+          24.38
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 22.23,
+        "min": 22.2,
+        "max": 22.79,
+        "samples": [
+          22.79,
+          22.23,
+          22.2,
+          22.66,
+          22.23
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 27.49,
+        "min": 25.76,
+        "max": 30.43,
+        "samples": [
+          28.61,
+          30.43,
+          26.61,
+          25.76,
+          27.49
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.87,
+      "ratio_vs_rs_multi": 1.08,
+      "gdal_1cpu_ms": {
+        "median": 33.76,
+        "min": 31.18,
+        "max": 35.25,
+        "samples": [
+          33.6,
+          33.76,
+          34.56,
+          31.18,
+          35.25
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 34.61,
+        "min": 31.97,
+        "max": 36.37,
+        "samples": [
+          36.37,
+          34.23,
+          31.97,
+          34.61,
+          35.69
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.33,
+      "ratio_vs_gdal_multi": 1.36
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Vectors",
+      "name": "TN Counties dissolve (95 counties -> state)",
+      "status": "ok",
+      "validation": "pass (1 features)",
+      "tb_ms": {
+        "median": 38.76,
+        "min": 37.71,
+        "max": 39.14,
+        "samples": [
+          38.91,
+          39.14,
+          37.71,
+          38.76,
+          38.1
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 9.83,
+        "min": 9.47,
+        "max": 10.94,
+        "samples": [
+          10.94,
+          9.5,
+          9.83,
+          9.47,
+          10.31
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 16.11,
+        "min": 15.58,
+        "max": 17.34,
+        "samples": [
+          15.58,
+          16.11,
+          16.61,
+          17.34,
+          16.05
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.25,
+      "ratio_vs_rs_multi": 0.42,
+      "gdal_1cpu_ms": {
+        "median": 74.61,
+        "min": 74.2,
+        "max": 75.51,
+        "samples": [
+          75.47,
+          74.61,
+          74.2,
+          74.51,
+          75.51
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 75.16,
+        "min": 71.03,
+        "max": 78.52,
+        "samples": [
+          75.16,
+          76.97,
+          78.52,
+          71.03,
+          73.64
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.92,
+      "ratio_vs_gdal_multi": 1.94
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Vectors",
+      "name": "Las Vegas buildings buffer (540 polygons)",
+      "status": "ok",
+      "validation": "pass (540 features)",
+      "tb_ms": {
+        "median": 8.56,
+        "min": 7.39,
+        "max": 11.59,
+        "samples": [
+          11.59,
+          8.79,
+          7.59,
+          8.56,
+          7.39
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 25.3,
+        "min": 24.13,
+        "max": 26.29,
+        "samples": [
+          26.29,
+          25.79,
+          24.13,
+          25.3,
+          24.27
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 18.21,
+        "min": 15.55,
+        "max": 20.41,
+        "samples": [
+          17.27,
+          15.55,
+          19.37,
+          18.21,
+          20.41
+        ]
+      },
+      "ratio_vs_rs_1cpu": 2.95,
+      "ratio_vs_rs_multi": 2.13,
+      "gdal_1cpu_ms": {
+        "median": 107.29,
+        "min": 106.37,
+        "max": 108.74,
+        "samples": [
+          108.74,
+          108.48,
+          106.37,
+          106.84,
+          107.29
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 113.6,
+        "min": 105.07,
+        "max": 124.73,
+        "samples": [
+          113.6,
+          105.07,
+          124.73,
+          113.02,
+          114.97
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 12.53,
+      "ratio_vs_gdal_multi": 13.27
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Point Cloud",
+      "name": "PDAL Autzen LiDAR info (110,000 pts, LAS 1.2 fmt 3)",
+      "status": "ok",
+      "validation": "pass (110000 pts)",
+      "tb_ms": {
+        "median": 4.05,
+        "min": 2.46,
+        "max": 5.27,
+        "samples": [
+          5.27,
+          4.14,
+          2.46,
+          4.05,
+          2.51
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 26.64,
+        "min": 25.2,
+        "max": 29.98,
+        "samples": [
+          25.2,
+          27.53,
+          26.56,
+          29.98,
+          26.64
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 33.49,
+        "min": 31.59,
+        "max": 35.6,
+        "samples": [
+          33.49,
+          33.13,
+          34.77,
+          35.6,
+          31.59
+        ]
+      },
+      "ratio_vs_rs_1cpu": 6.58,
+      "ratio_vs_rs_multi": 8.28
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Point Cloud",
+      "name": "PDAL Autzen LAS -> LAZ compression (110,000 pts)",
+      "status": "ok",
+      "validation": "pass (110000 pts)",
+      "tb_ms": {
+        "median": 38.62,
+        "min": 35.72,
+        "max": 41.28,
+        "samples": [
+          41.28,
+          40.03,
+          37.86,
+          35.72,
+          38.62
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 68.67,
+        "min": 65.14,
+        "max": 70.37,
+        "samples": [
+          65.14,
+          70.37,
+          66.89,
+          68.67,
+          69.95
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 75.49,
+        "min": 70.5,
+        "max": 84.65,
+        "samples": [
+          75.49,
+          75.56,
+          70.5,
+          74.8,
+          84.65
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.78,
+      "ratio_vs_rs_multi": 1.95
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Point Cloud",
+      "name": "PDAL Autzen LAS -> COPC (.copc.laz, 110,000 pts)",
+      "status": "ok",
+      "validation": "pass (110000 pts)",
+      "tb_ms": {
+        "median": 34.75,
+        "min": 33.16,
+        "max": 39.26,
+        "samples": [
+          39.26,
+          36.46,
+          34.75,
+          33.96,
+          33.16
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 112.25,
+        "min": 110.27,
+        "max": 116.54,
+        "samples": [
+          116.54,
+          110.27,
+          112.25,
+          114.82,
+          110.42
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 116.89,
+        "min": 111.82,
+        "max": 121.87,
+        "samples": [
+          121.87,
+          117.03,
+          116.89,
+          111.82,
+          116.69
+        ]
+      },
+      "ratio_vs_rs_1cpu": 3.23,
+      "ratio_vs_rs_multi": 3.36
+    },
+    {
+      "suite": "Real Data",
+      "category": "Real Point Cloud",
+      "name": "PDAL Autzen LiDAR -> DEM grid (mean, 5 ft, 110k pts)",
+      "status": "ok",
+      "validation": "pass (236x113)",
+      "tb_ms": {
+        "median": 9.23,
+        "min": 7.91,
+        "max": 10.04,
+        "samples": [
+          10.03,
+          9.23,
+          8.39,
+          10.04,
+          7.91
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 53.5,
+        "min": 50.51,
+        "max": 56.02,
+        "samples": [
+          53.5,
+          56.02,
+          50.51,
+          53.64,
+          51.43
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 63.22,
+        "min": 58.74,
+        "max": 63.92,
+        "samples": [
+          63.92,
+          58.74,
+          59.97,
+          63.71,
+          63.22
+        ]
+      },
+      "ratio_vs_rs_1cpu": 5.8,
+      "ratio_vs_rs_multi": 6.85
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Startup",
+      "name": "CLI cold startup (--help)",
+      "status": "ok",
+      "validation": "pass",
+      "tb_ms": {
+        "median": 1.42,
+        "min": 1.22,
+        "max": 3.37,
+        "samples": [
+          3.37,
+          1.42,
+          1.22,
+          1.51,
+          1.26
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 6.63,
+        "min": 4.89,
+        "max": 6.85,
+        "samples": [
+          6.63,
+          6.67,
+          5.02,
+          6.85,
+          4.89
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 8.2,
+        "min": 7.13,
+        "max": 9.46,
+        "samples": [
+          7.13,
+          9.46,
+          8.2,
+          8.94,
+          7.47
+        ]
+      },
+      "ratio_vs_rs_1cpu": 4.67,
+      "ratio_vs_rs_multi": 5.78,
+      "gdal_1cpu_ms": {
+        "median": 19.31,
+        "min": 18.29,
+        "max": 20.07,
+        "samples": [
+          19.31,
+          18.75,
+          19.97,
+          20.07,
+          18.29
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 18.8,
+        "min": 16.41,
+        "max": 21.44,
+        "samples": [
+          18.92,
+          16.41,
+          18.8,
+          18.54,
+          21.44
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 13.59,
+      "ratio_vs_gdal_multi": 13.23
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Raster & DEM",
+      "name": "Mosaic 4x 512x512 tiles -> 1024x1024 GeoTIFF",
+      "status": "ok",
+      "validation": "pass (1024x1024)",
+      "tb_ms": {
+        "median": 56.03,
+        "min": 54.09,
+        "max": 62.82,
+        "samples": [
+          62.82,
+          57.96,
+          54.09,
+          55.03,
+          56.03
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 24.2,
+        "min": 21.43,
+        "max": 24.36,
+        "samples": [
+          23.75,
+          24.36,
+          24.2,
+          24.26,
+          21.43
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 32.69,
+        "min": 27.77,
+        "max": 33.93,
+        "samples": [
+          32.74,
+          33.93,
+          27.77,
+          32.5,
+          32.69
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.43,
+      "ratio_vs_rs_multi": 0.58,
+      "gdal_1cpu_ms": {
+        "median": 56.45,
+        "min": 54.73,
+        "max": 58.84,
+        "samples": [
+          58.09,
+          56.06,
+          58.84,
+          54.73,
+          56.45
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 49.66,
+        "min": 47.87,
+        "max": 51.34,
+        "samples": [
+          51.34,
+          47.87,
+          48.36,
+          49.66,
+          50.85
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.01,
+      "ratio_vs_gdal_multi": 0.89
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Raster & DEM",
+      "name": "Band math calc `A * 2.0 + 10.0` (1024x1024 F32)",
+      "status": "ok",
+      "validation": "pass (1024x1024)",
+      "tb_ms": {
+        "median": 64.94,
+        "min": 61.44,
+        "max": 66.76,
+        "samples": [
+          66.76,
+          63.95,
+          64.94,
+          65.02,
+          61.44
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 22.56,
+        "min": 21.27,
+        "max": 23.22,
+        "samples": [
+          22.56,
+          23.05,
+          21.27,
+          23.22,
+          21.95
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 32.31,
+        "min": 28.6,
+        "max": 33.21,
+        "samples": [
+          28.6,
+          33.05,
+          29.79,
+          33.21,
+          32.31
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.35,
+      "ratio_vs_rs_multi": 0.5,
+      "gdal_1cpu_ms": {
+        "median": 65.0,
+        "min": 62.71,
+        "max": 68.23,
+        "samples": [
+          64.49,
+          62.71,
+          66.47,
+          68.23,
+          65.0
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 67.17,
+        "min": 62.44,
+        "max": 69.51,
+        "samples": [
+          69.51,
+          62.44,
+          67.17,
+          63.36,
+          67.61
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.0,
+      "ratio_vs_gdal_multi": 1.03
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Raster & DEM",
+      "name": "DEM contours (interval=100, 256x256 -> FlatGeobuf)",
+      "status": "ok",
+      "validation": "count (88 vs 82)",
+      "tb_ms": {
+        "median": 14.57,
+        "min": 13.77,
+        "max": 15.3,
+        "samples": [
+          15.3,
+          14.43,
+          13.77,
+          14.57,
+          14.63
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 16.87,
+        "min": 15.99,
+        "max": 17.04,
+        "samples": [
+          17.02,
+          16.87,
+          15.99,
+          17.04,
+          16.28
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 27.75,
+        "min": 24.83,
+        "max": 34.7,
+        "samples": [
+          24.83,
+          25.9,
+          34.7,
+          30.98,
+          27.75
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.16,
+      "ratio_vs_rs_multi": 1.9,
+      "gdal_1cpu_ms": {
+        "median": 38.56,
+        "min": 37.76,
+        "max": 39.94,
+        "samples": [
+          38.56,
+          37.76,
+          39.94,
+          38.25,
+          39.06
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 35.76,
+        "min": 34.39,
+        "max": 38.32,
+        "samples": [
+          35.76,
+          34.39,
+          38.32,
+          36.04,
+          35.75
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 2.65,
+      "ratio_vs_gdal_multi": 2.45
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Raster & DEM",
+      "name": "Proximity 2D EDT (512x512)",
+      "status": "ok",
+      "validation": "pass (512x512)",
+      "tb_ms": {
+        "median": 14.23,
+        "min": 13.24,
+        "max": 16.8,
+        "samples": [
+          16.8,
+          14.28,
+          13.24,
+          14.23,
+          13.58
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 17.6,
+        "min": 16.86,
+        "max": 19.01,
+        "samples": [
+          17.28,
+          19.01,
+          16.86,
+          18.53,
+          17.6
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 27.25,
+        "min": 25.67,
+        "max": 29.09,
+        "samples": [
+          29.09,
+          27.75,
+          27.21,
+          25.67,
+          27.25
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.24,
+      "ratio_vs_rs_multi": 1.91,
+      "gdal_1cpu_ms": {
+        "median": 45.67,
+        "min": 40.88,
+        "max": 45.77,
+        "samples": [
+          45.71,
+          40.88,
+          45.67,
+          42.94,
+          45.77
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 43.91,
+        "min": 41.48,
+        "max": 45.11,
+        "samples": [
+          43.91,
+          44.22,
+          45.11,
+          41.48,
+          43.8
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 3.21,
+      "ratio_vs_gdal_multi": 3.09
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Raster & DEM",
+      "name": "Viewshed line-of-sight (256x256)",
+      "status": "ok",
+      "validation": "pass (256x256)",
+      "tb_ms": {
+        "median": 28.7,
+        "min": 25.81,
+        "max": 29.36,
+        "samples": [
+          29.36,
+          28.7,
+          28.6,
+          25.81,
+          29.02
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 9.05,
+        "min": 8.97,
+        "max": 10.19,
+        "samples": [
+          10.19,
+          9.93,
+          9.05,
+          9.03,
+          8.97
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 11.91,
+        "min": 11.69,
+        "max": 12.63,
+        "samples": [
+          12.63,
+          11.91,
+          11.75,
+          11.69,
+          12.49
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.32,
+      "ratio_vs_rs_multi": 0.41,
+      "gdal_1cpu_ms": {
+        "median": 37.92,
+        "min": 34.4,
+        "max": 40.04,
+        "samples": [
+          37.01,
+          40.04,
+          38.08,
+          37.92,
+          34.4
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 42.95,
+        "min": 38.5,
+        "max": 46.86,
+        "samples": [
+          46.86,
+          38.5,
+          42.95,
+          43.25,
+          39.09
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.32,
+      "ratio_vs_gdal_multi": 1.5
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Raster & DEM",
+      "name": "Polygonize 256x256 classified raster -> FlatGeobuf",
+      "status": "ok",
+      "validation": "pass (256 features)",
+      "tb_ms": {
+        "median": 5.41,
+        "min": 5.3,
+        "max": 7.41,
+        "samples": [
+          7.41,
+          5.41,
+          5.46,
+          5.4,
+          5.3
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 7.86,
+        "min": 6.74,
+        "max": 8.11,
+        "samples": [
+          7.86,
+          7.86,
+          7.62,
+          8.11,
+          6.74
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 14.8,
+        "min": 12.2,
+        "max": 15.09,
+        "samples": [
+          14.77,
+          15.08,
+          12.2,
+          14.8,
+          15.09
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.45,
+      "ratio_vs_rs_multi": 2.74,
+      "gdal_1cpu_ms": {
+        "median": 36.66,
+        "min": 35.08,
+        "max": 38.03,
+        "samples": [
+          35.08,
+          36.89,
+          38.03,
+          36.66,
+          36.21
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 36.38,
+        "min": 34.19,
+        "max": 36.9,
+        "samples": [
+          36.9,
+          34.69,
+          36.74,
+          34.19,
+          36.38
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 6.78,
+      "ratio_vs_gdal_multi": 6.73
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Vector (10k)",
+      "name": "GeoJSON -> Shapefile (.shp, 10,000 polygons)",
+      "status": "ok",
+      "validation": "pass (10000 features)",
+      "tb_ms": {
+        "median": 36.48,
+        "min": 32.62,
+        "max": 40.25,
+        "samples": [
+          40.25,
+          37.19,
+          35.96,
+          32.62,
+          36.48
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 77.36,
+        "min": 71.14,
+        "max": 78.5,
+        "samples": [
+          77.5,
+          77.36,
+          71.14,
+          78.5,
+          73.95
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 48.18,
+        "min": 47.83,
+        "max": 51.24,
+        "samples": [
+          48.18,
+          48.84,
+          48.14,
+          51.24,
+          47.83
+        ]
+      },
+      "ratio_vs_rs_1cpu": 2.12,
+      "ratio_vs_rs_multi": 1.32,
+      "gdal_1cpu_ms": {
+        "median": 107.12,
+        "min": 101.67,
+        "max": 111.65,
+        "samples": [
+          105.26,
+          107.12,
+          111.65,
+          101.67,
+          109.91
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 109.53,
+        "min": 104.53,
+        "max": 118.57,
+        "samples": [
+          104.53,
+          108.43,
+          118.57,
+          117.61,
+          109.53
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 2.94,
+      "ratio_vs_gdal_multi": 3.0
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Vector (10k)",
+      "name": "GeoJSON -> FlatGeobuf (.fgb, 10,000 polygons)",
+      "status": "ok",
+      "validation": "pass (10000 features)",
+      "tb_ms": {
+        "median": 34.58,
+        "min": 31.82,
+        "max": 36.0,
+        "samples": [
+          36.0,
+          32.82,
+          35.22,
+          34.58,
+          31.82
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 63.28,
+        "min": 62.02,
+        "max": 65.65,
+        "samples": [
+          63.28,
+          65.63,
+          62.04,
+          65.65,
+          62.02
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 48.15,
+        "min": 44.64,
+        "max": 50.33,
+        "samples": [
+          45.08,
+          44.64,
+          48.15,
+          50.33,
+          48.29
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.83,
+      "ratio_vs_rs_multi": 1.39,
+      "gdal_1cpu_ms": {
+        "median": 111.24,
+        "min": 109.15,
+        "max": 114.64,
+        "samples": [
+          110.57,
+          109.15,
+          114.64,
+          111.24,
+          111.48
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 110.0,
+        "min": 108.89,
+        "max": 115.99,
+        "samples": [
+          115.99,
+          108.89,
+          110.0,
+          114.53,
+          109.9
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 3.22,
+      "ratio_vs_gdal_multi": 3.18
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Vector (10k)",
+      "name": "GeoJSON -> GeoParquet (.parquet, 10,000 polygons)",
+      "status": "ok",
+      "validation": "pass (10000 features)",
+      "tb_ms": {
+        "median": 42.89,
+        "min": 39.51,
+        "max": 45.07,
+        "samples": [
+          45.07,
+          42.89,
+          42.11,
+          43.64,
+          39.51
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 72.17,
+        "min": 70.68,
+        "max": 74.69,
+        "samples": [
+          70.68,
+          74.69,
+          70.93,
+          72.17,
+          72.89
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 42.89,
+        "min": 39.31,
+        "max": 45.08,
+        "samples": [
+          42.89,
+          39.31,
+          45.08,
+          40.96,
+          44.2
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.68,
+      "ratio_vs_rs_multi": 1.0
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Vector (10k)",
+      "name": "GeoJSON -> GeoPackage (.gpkg, 10,000 polygons)",
+      "status": "ok",
+      "validation": "pass (10000 features)",
+      "tb_ms": {
+        "median": 81.45,
+        "min": 77.15,
+        "max": 87.84,
+        "samples": [
+          87.84,
+          81.45,
+          77.15,
+          84.9,
+          78.93
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 57.62,
+        "min": 54.46,
+        "max": 58.9,
+        "samples": [
+          54.71,
+          58.9,
+          54.46,
+          57.62,
+          57.72
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 38.21,
+        "min": 36.82,
+        "max": 41.2,
+        "samples": [
+          41.2,
+          38.08,
+          38.21,
+          40.75,
+          36.82
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.71,
+      "ratio_vs_rs_multi": 0.47,
+      "gdal_1cpu_ms": {
+        "median": 124.17,
+        "min": 117.5,
+        "max": 125.64,
+        "samples": [
+          125.09,
+          125.64,
+          124.17,
+          117.5,
+          117.89
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 122.06,
+        "min": 113.85,
+        "max": 125.07,
+        "samples": [
+          113.85,
+          122.06,
+          123.36,
+          118.52,
+          125.07
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 1.52,
+      "ratio_vs_gdal_multi": 1.5
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Vector (10k)",
+      "name": "GeoPackage -> GeoJSON (10,000 polygons)",
+      "status": "ok",
+      "validation": "pass (10000 features)",
+      "tb_ms": {
+        "median": 23.68,
+        "min": 21.77,
+        "max": 28.02,
+        "samples": [
+          28.02,
+          25.41,
+          22.37,
+          23.68,
+          21.77
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 35.78,
+        "min": 33.99,
+        "max": 38.21,
+        "samples": [
+          35.78,
+          38.08,
+          34.61,
+          38.21,
+          33.99
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 24.09,
+        "min": 23.74,
+        "max": 25.27,
+        "samples": [
+          25.27,
+          25.15,
+          24.09,
+          23.74,
+          24.07
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.51,
+      "ratio_vs_rs_multi": 1.02,
+      "gdal_1cpu_ms": {
+        "median": 112.53,
+        "min": 108.03,
+        "max": 119.11,
+        "samples": [
+          115.49,
+          119.11,
+          109.12,
+          108.03,
+          112.53
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 113.22,
+        "min": 108.15,
+        "max": 118.9,
+        "samples": [
+          112.45,
+          115.51,
+          108.15,
+          113.22,
+          118.9
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 4.75,
+      "ratio_vs_gdal_multi": 4.78
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Vector Spatial Ops",
+      "name": "Reproject 10,000 polygons (EPSG:4326 -> 3857)",
+      "status": "ok",
+      "validation": "pass (10000 features)",
+      "tb_ms": {
+        "median": 25.0,
+        "min": 23.81,
+        "max": 27.51,
+        "samples": [
+          27.51,
+          25.4,
+          23.81,
+          25.0,
+          24.94
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 38.95,
+        "min": 35.78,
+        "max": 40.9,
+        "samples": [
+          35.78,
+          40.65,
+          36.16,
+          40.9,
+          38.95
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 36.48,
+        "min": 33.07,
+        "max": 42.29,
+        "samples": [
+          42.29,
+          35.05,
+          33.07,
+          38.16,
+          36.48
+        ]
+      },
+      "ratio_vs_rs_1cpu": 1.56,
+      "ratio_vs_rs_multi": 1.46,
+      "gdal_1cpu_ms": {
+        "median": 63.09,
+        "min": 61.95,
+        "max": 64.4,
+        "samples": [
+          61.95,
+          63.09,
+          63.04,
+          64.4,
+          63.29
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 64.85,
+        "min": 62.66,
+        "max": 67.28,
+        "samples": [
+          64.17,
+          62.66,
+          66.56,
+          67.28,
+          64.85
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 2.52,
+      "ratio_vs_gdal_multi": 2.59
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Vector Spatial Ops",
+      "name": "Overlay intersection (64 x 64 polygons)",
+      "status": "ok",
+      "validation": "pass (225 features)",
+      "tb_ms": {
+        "median": 3.38,
+        "min": 3.16,
+        "max": 4.71,
+        "samples": [
+          3.16,
+          3.37,
+          3.38,
+          4.71,
+          3.87
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 7.54,
+        "min": 7.46,
+        "max": 10.88,
+        "samples": [
+          7.54,
+          7.46,
+          7.99,
+          10.88,
+          7.47
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 12.71,
+        "min": 8.78,
+        "max": 14.26,
+        "samples": [
+          12.71,
+          9.18,
+          14.26,
+          8.78,
+          13.27
+        ]
+      },
+      "ratio_vs_rs_1cpu": 2.23,
+      "ratio_vs_rs_multi": 3.76
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Vector Spatial Ops",
+      "name": "Overlay difference (64 x 64 polygons)",
+      "status": "ok",
+      "validation": "pass (64 features)",
+      "tb_ms": {
+        "median": 31.82,
+        "min": 29.65,
+        "max": 32.27,
+        "samples": [
+          32.27,
+          31.82,
+          31.29,
+          32.07,
+          29.65
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 7.15,
+        "min": 6.48,
+        "max": 9.24,
+        "samples": [
+          9.24,
+          7.15,
+          8.6,
+          6.91,
+          6.48
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 13.42,
+        "min": 8.74,
+        "max": 14.72,
+        "samples": [
+          14.72,
+          9.12,
+          14.46,
+          8.74,
+          13.42
+        ]
+      },
+      "ratio_vs_rs_1cpu": 0.22,
+      "ratio_vs_rs_multi": 0.42
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Point Clouds & Multidim",
+      "name": "LAS 1.2 -> PLY conversion (50,000 points)",
+      "status": "ok",
+      "validation": "pass (50000 pts)",
+      "tb_ms": {
+        "median": 14.14,
+        "min": 13.09,
+        "max": 16.63,
+        "samples": [
+          16.63,
+          14.14,
+          13.09,
+          14.68,
+          13.51
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 40.4,
+        "min": 36.18,
+        "max": 44.05,
+        "samples": [
+          40.4,
+          44.05,
+          36.18,
+          43.92,
+          39.6
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 46.93,
+        "min": 41.99,
+        "max": 48.64,
+        "samples": [
+          48.64,
+          46.93,
+          45.58,
+          41.99,
+          47.67
+        ]
+      },
+      "ratio_vs_rs_1cpu": 2.86,
+      "ratio_vs_rs_multi": 3.32
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Point Clouds & Multidim",
+      "name": "Zarr v3 metadata info (256x256 F32)",
+      "status": "ok",
+      "validation": "pass",
+      "tb_ms": {
+        "median": 2.69,
+        "min": 2.47,
+        "max": 5.28,
+        "samples": [
+          5.28,
+          2.76,
+          2.56,
+          2.69,
+          2.47
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 6.28,
+        "min": 5.35,
+        "max": 7.29,
+        "samples": [
+          6.82,
+          6.28,
+          5.87,
+          7.29,
+          5.35
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 11.57,
+        "min": 10.88,
+        "max": 14.97,
+        "samples": [
+          14.97,
+          10.99,
+          11.57,
+          12.74,
+          10.88
+        ]
+      },
+      "ratio_vs_rs_1cpu": 2.34,
+      "ratio_vs_rs_multi": 4.3,
+      "gdal_1cpu_ms": {
+        "median": 21.96,
+        "min": 21.07,
+        "max": 24.75,
+        "samples": [
+          21.52,
+          21.96,
+          22.43,
+          24.75,
+          21.07
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 21.45,
+        "min": 20.88,
+        "max": 21.85,
+        "samples": [
+          20.88,
+          21.85,
+          21.45,
+          21.45,
+          21.52
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 8.17,
+      "ratio_vs_gdal_multi": 7.98
+    },
+    {
+      "suite": "Synthetic",
+      "category": "Point Clouds & Multidim",
+      "name": "NetCDF-3 -> Zarr conversion (256x256 F32)",
+      "status": "ok",
+      "validation": "pass",
+      "tb_ms": {
+        "median": 3.23,
+        "min": 2.9,
+        "max": 6.67,
+        "samples": [
+          6.67,
+          4.03,
+          2.91,
+          3.23,
+          2.9
+        ]
+      },
+      "rs_1cpu_ms": {
+        "median": 7.57,
+        "min": 6.35,
+        "max": 8.61,
+        "samples": [
+          7.98,
+          7.57,
+          6.35,
+          8.61,
+          6.54
+        ]
+      },
+      "rs_multi_ms": {
+        "median": 10.53,
+        "min": 9.89,
+        "max": 12.32,
+        "samples": [
+          10.88,
+          10.53,
+          9.89,
+          12.32,
+          9.92
+        ]
+      },
+      "ratio_vs_rs_1cpu": 2.34,
+      "ratio_vs_rs_multi": 3.26,
+      "gdal_1cpu_ms": {
+        "median": 32.96,
+        "min": 27.77,
+        "max": 33.66,
+        "samples": [
+          30.94,
+          33.66,
+          32.99,
+          32.96,
+          27.77
+        ]
+      },
+      "gdal_multi_ms": {
+        "median": 30.36,
+        "min": 29.56,
+        "max": 34.06,
+        "samples": [
+          34.01,
+          34.06,
+          30.36,
+          29.56,
+          30.33
+        ]
+      },
+      "ratio_vs_gdal_1cpu": 10.2,
+      "ratio_vs_gdal_multi": 9.39
+    }
+  ]
+}
