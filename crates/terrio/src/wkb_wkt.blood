@@ -26,7 +26,7 @@ pub fn to_wkt_geom(g: Geometry) -> str {
     let out = ""
     match g {
         .Point(p) => {
-            if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+            if std.f64.is_nan(p.x) || std.f64.is_nan(p.y) {
                 out.push("POINT EMPTY")
             } else {
                 out.push("POINT (")

@@ -713,9 +713,6 @@ priv fn md_format_u64_arr(xs: Vec<u64>) -> str {
     s
 }
 
-/// Write an arbitrary N-dimensional `MdArray` to a Zarr v3 directory store via `std.sys.Fs`.
-/// Supports `codec`: `"zstd"`, `"gzip"`, `"zlib"`, `"lz4"`, `"blosc"`, `"bz2"`, `"none"`,
-/// and optional Zarr v3 `sharding_indexed` when `inner_chunk_shape` is non-empty!
 priv fn md_apply_bitround(val: f64, dtype: PixelType, keepbits_opt: Option<u32>) -> f64 {
     let .Some(kb) = keepbits_opt else { return val }
     match dtype {
@@ -754,8 +751,13 @@ pub fn write_zarr_nd(
             fail TerrioError.InvalidArgument { message: "write_zarr_nd transpose_order must be a valid permutation of 0..$nd" }
         }
     }
-    if bitround_keepbits is .Some(kb) && kb > 52 {
-        fail TerrioError.InvalidArgument { message: "write_zarr_nd bitround keepbits ($kb) must be <= 52" }
+    if bitround_keepbits is .Some(kb) {
+        if !(arr.dtype is .F32 | .F64) {
+            fail TerrioError.InvalidArgument { message: "write_zarr_nd bitround codec requires floating-point dtype (F32 or F64)" }
+        }
+        if kb > 52 {
+            fail TerrioError.InvalidArgument { message: "write_zarr_nd bitround keepbits ($kb) must be <= 52" }
+        }
     }
     let use_sharding = inner_chunk_shape.len() == nd
     if use_sharding {

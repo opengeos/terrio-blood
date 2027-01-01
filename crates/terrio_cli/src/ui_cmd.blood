@@ -255,6 +255,26 @@ priv fn ui_has_header_end(buf: [u8]) -> bool {
     false
 }
 
+/// Validate that an HTTP request's `Host` header (when present) targets loopback only,
+/// blocking DNS-rebinding attacks against the local inspector server.
+pub fn ui_host_header_is_loopback(raw: [u8]) -> bool {
+    let txt = (try std.text.from_utf8_slice(raw)).ok() ?? ""
+    for line in txt.lines() {
+        let trimmed = line.trim()
+        let lo = std.text.ascii_lower_str(trimmed)
+        if lo.starts_with("host:") {
+            let val = { let vv: view str = lo[5..]; vv.to_owned().trim() }
+            if val == "localhost" || val == "127.0.0.1" || val == "[::1]"
+                || val.starts_with("localhost:") || val.starts_with("127.0.0.1:") || val.starts_with("[::1]:")
+            {
+                return true
+            }
+            return false
+        }
+    }
+    true
+}
+
 /// Serve one accepted TCP client socket as an HTTP/1.1 request/response exchange.
 /// Returns `true` when the response was sent cleanly, `false` if the peer closed or errored.
 pub fn ui_serve_connection(
@@ -271,7 +291,9 @@ pub fn ui_serve_connection(
             break
         }
     }
-    let (code, ctype, body) = if ui_parse_http_request_line(req_buf.view_of()) is .Some((method, target)) {
+    let (code, ctype, body) = if !ui_host_header_is_loopback(req_buf.view_of()) {
+        (403u16, "application/json", "{\"error\":\"forbidden host header (loopback only)\"}")
+    } else if ui_parse_http_request_line(req_buf.view_of()) is .Some((method, target)) {
         ui_handle_request(method, target, default_dataset)
     } else {
         (400u16, "application/json", "{\"error\":\"malformed HTTP request\"}")
